@@ -79,7 +79,12 @@ void TerminalWidget::resizeModelToViewport()
     }
     const int columns = qBound(1, (width() - 2 * m_padding) / m_cellWidth, 500);
     const int rows = qBound(1, (height() - 2 * m_padding) / m_cellHeight, 200);
+    const bool changed = columns != m_columns || rows != m_rows;
+    m_columns = columns;
+    m_rows = rows;
     m_model.resize(columns, rows);
+    if (changed)
+        emit cellGeometryChanged(columns, rows);
 }
 
 QColor TerminalWidget::resolveColor(const TerminalColor &color, bool foreground) const

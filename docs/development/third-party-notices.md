@@ -14,8 +14,8 @@ References: [Qt Serial Port module and licenses](https://doc.qt.io/qt-6.12/qtser
 
 ## Qt Network 5.15
 
-- The application links the Qt Network module dynamically as `Qt5::Network` for the Raw TCP socket transport. The module is part of the Qt 5.15 Essentials set; no Qt Network source or binary is vendored here.
-- Qt documents Qt Network under commercial terms, LGPLv3, or GPLv2. Any distribution must select and follow the applicable Qt licensing path and preserve required notices/source obligations. The current Raw TCP transport does not use TLS or an OpenSSL backend; enabling secure transports later requires a separate dependency and distribution review.
+- The application links the Qt Network module dynamically as `Qt5::Network` for the Raw TCP and Telnet socket transports. Telnet reuses the `RawTcpSession` worker implementation; no additional protocol library, Qt Network source, or binary is vendored here. The module is part of the Qt 5.15 Essentials set.
+- Qt documents Qt Network under commercial terms, LGPLv3, or GPLv2. Any distribution must select and follow the applicable Qt licensing path and preserve required notices/source obligations. Raw TCP and Telnet in this slice are unencrypted and do not use TLS or an OpenSSL backend; enabling secure transports later requires a separate dependency and distribution review.
 - The installed Qt package's exact build configuration and any bundled third-party components must be inventoried when preparing a distributable package; this repository note does not certify a binary distribution.
 
 References: [Qt 5.15 Network module, CMake linkage, and license options](https://doc.qt.io/archives/qt-5.15/qtnetwork-index.html), [Qt 5.15 module availability](https://doc.qt.io/archives/qt-5.15/qtmodules.html).

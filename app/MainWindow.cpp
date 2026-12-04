@@ -32,6 +32,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_transport = new QComboBox(central);
     m_transport->addItem(QStringLiteral("Serial"), QStringLiteral("Serial"));
     m_transport->addItem(QStringLiteral("Raw TCP (unencrypted)"), QStringLiteral("TCP"));
+    m_transport->addItem(QStringLiteral("Telnet (unencrypted)"), QStringLiteral("Telnet"));
     layout->addWidget(m_transport);
 
     m_serialConfig = new QGroupBox(QStringLiteral("Serial connection"), central);
@@ -79,7 +80,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_serialConfig->setLayout(form);
     layout->addWidget(m_serialConfig);
 
-    m_tcpConfig = new QGroupBox(QStringLiteral("Raw TCP connection (unencrypted)"), central);
+    m_tcpConfig = new QGroupBox(QStringLiteral("Network connection (unencrypted)"), central);
     auto *tcpForm = new QFormLayout(m_tcpConfig);
     m_host = new QLineEdit(m_tcpConfig);
     m_host->setPlaceholderText(QStringLiteral("Host name, IPv4, or IPv6"));
@@ -131,8 +132,10 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_cancel, &QPushButton::clicked, this, [this] {
         if (m_activeSession == &m_session)
             m_session.cancelOpen();
-        else
+        else if (m_activeSession == &m_tcpSession)
             m_tcpSession.disconnectSession();
+        else
+            m_telnetSession.disconnectSession();
     });
     connect(m_clear, &QPushButton::clicked, m_terminal, &TerminalWidget::clearScreen);
     connect(m_autoScroll, &QCheckBox::toggled, m_terminal, &TerminalWidget::setAutoScrollEnabled);
@@ -140,6 +143,8 @@ MainWindow::MainWindow(QWidget *parent)
         m_activeSession->sendBytes(bytes);
     });
     connect(m_terminal, &TerminalWidget::parserCountersChanged, this, &MainWindow::updateCounters);
+    connect(m_terminal, &TerminalWidget::cellGeometryChanged, this,
+            [this](int columns, int rows) { m_telnetSession.setWindowSize(columns, rows); });
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
     const auto updateSummary = [this] { updateConnectionSummary(); };
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
@@ -154,17 +159,24 @@ MainWindow::MainWindow(QWidget *parent)
     counterTimer->start();
     connect(&m_session, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_tcpSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
+    connect(&m_telnetSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_session, &ByteSession::stateChanged, this, [this](const QString &state) {
         handleSessionState(&m_session, state);
     });
     connect(&m_tcpSession, &ByteSession::stateChanged, this, [this](const QString &state) {
         handleSessionState(&m_tcpSession, state);
     });
+    connect(&m_telnetSession, &ByteSession::stateChanged, this, [this](const QString &state) {
+        handleSessionState(&m_telnetSession, state);
+    });
     connect(&m_session, &ByteSession::errorOccurred, this, [this](const QString &message) {
         QMessageBox::warning(this, QStringLiteral("Serial session"), message);
     });
     connect(&m_tcpSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
         QMessageBox::warning(this, QStringLiteral("Raw TCP session"), message);
+    });
+    connect(&m_telnetSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
+        QMessageBox::warning(this, QStringLiteral("Telnet session"), message);
     });
 
     restoreSettings();
@@ -182,6 +194,7 @@ MainWindow::~MainWindow()
     saveSettings();
     m_session.disconnectPort();
     m_tcpSession.disconnectSession();
+    m_telnetSession.disconnectSession();
     m_session.stopPayloadLog();
 }
 
@@ -229,19 +242,23 @@ void MainWindow::selectTransport(int index)
         return;
     }
     if (m_session.isConnected() || m_session.isOpening() || m_tcpSession.isConnected()
-        || m_tcpSession.isOpening()) {
+        || m_tcpSession.isOpening() || m_telnetSession.isConnected() || m_telnetSession.isOpening()) {
         const QSignalBlocker blocker(m_transport);
         m_transport->setCurrentIndex(m_transport->findData(m_selectedTransport));
         statusBar()->showMessage(QStringLiteral("Disconnect the current session before changing transport."));
         return;
     }
-    m_activeSession = selected == QStringLiteral("TCP")
-        ? static_cast<ByteSession *>(&m_tcpSession) : static_cast<ByteSession *>(&m_session);
+    if (selected == QStringLiteral("TCP"))
+        m_activeSession = &m_tcpSession;
+    else if (selected == QStringLiteral("Telnet"))
+        m_activeSession = &m_telnetSession;
+    else
+        m_activeSession = &m_session;
     m_selectedTransport = selected;
     m_sessionState = m_activeSession->sessionState();
     statusBar()->showMessage(m_sessionState);
     m_serialConfig->setVisible(m_activeSession == &m_session);
-    m_tcpConfig->setVisible(m_activeSession == &m_tcpSession);
+    m_tcpConfig->setVisible(m_activeSession != &m_session);
     m_finishTerminalInputPending = false;
     updateConnectionSummary();
     updateCounters();
@@ -297,6 +314,11 @@ void MainWindow::connectOrDisconnect()
         m_tcpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
         return;
     }
+    if (m_activeSession == &m_telnetSession) {
+        m_telnetSession.setWindowSize(m_terminal->cellColumns(), m_terminal->cellRows());
+        m_telnetSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
+        return;
+    }
     if (m_port->currentData().toString().isEmpty()) {
         QMessageBox::information(this, QStringLiteral("Serial session"), QStringLiteral("No serial port is selected."));
         return;
@@ -343,6 +365,14 @@ void MainWindow::drainReceivedBytes()
 void MainWindow::updateCounters()
 {
     const TerminalParser::Counters &parser = m_terminal->parserCounters();
+    QString transportCounters;
+    if (m_activeSession == &m_telnetSession) {
+        const TelnetCodec::Counters &telnet = m_telnetSession.telnetCounters();
+        transportCounters = QStringLiteral(" · Telnet incomplete frames/subnegotiations: %1/%2 · oversized subnegotiations: %3 · malformed SB/CR: %4/%5 · non-NVT high bytes: %6 · refused options: %7")
+            .arg(telnet.incompleteFrames).arg(telnet.incompleteSubnegotiations)
+            .arg(telnet.overlongSubnegotiations).arg(telnet.malformedSubnegotiations)
+            .arg(telnet.malformedCr).arg(telnet.nonNvtOctets).arg(telnet.refusedNegotiations);
+    }
     m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · log dropped: %5 B · TX outstanding: %6 / 1048576 B · invalid UTF-8: %7 · ignored controls: %8 · parser aborts: %9 · overlong CSI/strings: %10/%11 · combining marks dropped: %12")
         .arg(m_sessionState)
         .arg(m_activeSession->bufferedReceiveBytes())
@@ -355,7 +385,7 @@ void MainWindow::updateCounters()
         .arg(parser.parserAbort)
         .arg(parser.overlongCsi)
         .arg(parser.overlongString)
-        .arg(m_terminal->discardedCombiningMarks()));
+        .arg(m_terminal->discardedCombiningMarks()) + transportCounters);
     m_payloadLog->setVisible(m_activeSession == &m_session);
     if (m_session.isLogging() && !m_payloadLog->isChecked()) {
         m_payloadLog->setEnabled(false);
@@ -371,7 +401,15 @@ void MainWindow::updateCounters()
 void MainWindow::updateConnectionSummary()
 {
     if (m_activeSession == &m_tcpSession) {
+        m_tcpConfig->setTitle(QStringLiteral("Raw TCP connection (unencrypted)"));
         m_connectionSummary->setText(QStringLiteral("Raw TCP · %1:%2 · unencrypted byte stream")
+            .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
+            .arg(m_tcpPort->value()));
+        return;
+    }
+    if (m_activeSession == &m_telnetSession) {
+        m_tcpConfig->setTitle(QStringLiteral("Telnet connection (unencrypted)"));
+        m_connectionSummary->setText(QStringLiteral("Telnet · %1:%2 · unencrypted · limited terminal profile; no terminal type is declared")
             .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
             .arg(m_tcpPort->value()));
         return;

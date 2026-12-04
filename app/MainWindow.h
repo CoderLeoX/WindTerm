@@ -2,6 +2,7 @@
 
 #include "SerialSession.h"
 #include "RawTcpSession.h"
+#include "TelnetSession.h"
 #include "TerminalWidget.h"
 
 #include <QMap>
@@ -39,6 +40,7 @@ private:
 
     SerialSession m_session;
     RawTcpSession m_tcpSession;
+    TelnetSession m_telnetSession;
     ByteSession *m_activeSession = nullptr;
     QComboBox *m_transport = nullptr;
     QGroupBox *m_serialConfig = nullptr;

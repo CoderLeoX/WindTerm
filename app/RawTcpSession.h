@@ -20,6 +20,8 @@ public:
     QString sessionState() const override { return m_state; }
     bool isConnected() const override;
     bool isOpening() const override;
+    bool trySendBytes(const QByteArray &bytes);
+    bool trySendControlBytes(const QByteArray &bytes);
     qint64 sendBytes(const QByteArray &bytes) override;
     QByteArray takeReceivedBytes(int maxBytes) override;
     int bufferedReceiveBytes() const override;

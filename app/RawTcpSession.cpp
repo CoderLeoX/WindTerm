@@ -70,11 +70,23 @@ qint64 RawTcpSession::sendBytes(const QByteArray &bytes)
         emit errorOccurred(QStringLiteral("TCP is not connected. Connect to a host before sending."));
         return -1;
     }
-    if (!m_worker->enqueueWrite(bytes, m_requestId)) {
+    if (!trySendBytes(bytes)) {
         emit errorOccurred(QStringLiteral("The TCP transmit queue is full or the connection is closing (1 MiB cap). Wait for the state to settle, reconnect if needed, then retry; this payload was rejected."));
         return -1;
     }
     return bytes.size();
+}
+
+bool RawTcpSession::trySendBytes(const QByteArray &bytes)
+{
+    return isConnected() && m_worker->enqueueWrite(bytes, m_requestId);
+}
+
+bool RawTcpSession::trySendControlBytes(const QByteArray &bytes)
+{
+    constexpr qsizetype MaxTxBytes = 1024 * 1024;
+    return isConnected() && bytes.size() <= MaxTxBytes - pendingWriteBytes()
+        && m_worker->enqueueWrite(bytes, m_requestId);
 }
 
 QByteArray RawTcpSession::takeReceivedBytes(int maxBytes) { return m_worker->takeReceivedBytes(maxBytes); }

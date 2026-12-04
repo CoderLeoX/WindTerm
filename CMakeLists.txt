@@ -24,6 +24,10 @@ add_executable(serial-session
     app/RawTcpSession.h
     app/RawTcpWorker.cpp
     app/RawTcpWorker.h
+    app/TelnetCodec.cpp
+    app/TelnetCodec.h
+    app/TelnetSession.cpp
+    app/TelnetSession.h
     app/TerminalModel.cpp
     app/TerminalModel.h
     app/TerminalParser.cpp
