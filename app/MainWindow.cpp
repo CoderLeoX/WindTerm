@@ -7,24 +7,18 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
-#include <QLineEdit>
 #include <QMessageBox>
-#include <QPlainTextEdit>
-#include <QScrollBar>
 #include <QPushButton>
 #include <QSerialPortInfo>
 #include <QSignalBlocker>
 #include <QSettings>
 #include <QStatusBar>
-#include <QTextCodec>
-#include <QTextCursor>
-#include <QTextDecoder>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
 MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent), m_decoder(QTextCodec::codecForName("UTF-8")->makeDecoder())
+    : QMainWindow(parent)
 {
     setWindowTitle(QStringLiteral("Serial Session"));
     resize(820, 600);
@@ -86,10 +80,8 @@ MainWindow::MainWindow(QWidget *parent)
     connectionRow->addWidget(m_cancel);
     layout->addLayout(connectionRow);
 
-    m_output = new QPlainTextEdit(central);
-    m_output->setReadOnly(true);
-    m_output->setMaximumBlockCount(0); // The character cap below also bounds single-line input.
-    layout->addWidget(m_output, 1);
+    m_terminal = new TerminalWidget(central);
+    layout->addWidget(m_terminal, 1);
 
     auto *viewRow = new QHBoxLayout;
     m_clear = new QPushButton(QStringLiteral("Clear screen"), central);
@@ -100,23 +92,8 @@ MainWindow::MainWindow(QWidget *parent)
     viewRow->addStretch(1);
     layout->addLayout(viewRow);
 
-    auto *sendRow = new QHBoxLayout;
-    m_encoding = new QComboBox(central);
-    m_encoding->addItem(QStringLiteral("UTF-8 text"), QStringLiteral("utf8"));
-    m_encoding->addItem(QStringLiteral("Hex bytes"), QStringLiteral("hex"));
-    m_input = new QLineEdit(central);
-    m_input->setPlaceholderText(QStringLiteral("UTF-8 text or space-separated hex bytes"));
-    auto *send = new QPushButton(QStringLiteral("Send"), central);
-    sendRow->addWidget(m_encoding);
-    sendRow->addWidget(m_input, 1);
-    sendRow->addWidget(send);
-    layout->addLayout(sendRow);
-
-    m_appendLf = new QCheckBox(QStringLiteral("Append LF to UTF-8 text (default on)"), central);
-    m_appendLf->setChecked(true);
     m_payloadLog = new QCheckBox(QStringLiteral("Enable payload logging (off; TX means Qt-buffer accepted)"), central);
     m_payloadLog->setToolTip(QStringLiteral("TX records indicate bytes accepted into Qt's write buffer, not confirmed physical transmission."));
-    layout->addWidget(m_appendLf);
     layout->addWidget(m_payloadLog);
     m_counters = new QLabel(central);
     layout->addWidget(m_counters);
@@ -125,9 +102,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshPorts);
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
     connect(m_cancel, &QPushButton::clicked, &m_session, &SerialSession::cancelOpen);
-    connect(m_clear, &QPushButton::clicked, m_output, &QPlainTextEdit::clear);
-    connect(send, &QPushButton::clicked, this, &MainWindow::sendInput);
-    connect(m_input, &QLineEdit::returnPressed, this, &MainWindow::sendInput);
+    connect(m_clear, &QPushButton::clicked, m_terminal, &TerminalWidget::clearScreen);
+    connect(m_autoScroll, &QCheckBox::toggled, m_terminal, &TerminalWidget::setAutoScrollEnabled);
+    connect(m_terminal, &TerminalWidget::sendRequested, this, [this](const QByteArray &bytes) {
+        m_session.sendBytes(bytes);
+    });
+    connect(m_terminal, &TerminalWidget::parserCountersChanged, this, &MainWindow::updateCounters);
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
     const auto updateSummary = [this] { updateConnectionSummary(); };
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
@@ -143,10 +123,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_session, &SerialSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_session, &SerialSession::stateChanged, this, [this](const QString &state) {
         m_sessionState = state;
-        if (state == QStringLiteral("Connected") || state == QStringLiteral("Disconnected")) {
-            delete m_decoder;
-            m_decoder = QTextCodec::codecForName("UTF-8")->makeDecoder();
-        }
+        if (state == QStringLiteral("Disconnected") || state == QStringLiteral("Error")
+            || state == QStringLiteral("Cancelled"))
+            m_finishTerminalInputPending = true;
         if (state == QStringLiteral("Connected"))
             m_connect->setText(QStringLiteral("Disconnect"));
         else if (state == QStringLiteral("Opening"))
@@ -171,6 +150,8 @@ MainWindow::MainWindow(QWidget *parent)
                                  static_cast<QWidget *>(m_stopBits), static_cast<QWidget *>(m_flowControl)})
             control->setEnabled(!active);
         statusBar()->showMessage(state);
+        if (state == QStringLiteral("Connected"))
+            m_terminal->setFocus(Qt::OtherFocusReason);
         updateCounters();
     });
     connect(&m_session, &SerialSession::errorOccurred, this, [this](const QString &message) {
@@ -192,7 +173,6 @@ MainWindow::~MainWindow()
     saveSettings();
     m_session.disconnectPort();
     m_session.stopPayloadLog();
-    delete m_decoder;
 }
 
 void MainWindow::refreshPorts()
@@ -229,6 +209,10 @@ void MainWindow::refreshPorts()
 
 void MainWindow::connectOrDisconnect()
 {
+    if (m_finishTerminalInputPending) {
+        statusBar()->showMessage(QStringLiteral("Finishing received terminal bytes before reconnecting…"));
+        return;
+    }
     if (m_session.isConnected()) {
         m_session.disconnectPort();
         return;
@@ -242,42 +226,6 @@ void MainWindow::connectOrDisconnect()
                           static_cast<QSerialPort::Parity>(m_parity->currentData().toInt()),
                           static_cast<QSerialPort::StopBits>(m_stopBits->currentData().toInt()),
                           static_cast<QSerialPort::FlowControl>(m_flowControl->currentData().toInt()));
-}
-
-QByteArray MainWindow::encodedInput(bool *ok) const
-{
-    *ok = true;
-    if (m_encoding->currentData().toString() == QStringLiteral("hex")) {
-        const QByteArray input = m_input->text().toLatin1();
-        const QByteArray compact = input.simplified().replace(" ", "");
-        if (compact.size() % 2 != 0) {
-            *ok = false;
-            return {};
-        }
-        for (const char c : compact) {
-            if (!QByteArray("0123456789abcdefABCDEF").contains(c)) {
-                *ok = false;
-                return {};
-            }
-        }
-        return QByteArray::fromHex(compact);
-    }
-    QByteArray bytes = m_input->text().toUtf8();
-    if (m_appendLf->isChecked())
-        bytes.append('\n');
-    return bytes;
-}
-
-void MainWindow::sendInput()
-{
-    bool ok = false;
-    const QByteArray bytes = encodedInput(&ok);
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("Serial session"), QStringLiteral("Hex input must contain complete byte pairs."));
-        return;
-    }
-    if (!bytes.isEmpty())
-        m_session.sendBytes(bytes);
 }
 
 void MainWindow::togglePayloadLog(bool enabled)
@@ -299,23 +247,30 @@ void MainWindow::togglePayloadLog(bool enabled)
 void MainWindow::drainReceivedBytes()
 {
     const QByteArray bytes = m_session.takeReceivedBytes(64 * 1024);
-    if (bytes.isEmpty())
-        return;
-    const QString text = m_decoder->toUnicode(bytes.constData(), bytes.size());
-    if (!text.isEmpty())
-        appendBoundedDisplayText(text);
+    if (!bytes.isEmpty())
+        m_terminal->feedBytes(bytes);
+    if (m_finishTerminalInputPending && m_session.bufferedReceiveBytes() == 0) {
+        m_terminal->finishInput();
+        m_finishTerminalInputPending = false;
+    }
 }
 
 void MainWindow::updateCounters()
 {
-    m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · display trimmed: %5 UTF-16 units · log dropped: %6 B · TX outstanding: %7 / 1048576 B")
+    const TerminalParser::Counters &parser = m_terminal->parserCounters();
+    m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · log dropped: %5 B · TX outstanding: %6 / 1048576 B · invalid UTF-8: %7 · ignored controls: %8 · parser aborts: %9 · overlong CSI/strings: %10/%11 · combining marks dropped: %12")
         .arg(m_sessionState)
         .arg(m_session.bufferedReceiveBytes())
         .arg(m_session.receivedBytesDropped())
         .arg(m_session.txBytesDiscarded())
-        .arg(m_displayTrimmedCharacters)
         .arg(m_session.logBytesDropped())
-        .arg(m_session.pendingWriteBytes()));
+        .arg(m_session.pendingWriteBytes())
+        .arg(parser.invalidUtf8)
+        .arg(parser.ignoredControl)
+        .arg(parser.parserAbort)
+        .arg(parser.overlongCsi)
+        .arg(parser.overlongString)
+        .arg(m_terminal->discardedCombiningMarks()));
     if (m_session.isLogging() && !m_payloadLog->isChecked()) {
         m_payloadLog->setEnabled(false);
         m_payloadLog->setText(QStringLiteral("Closing payload log…"));
@@ -325,35 +280,6 @@ void MainWindow::updateCounters()
     }
     if (m_payloadLog->isChecked() && !m_session.isLogging())
         m_payloadLog->setChecked(false);
-}
-
-void MainWindow::appendBoundedDisplayText(const QString &text)
-{
-    constexpr int MaxDisplayCharacters = 200000;
-    QString display = text;
-    if (display.size() > MaxDisplayCharacters) {
-        const int excess = display.size() - MaxDisplayCharacters;
-        display.remove(0, excess);
-        m_displayTrimmedCharacters += excess;
-    }
-    const int currentCharacters = qMax(0, m_output->document()->characterCount() - 1);
-    const int removeCharacters = currentCharacters + display.size() - MaxDisplayCharacters;
-    if (removeCharacters > 0) {
-        QTextCursor trimCursor(m_output->document());
-        trimCursor.setPosition(0);
-        trimCursor.setPosition(removeCharacters, QTextCursor::KeepAnchor);
-        trimCursor.removeSelectedText();
-        m_displayTrimmedCharacters += removeCharacters;
-    }
-    QScrollBar *bar = m_output->verticalScrollBar();
-    const int oldScroll = bar->value();
-    m_output->moveCursor(QTextCursor::End);
-    m_output->insertPlainText(display);
-    if (m_autoScroll->isChecked())
-        bar->setValue(bar->maximum());
-    else
-        bar->setValue(oldScroll);
-    updateCounters();
 }
 
 void MainWindow::updateConnectionSummary()

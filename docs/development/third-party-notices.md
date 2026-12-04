@@ -11,3 +11,12 @@
 - Qt SerialPort provides serial-port configuration and I/O APIs; text encoding and terminal display are application responsibilities.
 
 References: [Qt Serial Port module and licenses](https://doc.qt.io/qt-6.12/qtserialport-index.html), [official Qt 5.15.2 source archive](https://download.qt.io/archive/qt/5.15/5.15.2/submodules/qtserialport-everywhere-src-5.15.2.tar.xz).
+
+## Unicode 13.0 East Asian Width data
+
+- The generated app/Unicode13EastAsianWidth.h table is derived from the Unicode 13.0.0 East Asian Width property file: [official Unicode 13.0.0 EastAsianWidth.txt](https://www.unicode.org/Public/13.0.0/ucd/EastAsianWidth.txt). The data was retrieved from the Unicode Consortium's [unicodetools 13.0.0 mirror](https://github.com/unicode-org/unicodetools/blob/main/unicodetools/data/ucd/13.0.0-Update/EastAsianWidth.txt).
+- Generation method: select rows whose property is W or F; add the file's documented default-W unassigned CJK ranges (3400..4DBF, 4E00..9FFF, F900..FAFF, 20000..2FFFD, 30000..3FFFD); sort and merge overlapping or adjacent ranges. This keeps only code point ranges needed by the application and does not copy the full UCD file.
+- The Unicode 13.0.0 source file identifies itself as Copyright 2020 Unicode, Inc. The derived table is modified/condensed data.
+- Copyright © 2020 Unicode, Inc.
+- Permission is hereby granted, free of charge, to any person obtaining a copy of data files and any associated documentation (the “Data Files”) to deal in the Data Files without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, and/or sell copies of the Data Files, and to permit persons to whom the Data Files are furnished to do so, provided that either (a) this copyright and permission notice appear with all copies of the Data Files, or (b) this copyright and permission notice appear in associated Documentation.
+- The Data Files are provided “AS IS”, without warranty of any kind, express or implied. The full Unicode License v3 applies: https://www.unicode.org/license.txt

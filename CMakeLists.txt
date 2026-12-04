@@ -19,6 +19,13 @@ add_executable(serial-session
     app/SerialPortWorker.h
     app/SerialSession.cpp
     app/SerialSession.h
+    app/TerminalModel.cpp
+    app/TerminalModel.h
+    app/TerminalParser.cpp
+    app/TerminalParser.h
+    app/TerminalWidget.cpp
+    app/TerminalWidget.h
+    app/Unicode13EastAsianWidth.h
 )
 
 target_link_libraries(serial-session PRIVATE

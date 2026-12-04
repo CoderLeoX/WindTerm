@@ -1,0 +1,280 @@
+#include "TerminalWidget.h"
+
+#include <QApplication>
+#include <QClipboard>
+#include <QColor>
+#include <QFontDatabase>
+#include <QFontMetrics>
+#include <QInputMethodEvent>
+#include <QKeyEvent>
+#include <QKeySequence>
+#include <QPainter>
+#include <QPalette>
+#include <QResizeEvent>
+#include <algorithm>
+
+TerminalWidget::TerminalWidget(QWidget *parent)
+    : QWidget(parent), m_parser(&m_model, [this](const QByteArray &bytes) {
+        emit sendRequested(bytes);
+    })
+{
+    setFocusPolicy(Qt::StrongFocus);
+    setAttribute(Qt::WA_InputMethodEnabled, true);
+    setAutoFillBackground(true);
+    setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    QFontMetrics metrics(font());
+    m_cellWidth = qMax(1, metrics.horizontalAdvance(QLatin1Char('M')));
+    m_cellHeight = qMax(1, metrics.height());
+    setMinimumSize(m_cellWidth + 2 * m_padding, m_cellHeight + 2 * m_padding);
+}
+
+QSize TerminalWidget::sizeHint() const
+{
+    return QSize(m_cellWidth * 80 + 2 * m_padding, m_cellHeight * 24 + 2 * m_padding);
+}
+
+void TerminalWidget::feedBytes(const QByteArray &bytes)
+{
+    if (bytes.isEmpty())
+        return;
+    m_parser.feed(bytes);
+    update();
+    emit parserCountersChanged();
+}
+
+void TerminalWidget::finishInput()
+{
+    m_parser.finish();
+    update();
+    emit parserCountersChanged();
+}
+
+void TerminalWidget::clearScreen()
+{
+    m_model.clear();
+    m_pausedFrame = QImage{};
+    update();
+}
+
+void TerminalWidget::setAutoScrollEnabled(bool enabled)
+{
+    if (m_autoScroll == enabled)
+        return;
+    if (!enabled)
+        m_pausedFrame = grab().toImage();
+    else
+        m_pausedFrame = QImage{};
+    m_autoScroll = enabled;
+    update();
+}
+
+void TerminalWidget::resizeModelToViewport()
+{
+    QFontMetrics metrics(font());
+    const int newCellWidth = qMax(1, metrics.horizontalAdvance(QLatin1Char('M')));
+    const int newCellHeight = qMax(1, metrics.height());
+    if (newCellWidth != m_cellWidth || newCellHeight != m_cellHeight) {
+        m_cellWidth = newCellWidth;
+        m_cellHeight = newCellHeight;
+    }
+    const int columns = qBound(1, (width() - 2 * m_padding) / m_cellWidth, 500);
+    const int rows = qBound(1, (height() - 2 * m_padding) / m_cellHeight, 200);
+    m_model.resize(columns, rows);
+}
+
+QColor TerminalWidget::resolveColor(const TerminalColor &color, bool foreground) const
+{
+    if (color.kind == TerminalColor::Rgb)
+        return QColor(color.red, color.green, color.blue);
+    const QColor defaultColor = palette().color(foreground ? QPalette::Text : QPalette::Base);
+    if (color.kind == TerminalColor::Default)
+        return defaultColor;
+
+    static const QColor ansi[] = {
+        QColor(0, 0, 0), QColor(205, 49, 49), QColor(13, 188, 121), QColor(229, 229, 16),
+        QColor(36, 114, 200), QColor(188, 63, 188), QColor(17, 168, 205), QColor(229, 229, 229),
+        QColor(102, 102, 102), QColor(241, 76, 76), QColor(35, 209, 139), QColor(245, 245, 67),
+        QColor(59, 142, 234), QColor(214, 112, 214), QColor(41, 184, 219), QColor(255, 255, 255)
+    };
+    const int index = qBound(0, color.index, 255);
+    if (index < 16)
+        return ansi[index];
+    if (index < 232) {
+        const int cube = index - 16;
+        const int values[] = {0, 95, 135, 175, 215, 255};
+        return QColor(values[cube / 36], values[(cube / 6) % 6], values[cube % 6]);
+    }
+    const int gray = 8 + (index - 232) * 10;
+    return QColor(gray, gray, gray);
+}
+
+void TerminalWidget::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    if (!m_autoScroll && !m_pausedFrame.isNull()) {
+        painter.drawImage(rect(), m_pausedFrame);
+        return;
+    }
+    const QColor defaultBackground = palette().color(QPalette::Base);
+    painter.fillRect(rect(), defaultBackground);
+    painter.setFont(font());
+    QFont styledFonts[8];
+    for (int flags = 0; flags < 8; ++flags) {
+        styledFonts[flags] = font();
+        styledFonts[flags].setBold(flags & 1);
+        styledFonts[flags].setItalic(flags & 2);
+        styledFonts[flags].setUnderline(flags & 4);
+    }
+    const QVector<TerminalCell> &cells = m_model.cells();
+    for (int row = 0; row < m_model.rows(); ++row) {
+        for (int column = 0; column < m_model.columns(); ++column) {
+            const TerminalCell &cell = cells.at(row * m_model.columns() + column);
+            if (cell.width == 0)
+                continue;
+            QColor foreground = resolveColor(cell.rendition.foreground, true);
+            QColor background = resolveColor(cell.rendition.background, false);
+            if (cell.rendition.inverse)
+                std::swap(foreground, background);
+            const int x = m_padding + column * m_cellWidth;
+            const int y = m_padding + row * m_cellHeight;
+            const int cellWidth = m_cellWidth * (cell.width == 2 ? 2 : 1);
+            painter.fillRect(QRect(x, y, cellWidth, m_cellHeight), background);
+            const int styleFlags = (cell.rendition.bold ? 1 : 0)
+                | (cell.rendition.italic ? 2 : 0) | (cell.rendition.underline ? 4 : 0);
+            painter.setFont(styledFonts[styleFlags]);
+            painter.setPen(foreground);
+            painter.drawText(QRect(x, y, cellWidth, m_cellHeight),
+                             Qt::AlignLeft | Qt::AlignVCenter,
+                             cell.text.isEmpty() ? QStringLiteral(" ") : cell.text);
+        }
+    }
+    if (m_model.cursorVisible()) {
+        const int x = m_padding + m_model.cursorColumn() * m_cellWidth;
+        const int y = m_padding + m_model.cursorRow() * m_cellHeight;
+        painter.setPen(palette().color(QPalette::Highlight));
+        painter.drawRect(QRect(x, y, m_cellWidth - 1, m_cellHeight - 1));
+    }
+}
+
+void TerminalWidget::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    resizeModelToViewport();
+    update();
+}
+
+void TerminalWidget::sendKeyBytes(const QByteArray &bytes)
+{
+    if (!bytes.isEmpty())
+        emit sendRequested(bytes);
+}
+
+void TerminalWidget::sendPasteText(const QString &text)
+{
+    const QByteArray utf8 = text.toUtf8();
+    QByteArray normalized;
+    normalized.reserve(utf8.size());
+    for (int i = 0; i < utf8.size(); ++i) {
+        const char byte = utf8.at(i);
+        if (byte == '\r') {
+            normalized.append('\r');
+            if (i + 1 < utf8.size() && utf8.at(i + 1) == '\n')
+                ++i;
+        } else if (byte == '\n') {
+            normalized.append('\r');
+        } else {
+            normalized.append(byte);
+        }
+    }
+    if (m_model.bracketedPaste())
+        normalized.prepend(QByteArray("\x1b[200~", 6)).append(QByteArray("\x1b[201~", 6));
+    sendKeyBytes(normalized);
+}
+
+void TerminalWidget::keyPressEvent(QKeyEvent *event)
+{
+    const Qt::KeyboardModifiers modifiers = event->modifiers();
+    if (modifiers & Qt::KeypadModifier) {
+        event->accept();
+        return;
+    }
+    if (event->matches(QKeySequence::Paste)) {
+        sendPasteText(QApplication::clipboard()->text());
+        event->accept();
+        return;
+    }
+    if (modifiers == Qt::ControlModifier && event->key() >= Qt::Key_A && event->key() <= Qt::Key_Z) {
+        sendKeyBytes(QByteArray(1, static_cast<char>(event->key() - Qt::Key_A + 1)));
+        event->accept();
+        return;
+    }
+    if (modifiers == Qt::ControlModifier && event->key() == Qt::Key_Space) {
+        sendKeyBytes(QByteArray(1, '\0'));
+        event->accept();
+        return;
+    }
+    const Qt::KeyboardModifiers controlAtModifiers = Qt::ControlModifier | Qt::ShiftModifier;
+    if ((modifiers == Qt::ControlModifier || modifiers == controlAtModifiers)
+        && (event->key() == Qt::Key_At || event->text() == QStringLiteral("@"))) {
+        sendKeyBytes(QByteArray(1, '\0'));
+        event->accept();
+        return;
+    }
+
+    const bool altOnly = (modifiers & Qt::AltModifier)
+        && !(modifiers & (Qt::ControlModifier | Qt::MetaModifier | Qt::KeypadModifier));
+    if (altOnly && !event->text().isEmpty()) {
+        sendKeyBytes(event->text().toUtf8());
+        event->accept();
+        return;
+    }
+
+    const bool noModifiers = !(modifiers & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier | Qt::KeypadModifier));
+    if (!noModifiers && !(modifiers == Qt::ShiftModifier)) {
+        event->accept();
+        return;
+    }
+
+    QByteArray bytes;
+    switch (event->key()) {
+    case Qt::Key_Return: case Qt::Key_Enter: bytes = QByteArray(1, '\r'); break;
+    case Qt::Key_Backspace: bytes = QByteArray(1, '\x7f'); break;
+    case Qt::Key_Tab: bytes = QByteArray(1, '\t'); break;
+    case Qt::Key_Escape: bytes = QByteArray(1, '\x1b'); break;
+    case Qt::Key_Up: bytes = m_model.applicationCursorKeys() ? "\x1bOA" : "\x1b[A"; break;
+    case Qt::Key_Down: bytes = m_model.applicationCursorKeys() ? "\x1bOB" : "\x1b[B"; break;
+    case Qt::Key_Right: bytes = m_model.applicationCursorKeys() ? "\x1bOC" : "\x1b[C"; break;
+    case Qt::Key_Left: bytes = m_model.applicationCursorKeys() ? "\x1bOD" : "\x1b[D"; break;
+    case Qt::Key_Home: bytes = "\x1b[H"; break;
+    case Qt::Key_End: bytes = "\x1b[F"; break;
+    case Qt::Key_Insert: bytes = "\x1b[2~"; break;
+    case Qt::Key_Delete: bytes = "\x1b[3~"; break;
+    case Qt::Key_PageUp: bytes = "\x1b[5~"; break;
+    case Qt::Key_PageDown: bytes = "\x1b[6~"; break;
+    default: break;
+    }
+    if (event->key() >= Qt::Key_F1 && event->key() <= Qt::Key_F4)
+        bytes = QByteArray("\x1bO") + static_cast<char>('P' + event->key() - Qt::Key_F1);
+    else if (event->key() >= Qt::Key_F5 && event->key() <= Qt::Key_F12) {
+        static const int functionNumbers[] = {15, 17, 18, 19, 20, 21, 23, 24};
+        bytes = QByteArray("\x1b[") + QByteArray::number(functionNumbers[event->key() - Qt::Key_F5]) + '~';
+    }
+    if ((modifiers & Qt::ShiftModifier) && !bytes.isEmpty()) {
+        event->accept();
+        return;
+    }
+    if (bytes.isEmpty() && !event->text().isEmpty()) {
+        const QVector<uint> scalars = event->text().toUcs4();
+        if (!scalars.isEmpty() && scalars.first() >= 0x20 && scalars.first() != 0x7f)
+            bytes = event->text().toUtf8();
+    }
+    sendKeyBytes(bytes);
+    event->accept();
+}
+
+void TerminalWidget::inputMethodEvent(QInputMethodEvent *event)
+{
+    if (!event->commitString().isEmpty())
+        sendKeyBytes(event->commitString().toUtf8());
+    event->accept();
+}
