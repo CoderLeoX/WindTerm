@@ -4,6 +4,7 @@
 #include "RawTcpSession.h"
 #include "TelnetSession.h"
 #include "SshSession.h"
+#include "SftpSession.h"
 #include "TerminalWidget.h"
 
 #include <QMap>
@@ -20,6 +21,7 @@ class QLineEdit;
 class QSpinBox;
 class QGroupBox;
 class QDialog;
+class SftpBrowserDialog;
 
 class MainWindow final : public QMainWindow
 {
@@ -44,11 +46,17 @@ private:
                            const QString &keyType, const QString &fingerprint);
     void showCredentialsPrompt(quint64 requestId, bool privateKey);
     void closeSshPrompt();
+    void openSftpBrowser();
+    void showSftpHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
+                               const QString &keyType, const QString &fingerprint);
+    void showSftpCredentialsPrompt(quint64 requestId, bool privateKey);
+    void closeSftpPrompt();
 
     SerialSession m_session;
     RawTcpSession m_tcpSession;
     TelnetSession m_telnetSession;
     SshSession m_sshSession;
+    SftpSession m_sftpSession;
     ByteSession *m_activeSession = nullptr;
     QComboBox *m_transport = nullptr;
     QGroupBox *m_serialConfig = nullptr;
@@ -71,12 +79,15 @@ private:
     TerminalWidget *m_terminal = nullptr;
     QPushButton *m_connect = nullptr;
     QPushButton *m_cancel = nullptr;
+    QPushButton *m_sftpButton = nullptr;
     QPushButton *m_clear = nullptr;
     QLabel *m_connectionSummary = nullptr;
     QLabel *m_counters = nullptr;
     QTimer *m_rxDrainTimer = nullptr;
     QTimer *m_portPollTimer = nullptr;
     QPointer<QDialog> m_sshPrompt;
+    QPointer<QDialog> m_sftpPrompt;
+    QPointer<SftpBrowserDialog> m_sftpDialog;
     QMap<QString, QString> m_knownPorts;
     bool m_portCatalogInitialized = false;
     bool m_finishTerminalInputPending = false;

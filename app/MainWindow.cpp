@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "SftpBrowserDialog.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -20,6 +21,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QStandardPaths>
+#include <QDir>
 
 #include <utility>
 
@@ -124,8 +127,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_connect = new QPushButton(QStringLiteral("Connect"), central);
     m_cancel = new QPushButton(QStringLiteral("Cancel connection"), central);
     m_cancel->setEnabled(false);
+    m_sftpButton = new QPushButton(QStringLiteral("Open SFTP browser"), central);
+    m_sftpButton->setEnabled(false);
+    m_sftpButton->hide();
     connectionRow->addWidget(m_connect);
     connectionRow->addWidget(m_cancel);
+    connectionRow->addWidget(m_sftpButton);
     layout->addLayout(connectionRow);
 
     m_terminal = new TerminalWidget(central);
@@ -149,6 +156,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshPorts);
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
+    connect(m_sftpButton, &QPushButton::clicked, this, &MainWindow::openSftpBrowser);
     connect(m_transport, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::selectTransport);
     connect(m_host, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
     connect(m_tcpPort, qOverload<int>(&QSpinBox::valueChanged), this, [this] { updateConnectionSummary(); });
@@ -241,6 +249,30 @@ MainWindow::MainWindow(QWidget *parent)
             this, &MainWindow::showHostKeyPrompt);
     connect(&m_sshSession, &SshSession::credentialsRequested,
             this, &MainWindow::showCredentialsPrompt);
+    connect(&m_sftpSession, &SftpSession::hostKeyVerificationRequested,
+            this, &MainWindow::showSftpHostKeyPrompt);
+    connect(&m_sftpSession, &SftpSession::credentialsRequested,
+            this, &MainWindow::showSftpCredentialsPrompt);
+    connect(&m_sftpSession, &SftpSession::progressChanged, this,
+            [this](quint64, const QString &phase) {
+        statusBar()->showMessage(QStringLiteral("SFTP: %1").arg(phase));
+    });
+    connect(&m_sftpSession, &SftpSession::errorOccurred, this,
+            [this](quint64, const QString &message) {
+        statusBar()->showMessage(QStringLiteral("SFTP: %1").arg(message), 15000);
+    });
+    connect(&m_sftpSession, &SftpSession::stateChanged, this,
+            [this](quint64 id, const QString &state) {
+        if (id == m_sftpSession.requestId() && state != QStringLiteral("Opening")
+            && state != QStringLiteral("Cancelling"))
+            closeSftpPrompt();
+        if (m_sftpButton)
+            m_sftpButton->setEnabled(m_sshSession.isConnected()
+                                     && (state == QStringLiteral("Disconnected")
+                                         || state == QStringLiteral("Error")
+                                         || state == QStringLiteral("Cancelled")
+                                         || state == QStringLiteral("Connected")));
+    });
 
     restoreSettings();
     refreshPorts();
@@ -255,6 +287,10 @@ MainWindow::MainWindow(QWidget *parent)
 MainWindow::~MainWindow()
 {
     saveSettings();
+    closeSftpPrompt();
+    if (m_sftpDialog)
+        m_sftpDialog->close();
+    m_sftpSession.shutdown();
     m_session.disconnectPort();
     m_tcpSession.disconnectSession();
     m_telnetSession.disconnectSession();
@@ -329,6 +365,8 @@ void MainWindow::selectTransport(int index)
     m_serialConfig->setVisible(m_activeSession == &m_session);
     m_tcpConfig->setVisible(m_activeSession != &m_session);
     m_sshConfig->setVisible(m_activeSession == &m_sshSession);
+    m_sftpButton->setVisible(m_activeSession == &m_sshSession);
+    m_sftpButton->setEnabled(m_activeSession == &m_sshSession && m_sshSession.isConnected());
     m_finishTerminalInputPending = false;
     updateConnectionSummary();
     updateCounters();
@@ -336,6 +374,18 @@ void MainWindow::selectTransport(int index)
 
 void MainWindow::handleSessionState(ByteSession *session, const QString &state)
 {
+    if (session == &m_sshSession) {
+        const bool ended = state == QStringLiteral("Disconnected") || state == QStringLiteral("Error")
+            || state == QStringLiteral("Cancelled");
+        if (ended) {
+            closeSftpPrompt();
+            if (m_sftpDialog)
+                m_sftpDialog->close();
+            m_sftpSession.disconnectSession();
+        }
+        if (m_sftpButton)
+            m_sftpButton->setEnabled(m_activeSession == &m_sshSession && state == QStringLiteral("Connected"));
+    }
     if (session != m_activeSession)
         return;
     m_sessionState = state;
@@ -375,6 +425,50 @@ void MainWindow::handleSessionState(ByteSession *session, const QString &state)
     if (state == QStringLiteral("Connected"))
         m_terminal->setFocus(Qt::OtherFocusReason);
     updateCounters();
+}
+
+void MainWindow::openSftpBrowser()
+{
+    if (!m_sshSession.isConnected()) {
+        statusBar()->showMessage(QStringLiteral("Connect the SSH shell before opening its SFTP browser."));
+        return;
+    }
+    if (m_sftpDialog) {
+        m_sftpDialog->show();
+        m_sftpDialog->raise();
+        m_sftpDialog->activateWindow();
+        if (m_sftpSession.sessionState() == QStringLiteral("Disconnected")
+            || m_sftpSession.sessionState() == QStringLiteral("Error")
+            || m_sftpSession.sessionState() == QStringLiteral("Cancelled")) {
+            const QString configDirectory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+            const QString knownHosts = configDirectory.isEmpty()
+                ? QString() : QDir(configDirectory).filePath(QStringLiteral("ssh/known_hosts"));
+            const bool privateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
+            m_sftpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()),
+                m_sshUsername->text(), privateKey, m_sshKeyPath->text(), knownHosts);
+        }
+        return;
+    }
+    auto *dialog = new SftpBrowserDialog(&m_sftpSession, this);
+    m_sftpDialog = dialog;
+    connect(dialog, &QObject::destroyed, this, [this, dialog] {
+        if (m_sftpDialog == dialog)
+            m_sftpDialog.clear();
+    });
+    dialog->show();
+    if (m_sftpSession.isConnected()) {
+        dialog->onSftpConnected();
+        return;
+    }
+    const QString configDirectory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    const QString knownHosts = configDirectory.isEmpty()
+        ? QString() : QDir(configDirectory).filePath(QStringLiteral("ssh/known_hosts"));
+    const bool privateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
+    if (!m_sftpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()),
+                                     m_sshUsername->text(), privateKey,
+                                     m_sshKeyPath->text(), knownHosts)) {
+        statusBar()->showMessage(QStringLiteral("Could not start the independent SFTP connection."), 10000);
+    }
 }
 
 void MainWindow::connectOrDisconnect()
@@ -688,5 +782,122 @@ void MainWindow::closeSshPrompt()
     QDialog *dialog = m_sshPrompt.data();
     m_sshPrompt.clear();
     dialog->setProperty("sshResponseSent", true);
+    dialog->close();
+}
+
+void MainWindow::showSftpHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
+                                       const QString &keyType, const QString &fingerprint)
+{
+    if (requestId != m_sftpSession.requestId() || !m_sftpSession.isOpening())
+        return;
+    closeSftpPrompt();
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(false);
+    dialog->setWindowTitle(QStringLiteral("Verify SFTP SSH host key"));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *details = new QLabel(QStringLiteral(
+        "This SFTP browser opens a second SSH connection. Verify its host key independently before accepting.\n\n"
+        "Host: %1\nPort: %2\nKey type: %3\nSHA-256 fingerprint: %4\n\n"
+        "Trust once applies only to this SFTP connection. Trust and save stores it in this app's SSH known-hosts file.")
+        .arg(host).arg(port).arg(keyType, fingerprint), dialog);
+    details->setWordWrap(true);
+    layout->addWidget(details);
+    auto *buttons = new QHBoxLayout;
+    auto *reject = new QPushButton(QStringLiteral("Reject"), dialog);
+    auto *once = new QPushButton(QStringLiteral("Trust once"), dialog);
+    auto *save = new QPushButton(QStringLiteral("Trust and save"), dialog);
+    buttons->addWidget(reject);
+    buttons->addStretch(1);
+    buttons->addWidget(once);
+    buttons->addWidget(save);
+    layout->addLayout(buttons);
+    dialog->setProperty("sftpResponseSent", false);
+    m_sftpPrompt = dialog;
+    const auto answer = [this, dialog, requestId](SftpSession::HostKeyDecision decision) {
+        dialog->setProperty("sftpResponseSent", true);
+        if (requestId == m_sftpSession.requestId() && m_sftpSession.isOpening())
+            m_sftpSession.answerHostKey(requestId, decision);
+        dialog->close();
+    };
+    connect(reject, &QPushButton::clicked, this, [answer] { answer(SftpSession::HostKeyDecision::Reject); });
+    connect(once, &QPushButton::clicked, this, [answer] { answer(SftpSession::HostKeyDecision::TrustOnce); });
+    connect(save, &QPushButton::clicked, this, [answer] { answer(SftpSession::HostKeyDecision::TrustAndSave); });
+    connect(dialog, &QDialog::finished, this, [this, dialog, requestId] {
+        if (!dialog->property("sftpResponseSent").toBool()
+            && requestId == m_sftpSession.requestId() && m_sftpSession.isOpening())
+            m_sftpSession.answerHostKey(requestId, SftpSession::HostKeyDecision::Reject);
+        if (m_sftpPrompt == dialog)
+            m_sftpPrompt.clear();
+    });
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void MainWindow::showSftpCredentialsPrompt(quint64 requestId, bool privateKey)
+{
+    if (requestId != m_sftpSession.requestId() || !m_sftpSession.isOpening())
+        return;
+    closeSftpPrompt();
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(false);
+    dialog->setWindowTitle(privateKey ? QStringLiteral("SFTP private-key passphrase")
+                                     : QStringLiteral("SFTP SSH password"));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *details = new QLabel(privateKey
+        ? QStringLiteral("Enter the key passphrase again for the separate SFTP connection. It is transient and not saved.")
+        : QStringLiteral("Enter the account password again for the separate SFTP connection. It is transient and not saved."), dialog);
+    details->setWordWrap(true);
+    layout->addWidget(details);
+    auto *secret = new QLineEdit(dialog);
+    secret->setEchoMode(QLineEdit::Password);
+    layout->addWidget(secret);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Continue"));
+    layout->addWidget(buttons);
+    dialog->setProperty("sftpResponseSent", false);
+    m_sftpPrompt = dialog;
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, dialog, secret, requestId] {
+        dialog->setProperty("sftpResponseSent", true);
+        if (requestId == m_sftpSession.requestId() && m_sftpSession.isOpening()) {
+            QString text = secret->text();
+            QByteArray bytes = text.toUtf8();
+            text.fill(QChar(u'\0'));
+            secret->clear();
+            m_sftpSession.provideSecret(requestId, std::move(bytes));
+        } else {
+            secret->clear();
+        }
+        dialog->close();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, [this, requestId, dialog] {
+        dialog->setProperty("sftpResponseSent", true);
+        if (requestId == m_sftpSession.requestId() && m_sftpSession.isOpening())
+            m_sftpSession.cancelOpening();
+        dialog->close();
+    });
+    connect(dialog, &QDialog::finished, this, [this, dialog, requestId, secret] {
+        secret->clear();
+        if (!dialog->property("sftpResponseSent").toBool()
+            && requestId == m_sftpSession.requestId() && m_sftpSession.isOpening())
+            m_sftpSession.cancelOpening();
+        if (m_sftpPrompt == dialog)
+            m_sftpPrompt.clear();
+    });
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+    secret->setFocus(Qt::OtherFocusReason);
+}
+
+void MainWindow::closeSftpPrompt()
+{
+    if (!m_sftpPrompt)
+        return;
+    QDialog *dialog = m_sftpPrompt.data();
+    m_sftpPrompt.clear();
+    dialog->setProperty("sftpResponseSent", true);
     dialog->close();
 }

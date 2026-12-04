@@ -1,0 +1,590 @@
+diff --git a/include/libssh/libssh.h b/include/libssh/libssh.h
+index 190002b..81d828c 100644
+--- a/include/libssh/libssh.h
++++ b/include/libssh/libssh.h
+@@ -521,6 +521,9 @@ LIBSSH_API void ssh_channel_set_blocking(ssh_channel channel, int blocking);
+ LIBSSH_API void ssh_channel_set_counter(ssh_channel channel,
+                                         ssh_counter counter);
+ LIBSSH_API int ssh_channel_write(ssh_channel channel, const void *data, uint32_t len);
++/* Internal application patch API: bound the complete write operation in milliseconds. */
++LIBSSH_API int ssh_channel_write_timeout(ssh_channel channel, const void *data,
++                                        uint32_t len, int timeout_ms);
+ LIBSSH_API int ssh_channel_write_stderr(ssh_channel channel,
+                                         const void *data,
+                                         uint32_t len);
+diff --git a/include/libssh/sftp.h b/include/libssh/sftp.h
+index f401ec0..df2682b 100644
+--- a/include/libssh/sftp.h
++++ b/include/libssh/sftp.h
+@@ -65,6 +65,9 @@ extern "C" {
+ #endif /* _WIN32 */
+ 
+ #define LIBSFTP_VERSION 3
++#define LIBSSH_SFTP_PACKET_LIMIT_BYTES 0x00800000u
++/* Application distribution policy; returns the linked library's single-packet cap. */
++LIBSSH_API uint32_t sftp_packet_size_limit(void);
+ 
+ typedef struct sftp_attributes_struct* sftp_attributes;
+ typedef struct sftp_client_message_struct* sftp_client_message;
+diff --git a/include/libssh/sftp_priv.h b/include/libssh/sftp_priv.h
+index 0ddb5b5..521d74f 100644
+--- a/include/libssh/sftp_priv.h
++++ b/include/libssh/sftp_priv.h
+@@ -22,12 +22,27 @@
+ #define SFTP_PRIV_H
+ 
+ #include <stdbool.h>
++#include "libssh/sftp.h"
++#include "libssh/misc.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-sftp_packet sftp_packet_read(sftp_session sftp);
++/* Private allocation wrapper: the public session struct remains byte-for-byte
++ * unchanged and is the first member, preserving the public pointer value. */
++struct sftp_session_private {
++    struct sftp_session_struct public;
++    struct ssh_timestamp *operation_deadline;
++    bool server_mode;
++};
++
++static inline struct sftp_session_private *sftp_session_private(sftp_session sftp)
++{
++    return (struct sftp_session_private *)sftp;
++}
++
++sftp_packet sftp_packet_read(sftp_session sftp, struct ssh_timestamp *deadline);
+ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload);
+ void sftp_packet_free(sftp_packet packet);
+ int buffer_add_attributes(ssh_buffer buffer, sftp_attributes attr);
+@@ -60,7 +75,7 @@ void sftp_set_error(sftp_session sftp, int errnum);
+ 
+ void sftp_message_free(sftp_message msg);
+ 
+-int sftp_read_and_dispatch(sftp_session sftp);
++int sftp_read_and_dispatch(sftp_session sftp, struct ssh_timestamp *deadline);
+ 
+ sftp_message sftp_dequeue(sftp_session sftp, uint32_t id);
+ 
+diff --git a/src/channels.c b/src/channels.c
+index 8f68257..c529ac2 100644
+--- a/src/channels.c
++++ b/src/channels.c
+@@ -1557,15 +1557,23 @@ int ssh_channel_flush(ssh_channel channel)
+     return ssh_blocking_flush(channel->session, SSH_TIMEOUT_DEFAULT);
+ }
+ 
+-static int channel_write_common(ssh_channel channel,
+-                                const void *data,
+-                                uint32_t len, int is_stderr)
++static int channel_write_common_timeout(ssh_channel channel,
++                                       const void *data,
++                                       uint32_t len,
++                                       int is_stderr,
++                                       int timeout_ms)
+ {
+     ssh_session session = NULL;
+     uint32_t origlen = len;
+     uint32_t effectivelen;
++    struct ssh_timestamp deadline;
++    const bool bounded = timeout_ms >= 0;
+     int rc;
+ 
++    if (bounded) {
++        ssh_timestamp_init(&deadline);
++    }
++
+     if (channel == NULL) {
+         return -1;
+     }
+@@ -1604,8 +1612,14 @@ static int channel_write_common(ssh_channel channel,
+     }
+ 
+     if (ssh_waitsession_unblocked(session) == 0) {
++        const int wait_ms = bounded ? ssh_timeout_update(&deadline, timeout_ms)
++                                    : SSH_TIMEOUT_DEFAULT;
++        if (bounded && wait_ms == 0) {
++            rc = SSH_AGAIN;
++            goto out;
++        }
+         rc = ssh_handle_packets_termination(session,
+-                                            SSH_TIMEOUT_DEFAULT,
++                                            wait_ms,
+                                             ssh_waitsession_unblocked,
+                                             session);
+         if (rc == SSH_ERROR || !ssh_waitsession_unblocked(session))
+@@ -1620,11 +1634,18 @@ static int channel_write_common(ssh_channel channel,
+                     len);
+             /* When the window is zero, wait for it to grow */
+             if (channel->remote_window == 0) {
++                int wait_ms;
+                 /* nothing can be written */
+                 SSH_LOG(SSH_LOG_DEBUG, "Wait for a growing window message...");
++                wait_ms = bounded ? ssh_timeout_update(&deadline, timeout_ms)
++                                  : SSH_TIMEOUT_DEFAULT;
++                if (bounded && wait_ms == 0) {
++                    rc = SSH_AGAIN;
++                    goto out;
++                }
+                 rc = ssh_handle_packets_termination(
+                     session,
+-                    SSH_TIMEOUT_DEFAULT,
++                    wait_ms,
+                     ssh_channel_waitwindow_termination,
+                     channel);
+                 if (rc == SSH_ERROR ||
+@@ -1695,10 +1716,25 @@ static int channel_write_common(ssh_channel channel,
+         }
+     }
+ 
+-    /* it's a good idea to flush the socket now */
+-    rc = ssh_channel_flush(channel);
+-    if (rc == SSH_ERROR) {
+-        goto error;
++    /* Flush using the same absolute deadline as window/rekey waits. */
++    if (bounded) {
++        const int wait_ms = ssh_timeout_update(&deadline, timeout_ms);
++        if (wait_ms == 0) {
++            ssh_set_error(session, SSH_FATAL, "Timed out during bounded channel write");
++            return SSH_ERROR;
++        }
++        rc = ssh_blocking_flush(session, wait_ms);
++        if (rc != SSH_OK) {
++            if (rc == SSH_AGAIN) {
++                ssh_set_error(session, SSH_FATAL, "Timed out during bounded channel write flush");
++            }
++            return SSH_ERROR;
++        }
++    } else {
++        rc = ssh_channel_flush(channel);
++        if (rc == SSH_ERROR) {
++            goto error;
++        }
+     }
+ 
+ out:
+@@ -1710,6 +1746,14 @@ error:
+     return SSH_ERROR;
+ }
+ 
++static int channel_write_common(ssh_channel channel,
++                                const void *data,
++                                uint32_t len,
++                                int is_stderr)
++{
++    return channel_write_common_timeout(channel, data, len, is_stderr, -1);
++}
++
+ /**
+  * @brief Get the remote window size.
+  *
+@@ -1750,6 +1794,21 @@ int ssh_channel_write(ssh_channel channel, const void *data, uint32_t len)
+     return channel_write_common(channel, data, len, 0);
+ }
+ 
++int ssh_channel_write_timeout(ssh_channel channel,
++                              const void *data,
++                              uint32_t len,
++                              int timeout_ms)
++{
++    if (channel == NULL) {
++        return SSH_ERROR;
++    }
++    if (timeout_ms < 0) {
++        ssh_set_error_invalid(channel->session);
++        return SSH_ERROR;
++    }
++    return channel_write_common_timeout(channel, data, len, 0, timeout_ms);
++}
++
+ /**
+  * @brief Check if the channel is open or not.
+  *
+diff --git a/src/libssh.map b/src/libssh.map
+index 81e80d7..c7aa541 100644
+--- a/src/libssh.map
++++ b/src/libssh.map
+@@ -510,6 +510,8 @@ LIBSSH_4_11_0    # Released
+ LIBSSH_4_12_0    # Released
+ {
+     global:
++        sftp_packet_size_limit;
++        ssh_channel_write_timeout;
+         ssh_session_kex_is_gss;
+         ssh_userauth_gssapi_keyex;
+ } LIBSSH_4_11_0;
+diff --git a/src/sftp.c b/src/sftp.c
+index 562efbd..31be6c2 100644
+--- a/src/sftp.c
++++ b/src/sftp.c
+@@ -117,7 +117,7 @@ sftp_session sftp_new(ssh_session session)
+         return NULL;
+     }
+ 
+-    sftp = calloc(1, sizeof(struct sftp_session_struct));
++    sftp = calloc(1, sizeof(struct sftp_session_private));
+     if (sftp == NULL) {
+         ssh_set_error_oom(session);
+ 
+@@ -198,7 +198,7 @@ sftp_new_channel(ssh_session session, ssh_channel channel)
+         return NULL;
+     }
+ 
+-    sftp = calloc(1, sizeof(struct sftp_session_struct));
++    sftp = calloc(1, sizeof(struct sftp_session_private));
+     if (sftp == NULL) {
+         ssh_set_error_oom(session);
+         return NULL;
+@@ -254,11 +254,12 @@ sftp_server_new(ssh_session session, ssh_channel chan)
+ {
+     sftp_session sftp = NULL;
+ 
+-    sftp = calloc(1, sizeof(struct sftp_session_struct));
++    sftp = calloc(1, sizeof(struct sftp_session_private));
+     if (sftp == NULL) {
+         ssh_set_error_oom(session);
+         return NULL;
+     }
++    sftp_session_private(sftp)->server_mode = true;
+ 
+     sftp->read_packet = calloc(1, sizeof(struct sftp_packet_struct));
+     if (sftp->read_packet == NULL) {
+@@ -343,6 +344,7 @@ void sftp_server_free(sftp_session sftp)
+     SAFE_FREE(sftp->read_packet);
+ 
+     sftp_ext_free(sftp->ext);
++    SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
+ 
+     SAFE_FREE(sftp);
+ }
+@@ -379,6 +381,7 @@ void sftp_free(sftp_session sftp)
+ 
+     sftp_ext_free(sftp->ext);
+     sftp_limits_free(sftp->limits);
++    SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
+ 
+     id_it = ssh_list_get_iterator(sftp->outstanding_ids);
+     for (; id_it != NULL; id_it = id_it->next) {
+@@ -489,7 +492,8 @@ int sftp_init(sftp_session sftp)
+ 
+     SSH_BUFFER_FREE(buffer);
+ 
+-    packet = sftp_packet_read(sftp);
++    packet = sftp_packet_read(sftp, sftp_session_private(sftp)->operation_deadline);
++    SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
+     if (packet == NULL) {
+         return -1;
+     }
+diff --git a/src/sftp_common.c b/src/sftp_common.c
+index 006c41b..5a35de6 100644
+--- a/src/sftp_common.c
++++ b/src/sftp_common.c
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ 
+ #include <ctype.h>
++#include <string.h>
+ 
+ #include "libssh/sftp.h"
+ #include "libssh/sftp_priv.h"
+@@ -36,10 +37,47 @@
+ 
+ #ifdef WITH_SFTP
+ 
+-/* Buffer size maximum is 256M */
+-#define SFTP_PACKET_SIZE_MAX 0x10000000
++/* This bounds one inbound packet, not total application process memory. */
++#define SFTP_PACKET_SIZE_MAX LIBSSH_SFTP_PACKET_LIMIT_BYTES
++#define SFTP_OPERATION_DEADLINE_MS 10000
+ 
+-sftp_packet sftp_packet_read(sftp_session sftp)
++static struct ssh_timestamp *sftp_deadline_start(sftp_session sftp)
++{
++    if (sftp_session_private(sftp)->operation_deadline == NULL) {
++        sftp_session_private(sftp)->operation_deadline = malloc(sizeof(*sftp_session_private(sftp)->operation_deadline));
++        if (sftp_session_private(sftp)->operation_deadline == NULL) {
++            ssh_set_error_oom(sftp->session);
++            sftp_set_error(sftp, SSH_FX_FAILURE);
++            return NULL;
++        }
++        ssh_timestamp_init(sftp_session_private(sftp)->operation_deadline);
++    }
++    return sftp_session_private(sftp)->operation_deadline;
++}
++
++static int sftp_deadline_remaining(sftp_session sftp,
++                                   struct ssh_timestamp *deadline)
++{
++    int remaining;
++
++    if (deadline == NULL) {
++        return SSH_TIMEOUT_DEFAULT;
++    }
++    remaining = ssh_timeout_update(deadline, SFTP_OPERATION_DEADLINE_MS);
++    if (remaining == 0) {
++        ssh_set_error(sftp->session, SSH_FATAL,
++                      "SFTP request exceeded its 10 second absolute deadline");
++        sftp_set_error(sftp, SSH_FX_FAILURE);
++    }
++    return remaining;
++}
++
++uint32_t sftp_packet_size_limit(void)
++{
++    return SFTP_PACKET_SIZE_MAX;
++}
++
++sftp_packet sftp_packet_read(sftp_session sftp, struct ssh_timestamp *deadline)
+ {
+     uint8_t tmpbuf[4];
+     uint8_t *buffer = NULL;
+@@ -76,7 +114,21 @@ sftp_packet sftp_packet_read(sftp_session sftp)
+         int s;
+ 
+         /* read from channel until 4 bytes have been read or an error occurs */
+-        s = ssh_channel_read(sftp->channel, tmpbuf + nread, 4 - nread, 0);
++        const int timeout_ms = sftp_deadline_remaining(sftp, deadline);
++        if (deadline != NULL && timeout_ms == 0) {
++            goto error;
++        }
++        s = deadline != NULL
++            ? ssh_channel_read_timeout(sftp->channel, tmpbuf + nread,
++                                       4 - nread, 0, timeout_ms)
++            : ssh_channel_read(sftp->channel, tmpbuf + nread, 4 - nread, 0);
++        if (s == SSH_AGAIN && deadline != NULL) {
++            sftp_deadline_remaining(sftp, deadline);
++            ssh_set_error(sftp->session, SSH_FATAL,
++                          "SFTP packet read exceeded its absolute deadline");
++            sftp_set_error(sftp, SSH_FX_FAILURE);
++            goto error;
++        }
+         if (s < 0) {
+             goto error;
+         } else if (s == 0) {
+@@ -107,7 +159,20 @@ sftp_packet sftp_packet_read(sftp_session sftp)
+     }
+ 
+     do {
+-        nread = ssh_channel_read(sftp->channel, tmpbuf, 1, 0);
++        const int timeout_ms = sftp_deadline_remaining(sftp, deadline);
++        if (deadline != NULL && timeout_ms == 0) {
++            goto error;
++        }
++        nread = deadline != NULL
++            ? ssh_channel_read_timeout(sftp->channel, tmpbuf, 1, 0, timeout_ms)
++            : ssh_channel_read(sftp->channel, tmpbuf, 1, 0);
++        if (nread == SSH_AGAIN && deadline != NULL) {
++            sftp_deadline_remaining(sftp, deadline);
++            ssh_set_error(sftp->session, SSH_FATAL,
++                          "SFTP packet read exceeded its absolute deadline");
++            sftp_set_error(sftp, SSH_FX_FAILURE);
++            goto error;
++        }
+         if (nread < 0) {
+             goto error;
+         } else if (nread == 0) {
+@@ -141,7 +206,20 @@ sftp_packet sftp_packet_read(sftp_session sftp)
+         goto error;
+     }
+     while (size > 0 && size < SFTP_PACKET_SIZE_MAX) {
+-        nread = ssh_channel_read(sftp->channel, buffer, size, 0);
++        const int timeout_ms = sftp_deadline_remaining(sftp, deadline);
++        if (deadline != NULL && timeout_ms == 0) {
++            goto error;
++        }
++        nread = deadline != NULL
++            ? ssh_channel_read_timeout(sftp->channel, buffer, size, 0, timeout_ms)
++            : ssh_channel_read(sftp->channel, buffer, size, 0);
++        if (nread == SSH_AGAIN && deadline != NULL) {
++            sftp_deadline_remaining(sftp, deadline);
++            ssh_set_error(sftp->session, SSH_FATAL,
++                          "SFTP packet read exceeded its absolute deadline");
++            sftp_set_error(sftp, SSH_FX_FAILURE);
++            goto error;
++        }
+         if (nread < 0) {
+             /* TODO: check if there are cases where an error needs to be set here */
+             goto error;
+@@ -181,6 +259,9 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
+     uint32_t payload_size;
+     int size;
+     int rc;
++    int remaining;
++    struct ssh_timestamp *deadline = NULL;
++    struct ssh_timestamp server_deadline;
+ 
+     /* Add size of type */
+     payload_size = ssh_buffer_get_len(payload) + sizeof(uint8_t);
+@@ -194,19 +275,36 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
+         return -1;
+     }
+ 
+-    size = ssh_channel_write(sftp->channel,
+-                             ssh_buffer_get(payload),
+-                             ssh_buffer_get_len(payload));
+-    if (size < 0) {
+-        sftp_set_error(sftp, SSH_FX_FAILURE);
+-        return -1;
++    if (ssh_is_blocking(sftp->session)) {
++        if (sftp_session_private(sftp)->server_mode) {
++            /* A server reply is one operation; it has no response-read phase. */
++            ssh_timestamp_init(&server_deadline);
++            deadline = &server_deadline;
++        } else {
++            /* Client request and response share this session-owned deadline. */
++            deadline = sftp_deadline_start(sftp);
++            if (deadline == NULL) {
++                return SSH_ERROR;
++            }
++        }
++        remaining = sftp_deadline_remaining(sftp, deadline);
++        if (remaining == 0) {
++            return SSH_ERROR;
++        }
++        size = ssh_channel_write_timeout(sftp->channel,
++                                         ssh_buffer_get(payload),
++                                         ssh_buffer_get_len(payload),
++                                         remaining);
++    } else {
++        size = ssh_channel_write(sftp->channel,
++                                 ssh_buffer_get(payload),
++                                 ssh_buffer_get_len(payload));
+     }
+-
+-    if ((uint32_t)size != ssh_buffer_get_len(payload)) {
+-        SSH_LOG(SSH_LOG_PACKET,
+-                "Had to write %" PRIu32 " bytes, wrote only %d",
+-                ssh_buffer_get_len(payload),
+-                size);
++    if (size < 0 || (uint32_t)size != ssh_buffer_get_len(payload)) {
++        ssh_set_error(sftp->session, SSH_FATAL,
++                      "SFTP request write failed or exceeded its absolute deadline");
++        sftp_set_error(sftp, SSH_FX_FAILURE);
++        return SSH_ERROR;
+     }
+ 
+     return size;
+@@ -521,6 +619,7 @@ static sftp_attributes sftp_parse_attr_3(sftp_session sftp,
+                                          int expectname)
+ {
+     sftp_attributes attr;
++    ssh_string raw_name = NULL;
+     int rc;
+ 
+     attr = calloc(1, sizeof(struct sftp_attributes_struct));
+@@ -531,9 +630,22 @@ static sftp_attributes sftp_parse_attr_3(sftp_session sftp,
+     }
+ 
+     if (expectname) {
+-        rc = ssh_buffer_unpack(buf, "ss",
+-                               &attr->name,
+-                               &attr->longname);
++        raw_name = ssh_buffer_get_ssh_string(buf);
++        if (raw_name == NULL) {
++            goto error;
++        }
++        if (ssh_string_len(raw_name) > 0 &&
++            memchr(ssh_string_data(raw_name), '\0', ssh_string_len(raw_name)) != NULL) {
++            SSH_STRING_FREE(raw_name);
++            goto error;
++        }
++        attr->name = ssh_string_to_char(raw_name);
++        SSH_STRING_FREE(raw_name);
++        if (attr->name == NULL) {
++            goto error;
++        }
++
++        rc = ssh_buffer_unpack(buf, "s", &attr->longname);
+         if (rc != SSH_OK){
+             goto error;
+         }
+@@ -901,12 +1013,12 @@ int sftp_get_new_id(sftp_session sftp, uint32_t *id_out)
+     return SSH_OK;
+ }
+ 
+-int sftp_read_and_dispatch(sftp_session sftp)
++int sftp_read_and_dispatch(sftp_session sftp, struct ssh_timestamp *deadline)
+ {
+     sftp_packet packet = NULL;
+     sftp_message msg = NULL;
+ 
+-    packet = sftp_packet_read(sftp);
++    packet = sftp_packet_read(sftp, deadline);
+     if (packet == NULL) {
+         /* something nasty happened reading the packet */
+         return -1;
+@@ -931,6 +1043,7 @@ int sftp_recv_response_msg(sftp_session sftp,
+                            sftp_message *msg_ptr)
+ {
+     sftp_message msg = NULL;
++    struct ssh_timestamp *deadline = NULL;
+     int rc;
+ 
+     if (sftp == NULL) {
+@@ -943,6 +1056,13 @@ int sftp_recv_response_msg(sftp_session sftp,
+         return SSH_ERROR;
+     }
+ 
++    if (blocking) {
++        deadline = sftp_deadline_start(sftp);
++        if (deadline == NULL) {
++            return SSH_ERROR;
++        }
++    }
++
+     SSH_LOG(SSH_LOG_PACKET,
+             "Trying to receive response of request id %" PRIu32 " in %s mode",
+             id,
+@@ -993,24 +1113,32 @@ int sftp_recv_response_msg(sftp_session sftp,
+             rc = ssh_channel_poll(sftp->channel, 0);
+             if (rc == SSH_ERROR) {
+                 sftp_set_error(sftp, SSH_FX_FAILURE);
+-                return SSH_ERROR;
++                rc = SSH_ERROR;
++                goto out;
+             }
+ 
+             if (rc == 0) {
+                 /* nothing available and we cannot block */
+-                return SSH_AGAIN;
++                rc = SSH_AGAIN;
++                goto out;
+             }
+         }
+ 
+-        rc = sftp_read_and_dispatch(sftp);
++        rc = sftp_read_and_dispatch(sftp, deadline);
+         if (rc == -1) {
+             /* something nasty has happened */
+-            return SSH_ERROR;
++            rc = SSH_ERROR;
++            goto out;
+         }
+     }
+ 
+     *msg_ptr = msg;
+-    return SSH_OK;
++    rc = SSH_OK;
++out:
++    if (blocking) {
++        SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
++    }
++    return rc;
+ }
+ 
+ sftp_status_message parse_status_msg(sftp_message msg)
+diff --git a/src/sftpserver.c b/src/sftpserver.c
+index e926ccc..20076cd 100644
+--- a/src/sftpserver.c
++++ b/src/sftpserver.c
+@@ -298,7 +298,7 @@ sftp_client_message sftp_get_client_message(sftp_session sftp)
+ {
+     sftp_packet packet = NULL;
+ 
+-    packet = sftp_packet_read(sftp);
++    packet = sftp_packet_read(sftp, NULL);
+     if (packet == NULL) {
+         return NULL;
+     }
