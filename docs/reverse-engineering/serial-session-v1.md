@@ -1,6 +1,6 @@
 # WindTerm 兼容实现：串口会话规格 v1
 
-状态：第一阶段高层规格，待 Reviewer 审阅。本文描述独立实现目标，不复制 WindTerm 的专有代码、字符串、界面资产或资源。
+状态：Reviewer PASS。本文描述独立实现目标，不复制 WindTerm 的专有代码、字符串、界面资产或资源。
 
 ## 范围与证据等级
 
@@ -81,4 +81,4 @@ External tools；Mosh、Rlogin；Auto Complete、Chat mode、Log viewer；FTP/FT
 
 ## 本轮停止条件
 
-该规格供 Reviewer 审阅后决定下一切片。完成文档不表示串口代码已开始实现、构建通过或设备验收通过。REA/Kuna 原始结果继续保存在 checkout 外的 `targets/2.7.0/analysis/`；不推送。
+规格审阅完成；接下来实现串口会话竖切；静态规格本身不代表代码/构建/设备验收。REA/Kuna 原始结果继续保存在 checkout 外的 `targets/2.7.0/analysis/`。
