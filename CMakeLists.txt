@@ -8,6 +8,15 @@ set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
 find_package(Qt5 5.15 REQUIRED COMPONENTS Core Gui Widgets SerialPort Network)
+find_package(libssh 0.12.2 REQUIRED CONFIG)
+
+if(NOT TARGET ssh)
+    message(FATAL_ERROR "libssh 0.12.2 or newer must provide the shared CMake target 'ssh'.")
+endif()
+get_target_property(LIBSSH_TARGET_TYPE ssh TYPE)
+if(NOT LIBSSH_TARGET_TYPE STREQUAL "SHARED_LIBRARY")
+    message(FATAL_ERROR "SSH v1 requires dynamically linked libssh; configure a shared-library package/triplet.")
+endif()
 
 add_executable(serial-session
     app/main.cpp
@@ -28,6 +37,10 @@ add_executable(serial-session
     app/TelnetCodec.h
     app/TelnetSession.cpp
     app/TelnetSession.h
+    app/SshSession.cpp
+    app/SshSession.h
+    app/SshWorker.cpp
+    app/SshWorker.h
     app/TerminalModel.cpp
     app/TerminalModel.h
     app/TerminalParser.cpp
@@ -43,6 +56,11 @@ target_link_libraries(serial-session PRIVATE
     Qt5::Widgets
     Qt5::SerialPort
     Qt5::Network
+    ssh
 )
+
+if(WIN32)
+    target_link_libraries(serial-session PRIVATE Advapi32)
+endif()
 
 install(TARGETS serial-session RUNTIME DESTINATION bin)

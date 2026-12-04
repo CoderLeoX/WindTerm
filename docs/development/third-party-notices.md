@@ -20,6 +20,16 @@ References: [Qt Serial Port module and licenses](https://doc.qt.io/qt-6.12/qtser
 
 References: [Qt 5.15 Network module, CMake linkage, and license options](https://doc.qt.io/archives/qt-5.15/qtnetwork-index.html), [Qt 5.15 module availability](https://doc.qt.io/archives/qt-5.15/qtmodules.html).
 
+## libssh 0.12.2 or newer
+
+- Required runtime dependency: dynamically linked libssh shared library, ABI SONAME `libssh.so.4` on Linux (`libssh.4.dylib` on macOS and the corresponding DLL on Windows). CMake requires the upstream `ssh` shared target at version 0.12.2 or newer. Do not link the WindTerm-modified `src/libssh` 0.9.5 tree.
+- Official source archive: [libssh-0.12.2.tar.xz](https://www.libssh.org/files/0.12/libssh-0.12.2.tar.xz). Detached signature: [libssh-0.12.2.tar.xz.asc](https://www.libssh.org/files/0.12/libssh-0.12.2.tar.xz.asc). The archive signature was verified with the release key fingerprint `88A2 28D8 9B07 C2C7 7D0C 7809 03D5 DF8C FDD3 E8E7` published by the libssh download page. The downloaded archive's locally calculated SHA-256 is `49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f`; the official release directory provides a detached signature, not a standalone SHA-256 file.
+- Local source/build/install paths used for Linux validation: `/tmp/windterm-re-tools/downloads/libssh-0.12.2/libssh-0.12.2`, `/tmp/windterm-re-tools/build/libssh-0.12.2`, and `/tmp/windterm-re-tools/libssh-0.12.2-install`. No package or system file was changed, and no libssh source or binary is included in this repository.
+- Upstream `COPYING` is GNU LGPL version 2.1. A distributor must preserve the license and notices, provide or offer the corresponding libssh source and any modifications as required, and preserve users' ability to replace/relink the shared library under the LGPL terms. The app is designed for shared linking; release packaging and legal review remain necessary. This note is not a legal determination.
+- The SSH v1 build disables libssh server, SFTP, GSSAPI, examples, tests, exec/proxy-command support, and compression. OpenSSL is the selected cryptographic backend. The dependency and platform setup route is documented in [`ssh-v1.md`](ssh-v1.md).
+
+References: [official libssh source releases and release signing keys](https://www.libssh.org/get-it/), [libssh 0.12.2 security release](https://www.libssh.org/2026/07/28/libssh-0-12-2-security-release/), [LGPL 2.1 license text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
+
 ## Unicode 13.0 East Asian Width data
 
 - The generated app/Unicode13EastAsianWidth.h table is derived from the Unicode 13.0.0 East Asian Width property file: [official Unicode 13.0.0 EastAsianWidth.txt](https://www.unicode.org/Public/13.0.0/ucd/EastAsianWidth.txt). The data was retrieved from the Unicode Consortium's [unicodetools 13.0.0 mirror](https://github.com/unicode-org/unicodetools/blob/main/unicodetools/data/ucd/13.0.0-Update/EastAsianWidth.txt).

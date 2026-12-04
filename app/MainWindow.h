@@ -3,10 +3,12 @@
 #include "SerialSession.h"
 #include "RawTcpSession.h"
 #include "TelnetSession.h"
+#include "SshSession.h"
 #include "TerminalWidget.h"
 
 #include <QMap>
 #include <QMainWindow>
+#include <QPointer>
 #include <memory>
 
 class QComboBox;
@@ -17,6 +19,7 @@ class QTimer;
 class QLineEdit;
 class QSpinBox;
 class QGroupBox;
+class QDialog;
 
 class MainWindow final : public QMainWindow
 {
@@ -37,16 +40,26 @@ private:
     void updateConnectionSummary();
     void restoreSettings();
     void saveSettings();
+    void showHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
+                           const QString &keyType, const QString &fingerprint);
+    void showCredentialsPrompt(quint64 requestId, bool privateKey);
+    void closeSshPrompt();
 
     SerialSession m_session;
     RawTcpSession m_tcpSession;
     TelnetSession m_telnetSession;
+    SshSession m_sshSession;
     ByteSession *m_activeSession = nullptr;
     QComboBox *m_transport = nullptr;
     QGroupBox *m_serialConfig = nullptr;
     QGroupBox *m_tcpConfig = nullptr;
+    QGroupBox *m_sshConfig = nullptr;
     QLineEdit *m_host = nullptr;
     QSpinBox *m_tcpPort = nullptr;
+    QLineEdit *m_sshUsername = nullptr;
+    QComboBox *m_sshAuthMode = nullptr;
+    QLineEdit *m_sshKeyPath = nullptr;
+    QPushButton *m_sshBrowseKey = nullptr;
     QComboBox *m_port = nullptr;
     QComboBox *m_baud = nullptr;
     QComboBox *m_dataBits = nullptr;
@@ -63,6 +76,7 @@ private:
     QLabel *m_counters = nullptr;
     QTimer *m_rxDrainTimer = nullptr;
     QTimer *m_portPollTimer = nullptr;
+    QPointer<QDialog> m_sshPrompt;
     QMap<QString, QString> m_knownPorts;
     bool m_portCatalogInitialized = false;
     bool m_finishTerminalInputPending = false;

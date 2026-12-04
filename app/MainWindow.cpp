@@ -2,11 +2,12 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -19,6 +20,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <utility>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), m_activeSession(&m_session)
@@ -33,6 +36,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_transport->addItem(QStringLiteral("Serial"), QStringLiteral("Serial"));
     m_transport->addItem(QStringLiteral("Raw TCP (unencrypted)"), QStringLiteral("TCP"));
     m_transport->addItem(QStringLiteral("Telnet (unencrypted)"), QStringLiteral("Telnet"));
+    m_transport->addItem(QStringLiteral("SSH (encrypted; TERM=dumb)"), QStringLiteral("SSH"));
     layout->addWidget(m_transport);
 
     m_serialConfig = new QGroupBox(QStringLiteral("Serial connection"), central);
@@ -93,6 +97,25 @@ MainWindow::MainWindow(QWidget *parent)
     m_tcpConfig->hide();
     layout->addWidget(m_tcpConfig);
 
+    m_sshConfig = new QGroupBox(QStringLiteral("SSH authentication · TERM=dumb (limited full-screen support)"), central);
+    auto *sshForm = new QFormLayout(m_sshConfig);
+    m_sshUsername = new QLineEdit(m_sshConfig);
+    m_sshUsername->setPlaceholderText(QStringLiteral("Remote account name"));
+    sshForm->addRow(QStringLiteral("Username"), m_sshUsername);
+    m_sshAuthMode = new QComboBox(m_sshConfig);
+    m_sshAuthMode->addItem(QStringLiteral("Password"), QStringLiteral("password"));
+    m_sshAuthMode->addItem(QStringLiteral("Private key"), QStringLiteral("privateKey"));
+    sshForm->addRow(QStringLiteral("Authentication"), m_sshAuthMode);
+    m_sshKeyPath = new QLineEdit(m_sshConfig);
+    m_sshKeyPath->setPlaceholderText(QStringLiteral("Path to private-key file"));
+    m_sshBrowseKey = new QPushButton(QStringLiteral("Browse…"), m_sshConfig);
+    auto *keyRow = new QHBoxLayout;
+    keyRow->addWidget(m_sshKeyPath, 1);
+    keyRow->addWidget(m_sshBrowseKey);
+    sshForm->addRow(QStringLiteral("Private key"), keyRow);
+    m_sshConfig->hide();
+    layout->addWidget(m_sshConfig);
+
     m_connectionSummary = new QLabel(central);
     m_connectionSummary->setWordWrap(true);
     layout->addWidget(m_connectionSummary);
@@ -129,13 +152,33 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_transport, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::selectTransport);
     connect(m_host, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
     connect(m_tcpPort, qOverload<int>(&QSpinBox::valueChanged), this, [this] { updateConnectionSummary(); });
+    connect(m_sshUsername, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
+    connect(m_sshAuthMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        const bool usePrivateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
+        m_sshKeyPath->setVisible(usePrivateKey);
+        m_sshBrowseKey->setVisible(usePrivateKey);
+        updateConnectionSummary();
+    });
+    connect(m_sshKeyPath, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
+    connect(m_sshBrowseKey, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Choose SSH private key"),
+            m_sshKeyPath->text(), QStringLiteral("All files (*)"));
+        if (!path.isEmpty())
+            m_sshKeyPath->setText(path);
+    });
     connect(m_cancel, &QPushButton::clicked, this, [this] {
         if (m_activeSession == &m_session)
             m_session.cancelOpen();
         else if (m_activeSession == &m_tcpSession)
             m_tcpSession.disconnectSession();
-        else
+        else if (m_activeSession == &m_telnetSession)
             m_telnetSession.disconnectSession();
+        else if (m_sshSession.isOpening()) {
+            m_sshSession.cancelOpening();
+            closeSshPrompt();
+        } else {
+            m_sshSession.disconnectSession();
+        }
     });
     connect(m_clear, &QPushButton::clicked, m_terminal, &TerminalWidget::clearScreen);
     connect(m_autoScroll, &QCheckBox::toggled, m_terminal, &TerminalWidget::setAutoScrollEnabled);
@@ -144,7 +187,10 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_terminal, &TerminalWidget::parserCountersChanged, this, &MainWindow::updateCounters);
     connect(m_terminal, &TerminalWidget::cellGeometryChanged, this,
-            [this](int columns, int rows) { m_telnetSession.setWindowSize(columns, rows); });
+            [this](int columns, int rows) {
+        m_telnetSession.setWindowSize(columns, rows);
+        m_sshSession.setWindowSize(columns, rows);
+    });
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
     const auto updateSummary = [this] { updateConnectionSummary(); };
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
@@ -160,6 +206,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_session, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_tcpSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_telnetSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
+    connect(&m_sshSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_session, &ByteSession::stateChanged, this, [this](const QString &state) {
         handleSessionState(&m_session, state);
     });
@@ -168,6 +215,11 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(&m_telnetSession, &ByteSession::stateChanged, this, [this](const QString &state) {
         handleSessionState(&m_telnetSession, state);
+    });
+    connect(&m_sshSession, &ByteSession::stateChanged, this, [this](const QString &state) {
+        handleSessionState(&m_sshSession, state);
+        if (state != QStringLiteral("Opening") && state != QStringLiteral("Cancelling"))
+            closeSshPrompt();
     });
     connect(&m_session, &ByteSession::errorOccurred, this, [this](const QString &message) {
         QMessageBox::warning(this, QStringLiteral("Serial session"), message);
@@ -178,6 +230,17 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_telnetSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
         QMessageBox::warning(this, QStringLiteral("Telnet session"), message);
     });
+    connect(&m_sshSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
+        statusBar()->showMessage(QStringLiteral("SSH: %1").arg(message), 12000);
+    });
+    connect(&m_sshSession, &SshSession::progressChanged, this, [this](const QString &phase) {
+        if (m_activeSession == &m_sshSession)
+            statusBar()->showMessage(QStringLiteral("SSH: %1").arg(phase));
+    });
+    connect(&m_sshSession, &SshSession::hostKeyVerificationRequested,
+            this, &MainWindow::showHostKeyPrompt);
+    connect(&m_sshSession, &SshSession::credentialsRequested,
+            this, &MainWindow::showCredentialsPrompt);
 
     restoreSettings();
     refreshPorts();
@@ -195,6 +258,8 @@ MainWindow::~MainWindow()
     m_session.disconnectPort();
     m_tcpSession.disconnectSession();
     m_telnetSession.disconnectSession();
+    m_sshSession.disconnectSession();
+    closeSshPrompt();
     m_session.stopPayloadLog();
 }
 
@@ -242,7 +307,9 @@ void MainWindow::selectTransport(int index)
         return;
     }
     if (m_session.isConnected() || m_session.isOpening() || m_tcpSession.isConnected()
-        || m_tcpSession.isOpening() || m_telnetSession.isConnected() || m_telnetSession.isOpening()) {
+        || m_tcpSession.isOpening() || m_telnetSession.isConnected() || m_telnetSession.isOpening()
+        || m_sshSession.isConnected() || m_sshSession.isOpening()
+        || m_sshSession.sessionState() == QStringLiteral("Closing")) {
         const QSignalBlocker blocker(m_transport);
         m_transport->setCurrentIndex(m_transport->findData(m_selectedTransport));
         statusBar()->showMessage(QStringLiteral("Disconnect the current session before changing transport."));
@@ -252,6 +319,8 @@ void MainWindow::selectTransport(int index)
         m_activeSession = &m_tcpSession;
     else if (selected == QStringLiteral("Telnet"))
         m_activeSession = &m_telnetSession;
+    else if (selected == QStringLiteral("SSH"))
+        m_activeSession = &m_sshSession;
     else
         m_activeSession = &m_session;
     m_selectedTransport = selected;
@@ -259,6 +328,7 @@ void MainWindow::selectTransport(int index)
     statusBar()->showMessage(m_sessionState);
     m_serialConfig->setVisible(m_activeSession == &m_session);
     m_tcpConfig->setVisible(m_activeSession != &m_session);
+    m_sshConfig->setVisible(m_activeSession == &m_sshSession);
     m_finishTerminalInputPending = false;
     updateConnectionSummary();
     updateCounters();
@@ -285,14 +355,21 @@ void MainWindow::handleSessionState(ByteSession *session, const QString &state)
     const bool opening = state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling");
     const bool transitioning = opening || state == QStringLiteral("Closing");
     m_connect->setEnabled(!transitioning);
-    m_cancel->setEnabled(opening && state != QStringLiteral("Cancelling"));
+    const bool sshClosing = session == &m_sshSession && state == QStringLiteral("Closing");
+    m_cancel->setEnabled((opening && state != QStringLiteral("Cancelling")) || sshClosing);
     m_cancel->setText(state == QStringLiteral("Cancelling")
-        ? QStringLiteral("Cancelling…") : QStringLiteral("Cancel connection"));
+        ? QStringLiteral("Cancelling…")
+        : sshClosing ? QStringLiteral("Close SSH session") : QStringLiteral("Cancel connection"));
     m_transport->setEnabled(!transitioning && state != QStringLiteral("Connected"));
     for (QWidget *control : {static_cast<QWidget *>(m_port), static_cast<QWidget *>(m_baud),
                              static_cast<QWidget *>(m_dataBits), static_cast<QWidget *>(m_parity),
                              static_cast<QWidget *>(m_stopBits), static_cast<QWidget *>(m_flowControl),
                              static_cast<QWidget *>(m_host), static_cast<QWidget *>(m_tcpPort)})
+        control->setEnabled(!transitioning && state != QStringLiteral("Connected"));
+    for (QWidget *control : {static_cast<QWidget *>(m_sshUsername),
+                             static_cast<QWidget *>(m_sshAuthMode),
+                             static_cast<QWidget *>(m_sshKeyPath),
+                             static_cast<QWidget *>(m_sshBrowseKey)})
         control->setEnabled(!transitioning && state != QStringLiteral("Connected"));
     statusBar()->showMessage(state);
     if (state == QStringLiteral("Connected"))
@@ -317,6 +394,15 @@ void MainWindow::connectOrDisconnect()
     if (m_activeSession == &m_telnetSession) {
         m_telnetSession.setWindowSize(m_terminal->cellColumns(), m_terminal->cellRows());
         m_telnetSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
+        return;
+    }
+    if (m_activeSession == &m_sshSession) {
+        const bool usePrivateKey = m_sshAuthMode->currentData().toString()
+            == QStringLiteral("privateKey");
+        m_sshSession.setWindowSize(m_terminal->cellColumns(), m_terminal->cellRows());
+        m_sshSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()),
+            m_sshUsername->text(), usePrivateKey, m_sshKeyPath->text(),
+            m_terminal->cellColumns(), m_terminal->cellRows());
         return;
     }
     if (m_port->currentData().toString().isEmpty()) {
@@ -407,6 +493,17 @@ void MainWindow::updateConnectionSummary()
             .arg(m_tcpPort->value()));
         return;
     }
+    if (m_activeSession == &m_sshSession) {
+        const QString auth = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey")
+            ? QStringLiteral("private key") : QStringLiteral("password");
+        m_tcpConfig->setTitle(QStringLiteral("SSH connection (encrypted)"));
+        m_connectionSummary->setText(QStringLiteral("SSH · %1:%2 · user %3 · %4 · TERM=dumb; limited full-screen compatibility; SSH payload logging disabled")
+            .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
+            .arg(m_tcpPort->value())
+            .arg(m_sshUsername->text().trimmed().isEmpty() ? QStringLiteral("(username required)") : m_sshUsername->text().trimmed())
+            .arg(auth));
+        return;
+    }
     if (m_activeSession == &m_telnetSession) {
         m_tcpConfig->setTitle(QStringLiteral("Telnet connection (unencrypted)"));
         m_connectionSummary->setText(QStringLiteral("Telnet · %1:%2 · unencrypted · limited terminal profile; no terminal type is declared")
@@ -432,6 +529,13 @@ void MainWindow::restoreSettings()
     m_port->setProperty("lastPort", settings.value(QStringLiteral("serial/port")));
     m_host->setText(settings.value(QStringLiteral("tcp/host")).toString());
     m_tcpPort->setValue(settings.value(QStringLiteral("tcp/port"), 0).toInt());
+    m_sshUsername->setText(settings.value(QStringLiteral("ssh/username")).toString());
+    m_sshAuthMode->setCurrentIndex(m_sshAuthMode->findData(
+        settings.value(QStringLiteral("ssh/authMode"), QStringLiteral("password")).toString()));
+    m_sshKeyPath->setText(settings.value(QStringLiteral("ssh/privateKeyPath")).toString());
+    const bool usePrivateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
+    m_sshKeyPath->setVisible(usePrivateKey);
+    m_sshBrowseKey->setVisible(usePrivateKey);
 }
 
 void MainWindow::saveSettings()
@@ -445,4 +549,144 @@ void MainWindow::saveSettings()
     settings.setValue(QStringLiteral("serial/flowControl"), m_flowControl->currentData());
     settings.setValue(QStringLiteral("tcp/host"), m_host->text());
     settings.setValue(QStringLiteral("tcp/port"), m_tcpPort->value());
+    settings.setValue(QStringLiteral("ssh/username"), m_sshUsername->text());
+    settings.setValue(QStringLiteral("ssh/authMode"), m_sshAuthMode->currentData());
+    settings.setValue(QStringLiteral("ssh/privateKeyPath"), m_sshKeyPath->text());
+}
+
+void MainWindow::showHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
+                                   const QString &keyType, const QString &fingerprint)
+{
+    if (m_activeSession != &m_sshSession || requestId != m_sshSession.requestId()
+        || m_sshSession.sessionState() != QStringLiteral("Opening"))
+        return;
+
+    closeSshPrompt();
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(false);
+    dialog->setWindowTitle(QStringLiteral("Verify SSH host key"));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *details = new QLabel(QStringLiteral(
+        "First connection to this host. Verify this fingerprint through a trusted independent channel before accepting.\n\n"
+        "Host: %1\nPort: %2\nKey type: %3\nSHA-256 fingerprint: %4\n\n"
+        "Trust once applies only to this connection. Trust and save stores the key in this app's SSH known-hosts file.")
+        .arg(host).arg(port).arg(keyType, fingerprint), dialog);
+    details->setWordWrap(true);
+    layout->addWidget(details);
+
+    auto *buttons = new QHBoxLayout;
+    auto *reject = new QPushButton(QStringLiteral("Reject"), dialog);
+    auto *trustOnce = new QPushButton(QStringLiteral("Trust once"), dialog);
+    auto *trustSave = new QPushButton(QStringLiteral("Trust and save"), dialog);
+    buttons->addWidget(reject);
+    buttons->addStretch(1);
+    buttons->addWidget(trustOnce);
+    buttons->addWidget(trustSave);
+    layout->addLayout(buttons);
+
+    dialog->setProperty("sshResponseSent", false);
+    m_sshPrompt = dialog;
+    const auto answer = [this, dialog, requestId](SshSession::HostKeyDecision decision) {
+        dialog->setProperty("sshResponseSent", true);
+        if (requestId == m_sshSession.requestId()
+            && m_sshSession.sessionState() == QStringLiteral("Opening"))
+            m_sshSession.answerHostKey(requestId, decision);
+        dialog->close();
+    };
+    connect(reject, &QPushButton::clicked, this, [answer] {
+        answer(SshSession::HostKeyDecision::Reject);
+    });
+    connect(trustOnce, &QPushButton::clicked, this, [answer] {
+        answer(SshSession::HostKeyDecision::TrustOnce);
+    });
+    connect(trustSave, &QPushButton::clicked, this, [answer] {
+        answer(SshSession::HostKeyDecision::TrustAndSave);
+    });
+    connect(dialog, &QDialog::finished, this, [this, dialog, requestId] {
+        const bool answered = dialog->property("sshResponseSent").toBool();
+        if (!answered && requestId == m_sshSession.requestId()
+            && m_sshSession.sessionState() == QStringLiteral("Opening"))
+            m_sshSession.answerHostKey(requestId, SshSession::HostKeyDecision::Reject);
+        if (m_sshPrompt == dialog)
+            m_sshPrompt.clear();
+    });
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void MainWindow::showCredentialsPrompt(quint64 requestId, bool privateKey)
+{
+    if (m_activeSession != &m_sshSession || requestId != m_sshSession.requestId()
+        || m_sshSession.sessionState() != QStringLiteral("Opening"))
+        return;
+
+    closeSshPrompt();
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(false);
+    dialog->setWindowTitle(privateKey ? QStringLiteral("Private-key passphrase")
+                                     : QStringLiteral("SSH password"));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *details = new QLabel(privateKey
+        ? QStringLiteral("Enter the passphrase for the selected private key. It is used only for this connection and is not saved.")
+        : QStringLiteral("Enter the SSH account password. It is used only for this connection and is not saved."), dialog);
+    details->setWordWrap(true);
+    layout->addWidget(details);
+    auto *secret = new QLineEdit(dialog);
+    secret->setEchoMode(QLineEdit::Password);
+    secret->setPlaceholderText(privateKey ? QStringLiteral("Private-key passphrase")
+                                          : QStringLiteral("SSH password"));
+    layout->addWidget(secret);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Continue"));
+    layout->addWidget(buttons);
+
+    dialog->setProperty("sshResponseSent", false);
+    m_sshPrompt = dialog;
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, dialog, secret, requestId] {
+        dialog->setProperty("sshResponseSent", true);
+        if (requestId == m_sshSession.requestId()
+            && m_sshSession.sessionState() == QStringLiteral("Opening")) {
+            QString temporaryText = secret->text();
+            QByteArray temporarySecret = temporaryText.toUtf8();
+            temporaryText.fill(QChar(u'\0'));
+            secret->clear();
+            m_sshSession.provideSecret(requestId, std::move(temporarySecret));
+        } else {
+            secret->clear();
+        }
+        dialog->close();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, [this, requestId, dialog] {
+        dialog->setProperty("sshResponseSent", true);
+        if (requestId == m_sshSession.requestId()
+            && m_sshSession.sessionState() == QStringLiteral("Opening"))
+            m_sshSession.cancelOpening();
+        dialog->close();
+    });
+    connect(dialog, &QDialog::finished, this, [this, dialog, requestId, secret] {
+        secret->clear();
+        const bool answered = dialog->property("sshResponseSent").toBool();
+        if (!answered && requestId == m_sshSession.requestId()
+            && m_sshSession.sessionState() == QStringLiteral("Opening"))
+            m_sshSession.cancelOpening();
+        if (m_sshPrompt == dialog)
+            m_sshPrompt.clear();
+    });
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+    secret->setFocus(Qt::OtherFocusReason);
+}
+
+void MainWindow::closeSshPrompt()
+{
+    if (!m_sshPrompt)
+        return;
+    QDialog *dialog = m_sshPrompt.data();
+    m_sshPrompt.clear();
+    dialog->setProperty("sshResponseSent", true);
+    dialog->close();
 }
