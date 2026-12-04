@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ByteSession.h"
 #include "PayloadLogWorker.h"
 
 #include <QObject>
@@ -12,7 +13,7 @@
 
 class SerialPortWorker;
 
-class SerialSession final : public QObject
+class SerialSession final : public ByteSession
 {
     Q_OBJECT
 
@@ -25,23 +26,20 @@ public:
                      QSerialPort::FlowControl flowControl);
     void cancelOpen();
     void disconnectPort();
-    bool isConnected() const;
-    bool isOpening() const;
-    qint64 sendBytes(const QByteArray &bytes);
+    void disconnectSession() override { disconnectPort(); }
+    QString sessionState() const override { return m_state; }
+    bool isConnected() const override;
+    bool isOpening() const override;
+    qint64 sendBytes(const QByteArray &bytes) override;
     bool startPayloadLog(const QString &path);
     void stopPayloadLog();
-    bool isLogging() const;
-    QByteArray takeReceivedBytes(int maxBytes);
-    int bufferedReceiveBytes() const;
-    qint64 receivedBytesDropped() const;
-    qint64 txBytesDiscarded() const;
-    qint64 logBytesDropped() const;
-    qsizetype pendingWriteBytes() const;
-
-signals:
-    void stateChanged(const QString &state);
-    void errorOccurred(const QString &message);
-    void countersChanged();
+    bool isLogging() const override;
+    QByteArray takeReceivedBytes(int maxBytes) override;
+    int bufferedReceiveBytes() const override;
+    qint64 receivedBytesDropped() const override;
+    qint64 txBytesDiscarded() const override;
+    qint64 logBytesDropped() const override;
+    qsizetype pendingWriteBytes() const override;
 
 private:
     void setState(const QString &state);

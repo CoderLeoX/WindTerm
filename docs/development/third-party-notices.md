@@ -12,6 +12,14 @@
 
 References: [Qt Serial Port module and licenses](https://doc.qt.io/qt-6.12/qtserialport-index.html), [official Qt 5.15.2 source archive](https://download.qt.io/archive/qt/5.15/5.15.2/submodules/qtserialport-everywhere-src-5.15.2.tar.xz).
 
+## Qt Network 5.15
+
+- The application links the Qt Network module dynamically as `Qt5::Network` for the Raw TCP socket transport. The module is part of the Qt 5.15 Essentials set; no Qt Network source or binary is vendored here.
+- Qt documents Qt Network under commercial terms, LGPLv3, or GPLv2. Any distribution must select and follow the applicable Qt licensing path and preserve required notices/source obligations. The current Raw TCP transport does not use TLS or an OpenSSL backend; enabling secure transports later requires a separate dependency and distribution review.
+- The installed Qt package's exact build configuration and any bundled third-party components must be inventoried when preparing a distributable package; this repository note does not certify a binary distribution.
+
+References: [Qt 5.15 Network module, CMake linkage, and license options](https://doc.qt.io/archives/qt-5.15/qtnetwork-index.html), [Qt 5.15 module availability](https://doc.qt.io/archives/qt-5.15/qtmodules.html).
+
 ## Unicode 13.0 East Asian Width data
 
 - The generated app/Unicode13EastAsianWidth.h table is derived from the Unicode 13.0.0 East Asian Width property file: [official Unicode 13.0.0 EastAsianWidth.txt](https://www.unicode.org/Public/13.0.0/ucd/EastAsianWidth.txt). The data was retrieved from the Unicode Consortium's [unicodetools 13.0.0 mirror](https://github.com/unicode-org/unicodetools/blob/main/unicodetools/data/ucd/13.0.0-Update/EastAsianWidth.txt).

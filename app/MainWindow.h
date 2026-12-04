@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SerialSession.h"
+#include "RawTcpSession.h"
 #include "TerminalWidget.h"
 
 #include <QMap>
@@ -12,6 +13,9 @@ class QCheckBox;
 class QLabel;
 class QPushButton;
 class QTimer;
+class QLineEdit;
+class QSpinBox;
+class QGroupBox;
 
 class MainWindow final : public QMainWindow
 {
@@ -24,6 +28,8 @@ public:
 private:
     void refreshPorts();
     void connectOrDisconnect();
+    void selectTransport(int index);
+    void handleSessionState(ByteSession *session, const QString &state);
     void togglePayloadLog(bool enabled);
     void drainReceivedBytes();
     void updateCounters();
@@ -32,6 +38,13 @@ private:
     void saveSettings();
 
     SerialSession m_session;
+    RawTcpSession m_tcpSession;
+    ByteSession *m_activeSession = nullptr;
+    QComboBox *m_transport = nullptr;
+    QGroupBox *m_serialConfig = nullptr;
+    QGroupBox *m_tcpConfig = nullptr;
+    QLineEdit *m_host = nullptr;
+    QSpinBox *m_tcpPort = nullptr;
     QComboBox *m_port = nullptr;
     QComboBox *m_baud = nullptr;
     QComboBox *m_dataBits = nullptr;
@@ -52,4 +65,5 @@ private:
     bool m_portCatalogInitialized = false;
     bool m_finishTerminalInputPending = false;
     QString m_sessionState = QStringLiteral("Disconnected");
+    QString m_selectedTransport = QStringLiteral("Serial");
 };

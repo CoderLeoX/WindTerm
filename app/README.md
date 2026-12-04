@@ -1,10 +1,15 @@
 # Serial Session application
 
-This is a clean, original Qt Widgets application for a serial-session vertical slice. It does not reuse WindTerm interface code, labels, icons, or other release assets.
+This is a clean, original Qt Widgets application with a serial session and a single-connection Raw TCP v1 byte transport. It does not reuse WindTerm interface code, labels, icons, or other release assets.
 
 ## Product defaults
 
 - Serial defaults: 115200 baud, 8 data bits, no parity, one stop bit, no flow control.
+- Raw TCP asks for a host name or IPv4/IPv6 address and a port from 1 to 65535. Its connection timeout defaults to 10 seconds. The UI explicitly marks it unencrypted; the transport carries bytes as-is and does not implement Telnet, TLS, proxies, SSH, or multiple sessions. Host and port are non-secret QSettings preferences.
+- `ByteSession` is the common byte-stream contract used by `SerialSession` and `RawTcpSession`. `MainWindow` selects one active session; switching is blocked until the current session is disconnected and its receive queue has drained. The terminal parser/model and calls to `sendBytes()` remain on the UI thread.
+- `RawTcpSession` owns a dedicated I/O thread whose worker exclusively owns `QTcpSocket`, its connect timeout, and socket read/write operations. DNS and connect are asynchronous. The worker does not send received packets as queued UI signals; the UI timer consumes at most 64 KiB every 16 ms.
+- TCP RX retains at most 1 MiB and drops newest overflow bytes with a visible count. The Qt socket read buffer is capped at 64 KiB. Application queued, in-progress, and Qt outstanding TX is capped at 1 MiB; excess sends are rejected with an error. Close/error/timeout/reconnect invalidates the connection generation and clears old TX without replay. The next connection clears old RX and residual socket bytes.
+- The existing payload log remains available for Serial only. TCP payload logging is not included in this slice.
 - The serial terminal uses the v1 byte/key contract in [`docs/reverse-engineering/terminal-emulation-v1.md`](../docs/reverse-engineering/terminal-emulation-v1.md). Printable input is UTF-8; Enter sends CR and Backspace sends DEL. Arrow, navigation, function, Ctrl, and application-cursor mappings follow that document. Ctrl+@ accepts Control+Key_At or text @, including Qt's common Control|Shift event combination; platform event details remain unverified. Local paste converts CRLF/CR/LF to CR and uses bracketed-paste wrappers only when enabled by the remote control sequence.
 - Receive bytes are parsed incrementally on the UI thread into an 80×24 initial primary/alternate cell model, then resized to the visible cell geometry within the 500×200 cap. The v1 parser supports the documented C0/ESC/CSI subset, bounded string discard, UTF-8 replacement, basic Unicode scalar/combining handling, and DSR 5/6 replies. OSC/DCS/SOS/PM/APC payloads have no side effects and are never rendered.
 - This is a deliberately limited terminal profile: there is no scrollback, reflow, mouse reporting, full grapheme shaping/emoji ZWJ, extended keyboard modifier protocol, TERM/SSH terminal-name declaration, or remote resize on serial. Printable scalar width uses the generated Unicode 13.0 East Asian Width W/F table; other printable scalars are narrow, combining categories come from the linked Qt runtime, and U+200D remains zero width without ZWJ grapheme shaping. At a one-column viewport, a wide scalar is represented by U+FFFD in the only cell. The README of upstream WindTerm remains scope input only; this implementation does not claim WindTerm compatibility or vttest coverage.
@@ -25,7 +30,7 @@ These are new product choices for this implementation; they are not claimed to m
 
 ## Build
 
-Qt 5.15 Core, Gui, Widgets, and SerialPort development modules are required. For the isolated Linux dependency built during this task, Qt SerialPort 5.15.2 source was compiled against the host's Qt 5.15.19 headers/private headers and runtime library; this validates the local build only and does not establish cross-platform or release-package compatibility:
+Qt 5.15 Core, Gui, Widgets, SerialPort, and Network development modules are required. For the isolated Linux dependency built during this task, Qt SerialPort 5.15.2 source was compiled against the host's Qt 5.15.19 headers/private headers and runtime library; this validates the local build only and does not establish cross-platform or release-package compatibility:
 
 ```sh
 cmake -S . -B /tmp/serial-session-build \
@@ -34,4 +39,6 @@ cmake -S . -B /tmp/serial-session-build \
 cmake --build /tmp/serial-session-build --parallel 2
 ```
 
-The staging prefix is local to the build host. Windows and macOS builds still require their respective Qt SerialPort development modules and have not been verified here.
+Qt Network is provided by the Qt 5.15 base distribution and is dynamically linked as `Qt5::Network`; its applicable Qt license alternatives and notice obligations follow the selected Qt distribution. No Qt Network source or binary is vendored. The TCP design and platform acceptance route are recorded in [`docs/development/raw-tcp-v1.md`](../docs/development/raw-tcp-v1.md).
+
+The staging prefix is local to the build host. Windows and macOS builds still require their respective Qt SerialPort and Qt Network development modules and have not been verified here.

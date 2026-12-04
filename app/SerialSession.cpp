@@ -6,7 +6,7 @@
 #include <QMutexLocker>
 
 SerialSession::SerialSession(QObject *parent)
-    : QObject(parent)
+    : ByteSession(parent)
 {
     m_worker = new SerialPortWorker(&m_logWorker);
     m_worker->moveToThread(&m_ioThread);

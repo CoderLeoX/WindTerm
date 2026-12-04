@@ -4,59 +4,69 @@
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSerialPortInfo>
 #include <QSignalBlocker>
 #include <QSettings>
 #include <QStatusBar>
+#include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
 MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent)
+    : QMainWindow(parent), m_activeSession(&m_session)
 {
     setWindowTitle(QStringLiteral("Serial Session"));
     resize(820, 600);
 
     auto *central = new QWidget(this);
     auto *layout = new QVBoxLayout(central);
+
+    m_transport = new QComboBox(central);
+    m_transport->addItem(QStringLiteral("Serial"), QStringLiteral("Serial"));
+    m_transport->addItem(QStringLiteral("Raw TCP (unencrypted)"), QStringLiteral("TCP"));
+    layout->addWidget(m_transport);
+
+    m_serialConfig = new QGroupBox(QStringLiteral("Serial connection"), central);
     auto *form = new QFormLayout;
 
-    m_port = new QComboBox(central);
-    auto *refresh = new QPushButton(QStringLiteral("Refresh ports"), central);
+    m_port = new QComboBox(m_serialConfig);
+    auto *refresh = new QPushButton(QStringLiteral("Refresh ports"), m_serialConfig);
     auto *portRow = new QHBoxLayout;
     portRow->addWidget(m_port, 1);
     portRow->addWidget(refresh);
     form->addRow(QStringLiteral("Port"), portRow);
 
-    m_baud = new QComboBox(central);
+    m_baud = new QComboBox(m_serialConfig);
     for (const int baud : {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400})
         m_baud->addItem(QString::number(baud), baud);
     m_baud->setCurrentIndex(m_baud->findData(115200));
 
-    m_dataBits = new QComboBox(central);
+    m_dataBits = new QComboBox(m_serialConfig);
     for (const int bits : {5, 6, 7, 8})
         m_dataBits->addItem(QString::number(bits), bits);
     m_dataBits->setCurrentIndex(m_dataBits->findData(8));
 
-    m_parity = new QComboBox(central);
+    m_parity = new QComboBox(m_serialConfig);
     m_parity->addItem(QStringLiteral("None"), QSerialPort::NoParity);
     m_parity->addItem(QStringLiteral("Even"), QSerialPort::EvenParity);
     m_parity->addItem(QStringLiteral("Odd"), QSerialPort::OddParity);
     m_parity->addItem(QStringLiteral("Space"), QSerialPort::SpaceParity);
     m_parity->addItem(QStringLiteral("Mark"), QSerialPort::MarkParity);
 
-    m_stopBits = new QComboBox(central);
+    m_stopBits = new QComboBox(m_serialConfig);
     m_stopBits->addItem(QStringLiteral("1"), QSerialPort::OneStop);
     m_stopBits->addItem(QStringLiteral("1.5"), QSerialPort::OneAndHalfStop);
     m_stopBits->addItem(QStringLiteral("2"), QSerialPort::TwoStop);
 
-    m_flowControl = new QComboBox(central);
+    m_flowControl = new QComboBox(m_serialConfig);
     m_flowControl->addItem(QStringLiteral("None"), QSerialPort::NoFlowControl);
     m_flowControl->addItem(QStringLiteral("Hardware"), QSerialPort::HardwareControl);
     m_flowControl->addItem(QStringLiteral("Software"), QSerialPort::SoftwareControl);
@@ -66,7 +76,21 @@ MainWindow::MainWindow(QWidget *parent)
     form->addRow(QStringLiteral("Parity"), m_parity);
     form->addRow(QStringLiteral("Stop bits"), m_stopBits);
     form->addRow(QStringLiteral("Flow control"), m_flowControl);
-    layout->addLayout(form);
+    m_serialConfig->setLayout(form);
+    layout->addWidget(m_serialConfig);
+
+    m_tcpConfig = new QGroupBox(QStringLiteral("Raw TCP connection (unencrypted)"), central);
+    auto *tcpForm = new QFormLayout(m_tcpConfig);
+    m_host = new QLineEdit(m_tcpConfig);
+    m_host->setPlaceholderText(QStringLiteral("Host name, IPv4, or IPv6"));
+    m_tcpPort = new QSpinBox(m_tcpConfig);
+    m_tcpPort->setRange(0, 65535);
+    m_tcpPort->setValue(0);
+    m_tcpPort->setSpecialValueText(QStringLiteral("(required: 1–65535)"));
+    tcpForm->addRow(QStringLiteral("Host"), m_host);
+    tcpForm->addRow(QStringLiteral("Port"), m_tcpPort);
+    m_tcpConfig->hide();
+    layout->addWidget(m_tcpConfig);
 
     m_connectionSummary = new QLabel(central);
     m_connectionSummary->setWordWrap(true);
@@ -74,7 +98,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     auto *connectionRow = new QHBoxLayout;
     m_connect = new QPushButton(QStringLiteral("Connect"), central);
-    m_cancel = new QPushButton(QStringLiteral("Cancel opening"), central);
+    m_cancel = new QPushButton(QStringLiteral("Cancel connection"), central);
     m_cancel->setEnabled(false);
     connectionRow->addWidget(m_connect);
     connectionRow->addWidget(m_cancel);
@@ -101,11 +125,19 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshPorts);
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
-    connect(m_cancel, &QPushButton::clicked, &m_session, &SerialSession::cancelOpen);
+    connect(m_transport, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::selectTransport);
+    connect(m_host, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
+    connect(m_tcpPort, qOverload<int>(&QSpinBox::valueChanged), this, [this] { updateConnectionSummary(); });
+    connect(m_cancel, &QPushButton::clicked, this, [this] {
+        if (m_activeSession == &m_session)
+            m_session.cancelOpen();
+        else
+            m_tcpSession.disconnectSession();
+    });
     connect(m_clear, &QPushButton::clicked, m_terminal, &TerminalWidget::clearScreen);
     connect(m_autoScroll, &QCheckBox::toggled, m_terminal, &TerminalWidget::setAutoScrollEnabled);
     connect(m_terminal, &TerminalWidget::sendRequested, this, [this](const QByteArray &bytes) {
-        m_session.sendBytes(bytes);
+        m_activeSession->sendBytes(bytes);
     });
     connect(m_terminal, &TerminalWidget::parserCountersChanged, this, &MainWindow::updateCounters);
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
@@ -120,42 +152,19 @@ MainWindow::MainWindow(QWidget *parent)
     counterTimer->setInterval(250);
     connect(counterTimer, &QTimer::timeout, this, &MainWindow::updateCounters);
     counterTimer->start();
-    connect(&m_session, &SerialSession::countersChanged, this, &MainWindow::updateCounters);
-    connect(&m_session, &SerialSession::stateChanged, this, [this](const QString &state) {
-        m_sessionState = state;
-        if (state == QStringLiteral("Disconnected") || state == QStringLiteral("Error")
-            || state == QStringLiteral("Cancelled"))
-            m_finishTerminalInputPending = true;
-        if (state == QStringLiteral("Connected"))
-            m_connect->setText(QStringLiteral("Disconnect"));
-        else if (state == QStringLiteral("Opening"))
-            m_connect->setText(QStringLiteral("Opening…"));
-        else if (state == QStringLiteral("Cancelling"))
-            m_connect->setText(QStringLiteral("Cancelling…"));
-        else if (state == QStringLiteral("Closing"))
-            m_connect->setText(QStringLiteral("Disconnecting…"));
-        else
-            m_connect->setText(QStringLiteral("Connect"));
-        const bool opening = state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling");
-        const bool transitioning = opening || state == QStringLiteral("Closing");
-        m_connect->setEnabled(!transitioning);
-        m_cancel->setEnabled(state == QStringLiteral("Opening"));
-        if (state == QStringLiteral("Cancelling"))
-            m_cancel->setText(QStringLiteral("Cancelling…"));
-        else
-            m_cancel->setText(QStringLiteral("Cancel opening"));
-        const bool active = transitioning || state == QStringLiteral("Connected");
-        for (QWidget *control : {static_cast<QWidget *>(m_port), static_cast<QWidget *>(m_baud),
-                                 static_cast<QWidget *>(m_dataBits), static_cast<QWidget *>(m_parity),
-                                 static_cast<QWidget *>(m_stopBits), static_cast<QWidget *>(m_flowControl)})
-            control->setEnabled(!active);
-        statusBar()->showMessage(state);
-        if (state == QStringLiteral("Connected"))
-            m_terminal->setFocus(Qt::OtherFocusReason);
-        updateCounters();
+    connect(&m_session, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
+    connect(&m_tcpSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
+    connect(&m_session, &ByteSession::stateChanged, this, [this](const QString &state) {
+        handleSessionState(&m_session, state);
     });
-    connect(&m_session, &SerialSession::errorOccurred, this, [this](const QString &message) {
+    connect(&m_tcpSession, &ByteSession::stateChanged, this, [this](const QString &state) {
+        handleSessionState(&m_tcpSession, state);
+    });
+    connect(&m_session, &ByteSession::errorOccurred, this, [this](const QString &message) {
         QMessageBox::warning(this, QStringLiteral("Serial session"), message);
+    });
+    connect(&m_tcpSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
+        QMessageBox::warning(this, QStringLiteral("Raw TCP session"), message);
     });
 
     restoreSettings();
@@ -172,6 +181,7 @@ MainWindow::~MainWindow()
 {
     saveSettings();
     m_session.disconnectPort();
+    m_tcpSession.disconnectSession();
     m_session.stopPayloadLog();
 }
 
@@ -207,14 +217,84 @@ void MainWindow::refreshPorts()
     updateConnectionSummary();
 }
 
+void MainWindow::selectTransport(int index)
+{
+    const QString selected = m_transport->itemData(index).toString();
+    if (selected == m_selectedTransport)
+        return;
+    if (m_finishTerminalInputPending || m_activeSession->bufferedReceiveBytes() > 0) {
+        const QSignalBlocker blocker(m_transport);
+        m_transport->setCurrentIndex(m_transport->findData(m_selectedTransport));
+        statusBar()->showMessage(QStringLiteral("Wait for buffered terminal input to drain before changing transport."));
+        return;
+    }
+    if (m_session.isConnected() || m_session.isOpening() || m_tcpSession.isConnected()
+        || m_tcpSession.isOpening()) {
+        const QSignalBlocker blocker(m_transport);
+        m_transport->setCurrentIndex(m_transport->findData(m_selectedTransport));
+        statusBar()->showMessage(QStringLiteral("Disconnect the current session before changing transport."));
+        return;
+    }
+    m_activeSession = selected == QStringLiteral("TCP")
+        ? static_cast<ByteSession *>(&m_tcpSession) : static_cast<ByteSession *>(&m_session);
+    m_selectedTransport = selected;
+    m_sessionState = m_activeSession->sessionState();
+    statusBar()->showMessage(m_sessionState);
+    m_serialConfig->setVisible(m_activeSession == &m_session);
+    m_tcpConfig->setVisible(m_activeSession == &m_tcpSession);
+    m_finishTerminalInputPending = false;
+    updateConnectionSummary();
+    updateCounters();
+}
+
+void MainWindow::handleSessionState(ByteSession *session, const QString &state)
+{
+    if (session != m_activeSession)
+        return;
+    m_sessionState = state;
+    if (state == QStringLiteral("Disconnected") || state == QStringLiteral("Error")
+        || state == QStringLiteral("Cancelled"))
+        m_finishTerminalInputPending = true;
+    if (state == QStringLiteral("Connected"))
+        m_connect->setText(QStringLiteral("Disconnect"));
+    else if (state == QStringLiteral("Opening"))
+        m_connect->setText(QStringLiteral("Connecting…"));
+    else if (state == QStringLiteral("Cancelling"))
+        m_connect->setText(QStringLiteral("Cancelling…"));
+    else if (state == QStringLiteral("Closing"))
+        m_connect->setText(QStringLiteral("Disconnecting…"));
+    else
+        m_connect->setText(QStringLiteral("Connect"));
+    const bool opening = state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling");
+    const bool transitioning = opening || state == QStringLiteral("Closing");
+    m_connect->setEnabled(!transitioning);
+    m_cancel->setEnabled(opening && state != QStringLiteral("Cancelling"));
+    m_cancel->setText(state == QStringLiteral("Cancelling")
+        ? QStringLiteral("Cancelling…") : QStringLiteral("Cancel connection"));
+    m_transport->setEnabled(!transitioning && state != QStringLiteral("Connected"));
+    for (QWidget *control : {static_cast<QWidget *>(m_port), static_cast<QWidget *>(m_baud),
+                             static_cast<QWidget *>(m_dataBits), static_cast<QWidget *>(m_parity),
+                             static_cast<QWidget *>(m_stopBits), static_cast<QWidget *>(m_flowControl),
+                             static_cast<QWidget *>(m_host), static_cast<QWidget *>(m_tcpPort)})
+        control->setEnabled(!transitioning && state != QStringLiteral("Connected"));
+    statusBar()->showMessage(state);
+    if (state == QStringLiteral("Connected"))
+        m_terminal->setFocus(Qt::OtherFocusReason);
+    updateCounters();
+}
+
 void MainWindow::connectOrDisconnect()
 {
     if (m_finishTerminalInputPending) {
         statusBar()->showMessage(QStringLiteral("Finishing received terminal bytes before reconnecting…"));
         return;
     }
-    if (m_session.isConnected()) {
-        m_session.disconnectPort();
+    if (m_activeSession->isConnected()) {
+        m_activeSession->disconnectSession();
+        return;
+    }
+    if (m_activeSession == &m_tcpSession) {
+        m_tcpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
         return;
     }
     if (m_port->currentData().toString().isEmpty()) {
@@ -230,6 +310,11 @@ void MainWindow::connectOrDisconnect()
 
 void MainWindow::togglePayloadLog(bool enabled)
 {
+    if (m_activeSession != &m_session) {
+        const QSignalBlocker blocker(m_payloadLog);
+        m_payloadLog->setChecked(false);
+        return;
+    }
     if (!enabled) {
         m_session.stopPayloadLog();
         return;
@@ -246,10 +331,10 @@ void MainWindow::togglePayloadLog(bool enabled)
 
 void MainWindow::drainReceivedBytes()
 {
-    const QByteArray bytes = m_session.takeReceivedBytes(64 * 1024);
+    const QByteArray bytes = m_activeSession->takeReceivedBytes(64 * 1024);
     if (!bytes.isEmpty())
         m_terminal->feedBytes(bytes);
-    if (m_finishTerminalInputPending && m_session.bufferedReceiveBytes() == 0) {
+    if (m_finishTerminalInputPending && m_activeSession->bufferedReceiveBytes() == 0) {
         m_terminal->finishInput();
         m_finishTerminalInputPending = false;
     }
@@ -260,17 +345,18 @@ void MainWindow::updateCounters()
     const TerminalParser::Counters &parser = m_terminal->parserCounters();
     m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · log dropped: %5 B · TX outstanding: %6 / 1048576 B · invalid UTF-8: %7 · ignored controls: %8 · parser aborts: %9 · overlong CSI/strings: %10/%11 · combining marks dropped: %12")
         .arg(m_sessionState)
-        .arg(m_session.bufferedReceiveBytes())
-        .arg(m_session.receivedBytesDropped())
-        .arg(m_session.txBytesDiscarded())
-        .arg(m_session.logBytesDropped())
-        .arg(m_session.pendingWriteBytes())
+        .arg(m_activeSession->bufferedReceiveBytes())
+        .arg(m_activeSession->receivedBytesDropped())
+        .arg(m_activeSession->txBytesDiscarded())
+        .arg(m_activeSession->logBytesDropped())
+        .arg(m_activeSession->pendingWriteBytes())
         .arg(parser.invalidUtf8)
         .arg(parser.ignoredControl)
         .arg(parser.parserAbort)
         .arg(parser.overlongCsi)
         .arg(parser.overlongString)
         .arg(m_terminal->discardedCombiningMarks()));
+    m_payloadLog->setVisible(m_activeSession == &m_session);
     if (m_session.isLogging() && !m_payloadLog->isChecked()) {
         m_payloadLog->setEnabled(false);
         m_payloadLog->setText(QStringLiteral("Closing payload log…"));
@@ -284,6 +370,12 @@ void MainWindow::updateCounters()
 
 void MainWindow::updateConnectionSummary()
 {
+    if (m_activeSession == &m_tcpSession) {
+        m_connectionSummary->setText(QStringLiteral("Raw TCP · %1:%2 · unencrypted byte stream")
+            .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
+            .arg(m_tcpPort->value()));
+        return;
+    }
     const QString port = m_port->currentData().toString().isEmpty()
         ? QStringLiteral("(no device selected)") : m_port->currentData().toString();
     m_connectionSummary->setText(QStringLiteral("Connection summary: %1 · %2 baud · %3 data bits · %4 parity · %5 stop bits · %6 flow control")
@@ -300,6 +392,8 @@ void MainWindow::restoreSettings()
     m_stopBits->setCurrentIndex(m_stopBits->findData(settings.value(QStringLiteral("serial/stopBits"), QSerialPort::OneStop).toInt()));
     m_flowControl->setCurrentIndex(m_flowControl->findData(settings.value(QStringLiteral("serial/flowControl"), QSerialPort::NoFlowControl).toInt()));
     m_port->setProperty("lastPort", settings.value(QStringLiteral("serial/port")));
+    m_host->setText(settings.value(QStringLiteral("tcp/host")).toString());
+    m_tcpPort->setValue(settings.value(QStringLiteral("tcp/port"), 0).toInt());
 }
 
 void MainWindow::saveSettings()
@@ -311,4 +405,6 @@ void MainWindow::saveSettings()
     settings.setValue(QStringLiteral("serial/parity"), m_parity->currentData());
     settings.setValue(QStringLiteral("serial/stopBits"), m_stopBits->currentData());
     settings.setValue(QStringLiteral("serial/flowControl"), m_flowControl->currentData());
+    settings.setValue(QStringLiteral("tcp/host"), m_host->text());
+    settings.setValue(QStringLiteral("tcp/port"), m_tcpPort->value());
 }
