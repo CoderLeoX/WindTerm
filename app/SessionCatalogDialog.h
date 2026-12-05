@@ -3,6 +3,7 @@
 #include "SessionCatalogStore.h"
 
 #include <QDialog>
+#include <functional>
 
 class QListWidget;
 class QListWidgetItem;
@@ -14,7 +15,8 @@ class SessionCatalogDialog final : public QDialog
 
 public:
     SessionCatalogDialog(SessionCatalogStore *store, bool legacyNetworkAvailable,
-                         QString activeProfileId, QWidget *parent = nullptr);
+                         QString activeProfileId, QWidget *parent = nullptr,
+                         std::function<bool(const QString &)> profileInUse = {});
 
 signals:
     void catalogChanged(const QString &selectedProfileId);
@@ -40,4 +42,5 @@ private:
     QPushButton *m_import = nullptr;
     QString m_activeProfileId;
     bool m_legacyNetworkAvailable = false;
+    std::function<bool(const QString &)> m_profileInUse;
 };

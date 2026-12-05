@@ -2,8 +2,8 @@
 
 This document records the application's asynchronous close and receive-seal
 contract. It describes current project code only. It is not evidence about
-WindTerm 2.7.0. The application still exposes one active terminal; this change
-does not add tabs or concurrent terminal sessions.
+WindTerm 2.7.0. The application now applies this contract independently to up
+to eight terminal tabs; see [multi-session workspace v1](multi-session-workspace-v1.md).
 
 ## Receive lifecycle
 
@@ -22,8 +22,10 @@ loss only in that generation. Bytes whose size cannot be measured are described
 as unknown.
 
 An empty queue before `RxSealed` is temporary and does not mean EOF. The UI is
-the only terminal RX consumer and continues its bounded 64 KiB / 16 ms drain.
-Only a sealed generation with a zero byte queue may call `TerminalWidget::finishInput()`.
+the only terminal RX consumer and drains round-robin every 16 ms: at most 64
+KiB per tab and 512 KiB across the workspace, with a 4 ms soft time budget.
+Only a sealed generation with a zero byte queue may call that tab's
+`TerminalWidget::finishInput()`.
 `ReceiveDrainGate` keys this decision by a monotonically increasing UI generation
 and permits it once. The final screen remains visible after disconnect.
 
@@ -33,18 +35,18 @@ cannot seal or finish the next terminal generation.
 
 ## Close coordinator
 
-Closing the main window first displays a non-modal progress dialog and disables
-new connection, profile, terminal-input, and SFTP actions. It requests closure
-of the active primary transport and the independent SFTP worker, drains retained
-terminal bytes, calls `finishInput()` once, and then requests asynchronous
-shutdown of every facade worker. Facades remain members of `MainWindow` until
-their worker thread reports completion. There is no `QThread::terminate()` path.
+Closing a tab disables its input/actions, requests closure of its primary
+transport and independent SFTP worker, drains retained terminal bytes, calls
+`finishInput()` once, and then requests asynchronous shutdown of every facade
+worker owned by that tab. The tab/widget/facades remain alive until every worker
+reports completion. Closing the application displays a non-modal progress
+dialog and requests close on all tabs in parallel. There is no
+`QThread::terminate()` path.
 
-The **Stay in app** action only cancels the final window-exit request. A session
-whose close has begun remains closed. Workers may finish stopping before the
-window stays open; each transport facade can start a fresh worker on the next
-connection. Once every worker has stopped, a still-requested exit closes the
-window. Otherwise the controls are restored.
+The **Stay in app** action only cancels the final window-exit request. Tabs
+whose close has begun remain closed and are removed after safe worker shutdown.
+Once every tab is retired, a still-requested exit closes the window. Otherwise
+the controls are restored and new tabs can be opened.
 
 ## Transport boundaries
 

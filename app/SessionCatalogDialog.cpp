@@ -15,9 +15,10 @@
 #include <utility>
 
 SessionCatalogDialog::SessionCatalogDialog(SessionCatalogStore *store, bool legacyNetworkAvailable,
-                                           QString activeProfileId, QWidget *parent)
+                                           QString activeProfileId, QWidget *parent,
+                                           std::function<bool(const QString &)> profileInUse)
     : QDialog(parent), m_store(store), m_activeProfileId(std::move(activeProfileId)),
-      m_legacyNetworkAvailable(legacyNetworkAvailable)
+      m_legacyNetworkAvailable(legacyNetworkAvailable), m_profileInUse(std::move(profileInUse))
 {
     setWindowTitle(QStringLiteral("Manage session profiles"));
     setWindowModality(Qt::WindowModal);
@@ -93,7 +94,10 @@ void SessionCatalogDialog::updateButtons()
     m_create->setEnabled(writable && capacity);
     m_edit->setEnabled(writable && selected);
     m_duplicate->setEnabled(writable && selected && capacity);
-    m_delete->setEnabled(writable && selected && currentProfileId() != m_activeProfileId);
+    const QString id = currentProfileId();
+    const bool inUse = !id.isEmpty() && (id == m_activeProfileId
+        || (m_profileInUse && m_profileInUse(id)));
+    m_delete->setEnabled(writable && selected && !inUse);
     const bool anyLegacy = m_legacyNetworkAvailable || (m_store && m_store->data().legacyNetworkImportPending);
     m_import->setVisible(anyLegacy);
     m_import->setEnabled(writable && anyLegacy);
@@ -190,7 +194,7 @@ void SessionCatalogDialog::deleteProfile()
 {
     if (!m_store || !m_store->isWritable()) return;
     const QString id = currentProfileId();
-    if (id.isEmpty() || id == m_activeProfileId) return;
+    if (id.isEmpty() || id == m_activeProfileId || (m_profileInUse && m_profileInUse(id))) return;
     if (QMessageBox::question(this, QStringLiteral("Delete profile"),
             QStringLiteral("Delete the selected profile? This does not affect any running session."),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)

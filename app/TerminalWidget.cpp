@@ -11,12 +11,15 @@
 #include <QPainter>
 #include <QPalette>
 #include <QResizeEvent>
+#include <QtMath>
 #include <algorithm>
+#include <utility>
 
-TerminalWidget::TerminalWidget(QWidget *parent)
+TerminalWidget::TerminalWidget(std::shared_ptr<SessionWorkspacePolicy::PausedFrameBudget> frameBudget,
+                               QWidget *parent)
     : QWidget(parent), m_parser(&m_model, [this](const QByteArray &bytes) {
-        emit sendRequested(bytes);
-    })
+        emit responseRequested(bytes);
+    }), m_frameBudget(std::move(frameBudget))
 {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_InputMethodEnabled, true);
@@ -26,6 +29,11 @@ TerminalWidget::TerminalWidget(QWidget *parent)
     m_cellWidth = qMax(1, metrics.horizontalAdvance(QLatin1Char('M')));
     m_cellHeight = qMax(1, metrics.height());
     setMinimumSize(m_cellWidth + 2 * m_padding, m_cellHeight + 2 * m_padding);
+}
+
+TerminalWidget::~TerminalWidget()
+{
+    releasePausedFrame();
 }
 
 QSize TerminalWidget::sizeHint() const
@@ -53,7 +61,7 @@ void TerminalWidget::resetSession()
 {
     m_model.reset();
     m_parser.reset();
-    m_pausedFrame = QImage{};
+    releasePausedFrame();
     update();
     emit parserCountersChanged();
 }
@@ -61,20 +69,65 @@ void TerminalWidget::resetSession()
 void TerminalWidget::clearScreen()
 {
     m_model.clear();
-    m_pausedFrame = QImage{};
+    releasePausedFrame();
     update();
 }
 
-void TerminalWidget::setAutoScrollEnabled(bool enabled)
+bool TerminalWidget::setAutoScrollEnabled(bool enabled)
 {
     if (m_autoScroll == enabled)
-        return;
+        return true;
     if (!enabled)
-        m_pausedFrame = grab().toImage();
-    else
-        m_pausedFrame = QImage{};
+    {
+        if (!m_frameBudget)
+            return false;
+        constexpr qint64 bytesPerPixel = 4;
+        const qint64 maxPixels = SessionWorkspacePolicy::MaxPausedFrameBytesPerTab / bytesPerPixel;
+        const int sourceWidth = qMax(1, width());
+        const int sourceHeight = qMax(1, height());
+        const qint64 sourcePixels = static_cast<qint64>(sourceWidth) * sourceHeight;
+        qreal scale = 1.0;
+        if (sourcePixels > maxPixels)
+            scale = qSqrt(static_cast<qreal>(maxPixels) / static_cast<qreal>(sourcePixels));
+        const QSize imageSize(qMax(1, static_cast<int>(sourceWidth * scale)),
+                              qMax(1, static_cast<int>(sourceHeight * scale)));
+        const qint64 expectedBytes = static_cast<qint64>(imageSize.width())
+            * imageSize.height() * bytesPerPixel;
+        if (!m_frameBudget->reserve(this, expectedBytes))
+            return false;
+        QImage snapshot(imageSize, QImage::Format_ARGB32_Premultiplied);
+        if (snapshot.isNull()) {
+            m_frameBudget->reserve(this, 0);
+            return false;
+        }
+        snapshot.fill(palette().color(QPalette::Base));
+        QPainter painter(&snapshot);
+        painter.scale(static_cast<qreal>(imageSize.width()) / sourceWidth,
+                      static_cast<qreal>(imageSize.height()) / sourceHeight);
+        render(&painter);
+        painter.end();
+        const qint64 actualBytes = snapshot.sizeInBytes();
+        if (actualBytes <= 0 || actualBytes > SessionWorkspacePolicy::MaxPausedFrameBytesPerTab
+            || !m_frameBudget->reserve(this, actualBytes)) {
+            m_frameBudget->reserve(this, 0);
+            return false;
+        }
+        m_reservedFrameBytes = actualBytes;
+        m_pausedFrame = std::move(snapshot);
+    } else {
+        releasePausedFrame();
+    }
     m_autoScroll = enabled;
     update();
+    return true;
+}
+
+void TerminalWidget::releasePausedFrame()
+{
+    m_pausedFrame = QImage{};
+    if (m_frameBudget && m_reservedFrameBytes > 0)
+        m_frameBudget->reserve(this, 0);
+    m_reservedFrameBytes = 0;
 }
 
 void TerminalWidget::resizeModelToViewport()
@@ -179,7 +232,7 @@ void TerminalWidget::resizeEvent(QResizeEvent *event)
 
 void TerminalWidget::sendKeyBytes(const QByteArray &bytes)
 {
-    if (!bytes.isEmpty())
+    if (m_inputActive && !bytes.isEmpty())
         emit sendRequested(bytes);
 }
 

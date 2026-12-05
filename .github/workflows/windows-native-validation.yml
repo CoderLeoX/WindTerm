@@ -1,0 +1,216 @@
+# This workflow builds and tests on a native hosted Windows runner. Its ConPTY
+# CTest launches pwsh.exe and cmd.exe;
+# it exercises shell input/output, cwd/TERM, resize, process-tree close, and
+# receive-tail draining on the hosted Windows runner. It is not desktop GUI or
+# physical COM-device acceptance.
+# Qt artifacts are fetched from Qt's public repository by a fixed standalone
+# aqtinstall release; this avoids Qt Online Installer login/JWT and pip's
+# unpinned transitive dependency resolver.
+#
+# Hash-locked inputs: aqtinstall 3.3.0 standalone x64; Qt 5.15.2 MSVC 2019 x64
+# plus SerialPort (aqt validates official Qt repository hashes); OpenSSL 3.5.10;
+# libssh 0.12.2 and this fork's patch. Selected v142 toolset, Windows SDK,
+# Visual Studio, CMake, and GitHub runner image versions are recorded but the
+# hosted image itself is mutable and those host tool versions are not hash-locked.
+
+name: WindTerm Windows native validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      QT_ROOT: ${{ runner.temp }}\Qt\5.15.2\msvc2019_64
+      DEPENDENCY_ROOT: ${{ runner.temp }}\deps
+      BUILD_ROOT: ${{ runner.temp }}\windterm-build
+      LOG_ROOT: ${{ runner.temp }}\windterm-logs
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Provision pinned dependencies and build/test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:DEPENDENCY_ROOT, $env:BUILD_ROOT, $env:LOG_ROOT | Out-Null
+          Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Force
+          $stage = 'Runner preflight'
+          try {
+            Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+            Get-CimInstance Win32_Processor | Select-Object -First 1 Name, Architecture
+            "RUNNER_IMAGE_OS=$env:ImageOS"
+            "RUNNER_IMAGE_VERSION=$env:ImageVersion"
+            cmake --version
+            git --version
+            $aqtExe = Join-Path $env:DEPENDENCY_ROOT 'aqt_x64.exe'
+            Invoke-WebRequest 'https://github.com/miurahr/aqtinstall/releases/download/v3.3.0/aqt_x64.exe' -OutFile $aqtExe
+            $aqtHash = (Get-FileHash $aqtExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            "AQTINSTALL_VERSION=3.3.0"
+            "AQTINSTALL_X64_SHA256=$aqtHash"
+            if ($aqtHash -ne '4f74d4c95c464d238d7e17ec2d9b7f22a7c333f0f5270a62584e2b47fc765150') {
+              throw 'aqtinstall standalone binary hash differs from the v3.3.0 release asset.'
+            }
+            & $aqtExe --version
+
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vsRoot = & $vswhere -latest -products '*' -property installationPath
+            if (-not $vsRoot) { throw 'Visual Studio installation was not found.' }
+            $vsDevCmd = Join-Path $vsRoot 'Common7\Tools\VsDevCmd.bat'
+            $vsEnv = & $env:ComSpec /d /s /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -vcvars_ver=14.29 >nul && set"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not load the x64 MSVC v142 environment.' }
+            foreach ($line in $vsEnv) {
+              if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
+            }
+            cl /Bv
+            "VS_ROOT=$vsRoot"
+            "WINDOWS_SDK_VERSION=$env:WindowsSdkDir $env:WindowsSDKVersion"
+
+            $stage = 'Qt install'
+            $qtOutputRoot = Split-Path (Split-Path $env:QT_ROOT -Parent) -Parent
+            $qtModules = (& $aqtExe list-qt windows desktop --modules 5.15.2 win64_msvc2019_64) -split '\s+'
+            if ($LASTEXITCODE -ne 0) { throw 'Listing official Qt modules failed.' }
+            if ($qtModules -notcontains 'qtserialport') { throw 'The official Qt mirror does not list qtserialport for the pinned MSVC kit.' }
+            "QT_MODULES=$($qtModules -join ',')"
+            & $aqtExe install-qt --outputdir $qtOutputRoot windows desktop 5.15.2 win64_msvc2019_64 --modules qtserialport
+            if ($LASTEXITCODE -ne 0) { throw 'Qt base package install failed.' }
+            & (Join-Path $env:QT_ROOT 'bin\qmake.exe') -query QT_VERSION
+            & (Join-Path $env:QT_ROOT 'bin\qmake.exe') -query QT_INSTALL_PREFIX
+            Get-Content (Join-Path $env:QT_ROOT 'include\QtSerialPort\qtserialportversion.h') | Select-String 'QT_SERIALPORT_VERSION_STR'
+
+            $stage = 'OpenSSL build'
+            $opensslVersion = '3.5.10'
+            $opensslArchive = Join-Path $env:DEPENDENCY_ROOT "openssl-$opensslVersion.tar.gz"
+            $opensslUrl = "https://github.com/openssl/openssl/releases/download/openssl-$opensslVersion/openssl-$opensslVersion.tar.gz"
+            Invoke-WebRequest $opensslUrl -OutFile $opensslArchive
+            # Pinned SHA-256 for the official release archive; do not fetch an
+            # expected digest at run time from the same download origin.
+            $expectedHash = '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03'
+            $actualHash = (Get-FileHash $opensslArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+            "OPENSSL_VERSION=$opensslVersion"
+            "OPENSSL_EXPECTED_SHA256=$expectedHash"
+            "OPENSSL_SHA256=$actualHash"
+            if ($actualHash -ne $expectedHash) { throw 'OpenSSL archive hash differs from the pinned official release asset SHA-256.' }
+            $opensslSource = Join-Path $env:DEPENDENCY_ROOT 'openssl-src'
+            $opensslPrefix = Join-Path $env:DEPENDENCY_ROOT 'openssl-install'
+            New-Item -ItemType Directory -Force -Path $opensslSource | Out-Null
+            tar -xf $opensslArchive -C $opensslSource
+            $opensslSrcDir = Join-Path $opensslSource "openssl-$opensslVersion"
+            Push-Location $opensslSrcDir
+            try {
+              perl Configure VC-WIN64A no-asm no-shared no-tests "--prefix=$opensslPrefix" "--openssldir=$opensslPrefix\ssl"
+              if ($LASTEXITCODE -ne 0) { throw 'OpenSSL Configure failed.' }
+              nmake
+              if ($LASTEXITCODE -ne 0) { throw 'OpenSSL build failed.' }
+              nmake install_sw
+              if ($LASTEXITCODE -ne 0) { throw 'OpenSSL install failed.' }
+            } finally { Pop-Location }
+            & (Join-Path $opensslPrefix 'bin\openssl.exe') version -a
+
+            $stage = 'Patched libssh build'
+            $libsshVersion = '0.12.2'
+            $libsshArchive = Join-Path $env:DEPENDENCY_ROOT "libssh-$libsshVersion.tar.xz"
+            Invoke-WebRequest "https://www.libssh.org/files/0.12/libssh-$libsshVersion.tar.xz" -OutFile $libsshArchive
+            $libsshHash = (Get-FileHash $libsshArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+            "LIBSSH_SOURCE_VERSION=$libsshVersion"
+            "LIBSSH_SOURCE_SHA256=$libsshHash"
+            if ($libsshHash -ne '49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f') {
+              throw 'libssh archive hash differs from the recorded upstream 0.12.2 archive hash.'
+            }
+            $libsshSourceRoot = Join-Path $env:DEPENDENCY_ROOT 'libssh-src'
+            New-Item -ItemType Directory -Force -Path $libsshSourceRoot | Out-Null
+            tar -xf $libsshArchive -C $libsshSourceRoot
+            $libsshSource = Join-Path $libsshSourceRoot "libssh-$libsshVersion"
+            $workspaceRoot = [IO.Path]::GetFullPath((Resolve-Path $env:GITHUB_WORKSPACE).Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
+            $libsshSourcePath = [IO.Path]::GetFullPath((Resolve-Path $libsshSource).Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
+            if ($libsshSourcePath.StartsWith($workspaceRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                $workspaceRoot.StartsWith($libsshSourcePath, [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'Refusing to apply the patch because the libssh source and WindTerm workspace are not separate trees.'
+            }
+            $forkSrcStatusBefore = (@(& git -C $workspaceRoot status --porcelain -- src) -join "`n")
+            Push-Location $libsshSource
+            try {
+              git apply --check --unidiff-zero (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch')
+              if ($LASTEXITCODE -ne 0) { throw 'Patch check failed in the extracted libssh source directory.' }
+              git apply --unidiff-zero (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch')
+              if ($LASTEXITCODE -ne 0) { throw 'Applying the repository libssh patch failed.' }
+            } finally { Pop-Location }
+            $forkSrcStatusAfter = (@(& git -C $workspaceRoot status --porcelain -- src) -join "`n")
+            if ($forkSrcStatusAfter -ne $forkSrcStatusBefore) { throw 'libssh patch step changed the WindTerm fork src/ tree.' }
+            $patchHash = (Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch') -Algorithm SHA256).Hash.ToLowerInvariant()
+            "LIBSSH_PATCH_SHA256=$patchHash"
+            if ($patchHash -ne 'f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817') {
+              throw 'The libssh patch hash differs from the value recorded in docs/development/third-party-notices.md.'
+            }
+            $libsshPrefix = Join-Path $env:DEPENDENCY_ROOT 'libssh-install'
+            $libsshBuild = Join-Path $env:BUILD_ROOT 'libssh'
+            cmake -S $libsshSource -B $libsshBuild -G 'Visual Studio 17 2022' -A x64 -T v142 `
+              -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$libsshPrefix" `
+              "-DOPENSSL_ROOT_DIR=$opensslPrefix" -DOPENSSL_USE_STATIC_LIBS=ON `
+              -DBUILD_SHARED_LIBS=ON -DWITH_GSSAPI=OFF -DWITH_SFTP=ON `
+              -DWITH_SERVER=OFF -DWITH_EXAMPLES=OFF -DWITH_NACL=OFF `
+              -DWITH_ZLIB=OFF -DWITH_PCAP=OFF -DWITH_EXEC=OFF `
+              -DWITH_SYMBOL_VERSIONING=OFF -DUNIT_TESTING=OFF `
+              -DCLIENT_TESTING=OFF -DSERVER_TESTING=OFF
+            if ($LASTEXITCODE -ne 0) { throw 'libssh configure failed.' }
+            cmake --build $libsshBuild --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { throw 'libssh build failed.' }
+            cmake --install $libsshBuild --config Release
+            if ($LASTEXITCODE -ne 0) { throw 'libssh install failed.' }
+            Get-Content (Join-Path $libsshPrefix 'include\libssh\libssh_version.h') | Select-String 'LIBSSH_VERSION_(MAJOR|MINOR|MICRO)'
+
+            $stage = 'Application configure'
+            $libsshConfig = Join-Path $libsshPrefix 'lib\cmake\libssh'
+            $appBuild = Join-Path $env:BUILD_ROOT 'application'
+            cmake -S $env:GITHUB_WORKSPACE -B $appBuild -G 'Visual Studio 17 2022' -A x64 -T v142 `
+              "-DCMAKE_PREFIX_PATH=$env:QT_ROOT;$libsshPrefix" "-Dlibssh_DIR=$libsshConfig" -DBUILD_TESTING=ON
+            if ($LASTEXITCODE -ne 0) { throw 'Application configure failed.' }
+            $ctestListing = ctest --test-dir $appBuild -C Release -N
+            if ($LASTEXITCODE -ne 0) { throw 'Listing configured CTest targets failed.' }
+            $registeredTests = @($ctestListing | Select-String '^\s*Test\s+#\d+:')
+            $registeredTestNames = @($registeredTests | ForEach-Object { ($_ -split ':\s*', 2)[1] })
+            "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
+            "WINDOWS_CTEST_NAMES=$($registeredTestNames -join ',')"
+            "WINDOWS_CONPTY_CTEST_TIMEOUT_SECONDS=120"
+            $expectedWindowsTests = @(
+              'session-catalog-vectors', 'terminal-core-vectors', 'sftp-transfer-api-vectors',
+              'native-handle-transfer-vectors', 'session-lifecycle-vectors',
+              'session-workspace-policy-vectors', 'session-workspace-sftp-integration',
+              'windows-local-shell-conpty-integration')
+            if ($registeredTestNames.Count -ne $expectedWindowsTests.Count -or
+                (Compare-Object $expectedWindowsTests $registeredTestNames)) {
+              throw 'Windows CTest registration differs from the eight expected platform-supported targets, including ConPTY integration.'
+            }
+
+            $stage = 'Application build'
+            cmake --build $appBuild --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
+
+            $stage = 'CTest'
+            $env:PATH = "$(Join-Path $env:QT_ROOT 'bin');$(Join-Path $libsshPrefix 'bin');$env:PATH"
+            ctest --test-dir $appBuild -C Release --output-on-failure
+            if ($LASTEXITCODE -ne 0) { throw 'CTest failed.' }
+
+            $stage = 'Complete'
+            "RESULT=PASS"
+          } catch {
+            "ACTUAL_FAILURE_STAGE=$stage"
+            "FAILURE=$($_.Exception.Message)"
+            throw
+          } finally {
+            Stop-Transcript
+          }
+
+      - name: Preserve run evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-native-logs
+          path: ${{ runner.temp }}\windterm-logs\
+          if-no-files-found: warn

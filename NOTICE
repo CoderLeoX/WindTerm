@@ -4,7 +4,7 @@ This file is an index of materials found in the checkout, not a grant of a proje
 
 Application build dependencies (CMakeLists.txt): Qt5::Core, Qt5::Gui, Qt5::Widgets, Qt5::SerialPort, Qt5::Network, and the shared libssh target. The build requests Qt 5.15 and libssh 0.12.2 or newer. CMake requires shared libssh; Qt linkage follows the selected Qt package, and the recorded Linux build uses the host Qt runtime. The exact redistributable Qt/libssh/OpenSSL runtime package and its complete transitive notices still require a release-time inventory.
 
-See docs/development/third-party-notices.md for versions, source paths, license evidence, and unresolved distribution questions. Retained but not linked by this app build: src/libssh (modified upstream 0.9.5), src/Onigmo (Onigmo 5.13.5), and src/Pty (ptyqt-derived files). Their presence does not make them application dependencies or define the root project's license.
+See docs/development/third-party-notices.md for dependency notices and docs/development/source-provenance-ledger.md for path-level evidence and unresolved source/rights questions. Retained but not linked by this app build: src/libssh (modified upstream 0.9.5), src/Onigmo (Onigmo 5.13.5), and src/Pty (ptyqt-derived files). Their presence does not make them application dependencies or define the root project's license.
 
 The application also includes compact generated Unicode 13.0 data tables. Their Unicode copyright and permission notices are recorded in docs/development/third-party-notices.md.
 

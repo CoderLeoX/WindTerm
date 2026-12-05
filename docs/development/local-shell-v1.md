@@ -1,7 +1,10 @@
 # Local Shell / PTY v1
 
-This is an app-owned local terminal session implementation. It does not reuse
-the public WindTerm PTY components or claim to match WindTerm behavior.
+This is the app's local terminal session implementation and does not compile
+the retained `src/Pty/` files. The project intends to implement it
+independently, but no file-by-file source-origin audit, similarity scan, or
+line comparison against WindTerm has been performed; clean-room status is not
+independently proven. This contract does not claim to match WindTerm behavior.
 
 ## Scope and user contract
 

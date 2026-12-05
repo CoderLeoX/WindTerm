@@ -31,7 +31,7 @@ public:
                        bool usePrivateKey, const QString &privateKeyPath,
                        const QString &knownHostsPath);
     void answerHostKey(quint64 requestId, HostKeyDecision decision);
-    void provideSecret(quint64 requestId, QByteArray secret);
+    bool provideSecret(quint64 requestId, QByteArray secret);
     quint64 listDirectory(const QByteArray &path);
     bool loadNextPage(quint64 operationId);
     quint64 uploadFile(const QString &localPath, const QByteArray &remotePath);
@@ -46,6 +46,7 @@ public:
 
     quint64 requestId() const { return m_requestId; }
     QString sessionState() const { return m_state; }
+    bool workerThreadRunning() const { return m_ioThread.isRunning(); }
     bool isOpening() const;
     bool isConnected() const { return m_state == QStringLiteral("Connected"); }
     quint64 activeOperationId() const { return m_operationId; }

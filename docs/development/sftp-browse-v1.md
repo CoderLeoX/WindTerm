@@ -1,6 +1,6 @@
 # SFTP browse v1a contract
 
-This document records the read-only directory-browser slice. Single-file transfer behavior is specified separately in [`sftp-transfer-v1.md`](sftp-transfer-v1.md). Both are clean-room designs and do not copy WindTerm code, UI text, or assets.
+This document records the read-only directory-browser slice. Single-file transfer behavior is specified separately in [`sftp-transfer-v1.md`](sftp-transfer-v1.md). They are project-side behavior specifications. The application has not had a file-by-file provenance audit, similarity scan, or line comparison against WindTerm, so these documents do not establish clean-room authorship.
 
 ## Connection and security boundary
 

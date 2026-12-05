@@ -1,6 +1,7 @@
 #include "SftpBrowserDialog.h"
 
 #include "SftpSession.h"
+#include "SftpWorkspaceOperationGate.h"
 
 #include <QInputDialog>
 #include <QFileDialog>
@@ -27,8 +28,9 @@ QByteArray joinRemotePath(const QByteArray &directory, const QByteArray &name)
 }
 }
 
-SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
-    : QDialog(parent), m_session(session)
+SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, SftpWorkspaceOperationGate *gate,
+                                     QString tabId, QWidget *parent)
+    : QDialog(parent), m_session(session), m_gate(gate), m_tabId(std::move(tabId))
 {
     setWindowTitle(QStringLiteral("SFTP remote browser"));
     setAttribute(Qt::WA_DeleteOnClose);
@@ -37,10 +39,12 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
     auto *layout = new QVBoxLayout(this);
     auto *pathRow = new QHBoxLayout;
     m_path = new QLineEdit(this);
+    m_path->setObjectName(QStringLiteral("sftpPath"));
     m_path->setReadOnly(true);
     m_up = new QPushButton(QStringLiteral("Up"), this);
     m_enterPath = new QPushButton(QStringLiteral("Enter path…"), this);
     m_refresh = new QPushButton(QStringLiteral("Refresh"), this);
+    m_refresh->setObjectName(QStringLiteral("sftpRefresh"));
     m_upload = new QPushButton(QStringLiteral("Upload file…"), this);
     m_download = new QPushButton(QStringLiteral("Download selected…"), this);
     pathRow->addWidget(m_path, 1);
@@ -62,6 +66,7 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
     m_status = new QLabel(QStringLiteral("Opening a separate SFTP connection…"), this);
     m_status->setWordWrap(true);
     m_next = new QPushButton(QStringLiteral("Load next page"), this);
+    m_next->setObjectName(QStringLiteral("sftpNextPage"));
     m_cancelListing = new QPushButton(QStringLiteral("Cancel operation"), this);
     m_cancelListing->setEnabled(false);
     auto *close = new QPushButton(QStringLiteral("Close"), this);
@@ -84,10 +89,14 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
         const QByteArray remotePath = joinRemotePath(m_currentPath, leaf);
         m_transferActive = true;
         m_status->setText(QStringLiteral("Preparing a single-file upload; existing remote files require explicit confirmation…"));
-        m_operationId = m_session->uploadFile(localPath, remotePath);
-        if (!m_operationId) {
+        const auto result = startOperation(QStringLiteral("Upload"), [this, localPath, remotePath] {
+            m_operationId = m_session->uploadFile(localPath, remotePath);
+            return m_operationId != 0;
+        }, OperationKind::Transfer);
+        if (result != OperationStartResult::Started) {
             m_transferActive = false;
-            m_status->setText(QStringLiteral("Could not schedule the upload; finish the current operation first."));
+            if (result == OperationStartResult::BackendRejected)
+                m_status->setText(QStringLiteral("Could not schedule the upload; finish this tab's current operation first."));
         }
         updateActions();
     });
@@ -113,23 +122,30 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
             return;
         m_transferActive = true;
         m_status->setText(QStringLiteral("Preparing an atomic single-file download…"));
-        m_operationId = m_session->downloadFile(remotePath, localPath, exists);
-        if (!m_operationId) {
+        const auto result = startOperation(QStringLiteral("Download"), [this, remotePath, localPath, exists] {
+            m_operationId = m_session->downloadFile(remotePath, localPath, exists);
+            return m_operationId != 0;
+        }, OperationKind::Transfer);
+        if (result != OperationStartResult::Started) {
             m_transferActive = false;
-            m_status->setText(QStringLiteral("Could not schedule the download; finish the current operation first."));
+            if (result == OperationStartResult::BackendRejected)
+                m_status->setText(QStringLiteral("Could not schedule the download; finish this tab's current operation first."));
         }
         updateActions();
     });
     connect(m_next, &QPushButton::clicked, this, [this] {
-        if (m_session && m_hasMore && m_operationId)
-            m_session->loadNextPage(m_operationId);
+        if (m_session && m_hasMore && m_operationId
+            && !m_session->loadNextPage(m_operationId)) {
+            m_status->setText(QStringLiteral("Could not schedule the next page; cancelling this listing."));
+            cancelCurrentOperation();
+        }
         m_hasMore = false;
         updateActions();
     });
     connect(m_cancelListing, &QPushButton::clicked, this, [this] {
         if (m_session && m_operationId && (m_isListing || m_transferActive)) {
             m_status->setText(QStringLiteral("Cancellation requested; waiting for the current bounded SFTP request to return…"));
-            m_session->cancelOperation(m_operationId);
+            cancelCurrentOperation();
         }
     });
     connect(close, &QPushButton::clicked, this, &QDialog::close);
@@ -159,6 +175,9 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
             m_isListing = false;
             m_hasMore = false;
             m_operationId = 0;
+            finishOperationLease();
+            if (m_closePending)
+                QTimer::singleShot(0, this, &QDialog::close);
         }
         updateActions();
     });
@@ -201,14 +220,29 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
         if (!message.isEmpty())
             m_status->setText(message);
         m_isListing = false;
+        m_operationId = 0;
         if (!ok)
             m_hasMore = false;
+        finishOperationLease();
         updateActions();
+        if (m_closePending)
+            QTimer::singleShot(0, this, &QDialog::close);
     });
     connect(m_session, &SftpSession::errorOccurred, this,
             [this](quint64 id, const QString &message) {
-        if (m_session && id == m_session->requestId())
+        if (m_session && id == m_session->requestId()) {
             m_status->setText(message);
+            if (m_operationLeaseToken) {
+                m_transferActive = false;
+                m_isListing = false;
+                m_hasMore = false;
+                m_operationId = 0;
+                finishOperationLease();
+                updateActions();
+                if (m_closePending)
+                    QTimer::singleShot(0, this, &QDialog::close);
+            }
+        }
     });
     connect(m_session, &SftpSession::overwriteConfirmationRequested, this,
             [this](quint64 id, quint64 op, const QString &displayPath) {
@@ -235,8 +269,15 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
         if (!m_session || id != m_session->requestId() || op != m_operationId)
             return;
         m_transferActive = false;
+        m_operationId = 0;
+        finishOperationLease();
         m_status->setText(message);
         updateActions();
+        if (m_closePending) {
+            m_operationId = 0;
+            QTimer::singleShot(0, this, &QDialog::close);
+            return;
+        }
         if (m_session->isConnected() && success)
             QTimer::singleShot(0, this, [this] { if (m_session && m_session->isConnected()) navigate(m_currentPath); });
     });
@@ -248,6 +289,17 @@ SftpBrowserDialog::~SftpBrowserDialog()
 {
     if (m_session && (m_session->isConnected() || m_session->isOpening()))
         m_session->disconnectSession();
+    finishOperationLease();
+}
+
+void SftpBrowserDialog::finishAfterShutdown()
+{
+    m_closePending = false;
+    m_transferActive = false;
+    m_isListing = false;
+    m_operationId = 0;
+    finishOperationLease();
+    close();
 }
 
 void SftpBrowserDialog::onSftpConnected()
@@ -262,7 +314,7 @@ void SftpBrowserDialog::onSftpConnected()
 
 void SftpBrowserDialog::navigate(const QByteArray &path)
 {
-    if (!m_session || !m_session->isConnected())
+    if (!m_session || !m_session->isConnected() || m_operationLeaseToken)
         return;
     m_currentPath = path;
     updatePathLabel();
@@ -271,9 +323,15 @@ void SftpBrowserDialog::navigate(const QByteArray &path)
     m_hasMore = false;
     m_isListing = true;
     m_status->setText(QStringLiteral("Reading remote directory in 200-entry pages…"));
-    m_operationId = m_session->listDirectory(path);
-    if (!m_operationId)
-        m_status->setText(QStringLiteral("Could not schedule the directory listing."));
+    const auto result = startOperation(QStringLiteral("Directory listing"), [this, path] {
+        m_operationId = m_session->listDirectory(path);
+        return m_operationId != 0;
+    }, OperationKind::Listing);
+    if (result != OperationStartResult::Started) {
+        if (result == OperationStartResult::BackendRejected)
+            m_status->setText(QStringLiteral("Could not schedule the directory listing."));
+        m_isListing = false;
+    }
     updateActions();
 }
 
@@ -335,12 +393,13 @@ void SftpBrowserDialog::updatePathLabel()
 void SftpBrowserDialog::updateActions()
 {
     const bool connected = m_session && m_session->isConnected();
-    m_upload->setEnabled(connected && !m_transferActive && !m_isListing);
-    m_download->setEnabled(connected && !m_transferActive && !m_isListing);
-    m_up->setEnabled(connected && !m_transferActive && !m_currentPath.isEmpty());
-    m_enterPath->setEnabled(connected && !m_transferActive);
-    m_refresh->setEnabled(connected && !m_transferActive);
-    m_next->setEnabled(connected && !m_transferActive && m_hasMore);
+    const bool busy = m_operationLeaseToken != 0;
+    m_upload->setEnabled(connected && !busy);
+    m_download->setEnabled(connected && !busy);
+    m_up->setEnabled(connected && !busy && !m_currentPath.isEmpty());
+    m_enterPath->setEnabled(connected && !busy);
+    m_refresh->setEnabled(connected && !busy);
+    m_next->setEnabled(connected && !m_transferActive && m_hasMore && m_isListing && busy);
     m_cancelListing->setEnabled(connected && (m_isListing || m_transferActive));
     if (m_transferActive)
         m_cancelListing->setText(QStringLiteral("Cancel transfer"));
@@ -350,13 +409,88 @@ void SftpBrowserDialog::updateActions()
 
 void SftpBrowserDialog::closeEvent(QCloseEvent *event)
 {
-    if (m_transferActive && m_session && m_operationId) {
-        m_session->cancelOperation(m_operationId);
-        m_status->setText(QStringLiteral("Cancellation requested; waiting for the current SFTP/local file operation to return before closing."));
+    if (m_session && m_session->isOpening()) {
+        m_closePending = true;
+        m_session->cancelOpening();
+        m_status->setText(QStringLiteral("Cancellation requested; waiting for the SFTP connection request to return before closing."));
+        event->ignore();
+        return;
+    }
+    if ((m_transferActive || m_isListing) && m_session) {
+        m_closePending = true;
+        cancelCurrentOperation();
+        m_status->setText(QStringLiteral("Cancellation requested; waiting for the current SFTP operation to return before closing."));
         event->ignore();
         return;
     }
     QDialog::closeEvent(event);
+}
+
+bool SftpBrowserDialog::beginOperationLease(const QString &description)
+{
+    if (m_operationLeaseToken || !m_gate)
+        return false;
+    if (!m_gate->tryAcquire(m_tabId, &m_operationLeaseToken)) {
+        m_status->setText(QStringLiteral(
+            "Workspace SFTP limit reached (2 active operations). Wait for another tab to finish before retrying."));
+        return false;
+    }
+    m_operationDescription = description;
+    return true;
+}
+
+SftpBrowserDialog::OperationStartResult SftpBrowserDialog::startOperation(
+    const QString &description, const std::function<bool()> &start, OperationKind kind)
+{
+    if (!beginOperationLease(description))
+        return OperationStartResult::LimitReached;
+    if (start && start()) {
+        if (kind == OperationKind::Listing)
+            m_isListing = true;
+        else if (kind == OperationKind::Transfer)
+            m_transferActive = true;
+        return OperationStartResult::Started;
+    }
+    finishOperationLease();
+    return OperationStartResult::BackendRejected;
+}
+
+SftpBrowserDialog::OperationStartResult SftpBrowserDialog::startOperationWithId(
+    const QString &description, const std::function<quint64()> &start, OperationKind kind)
+{
+    if (!beginOperationLease(description))
+        return OperationStartResult::LimitReached;
+    const quint64 operationId = start ? start() : 0;
+    if (!operationId) {
+        finishOperationLease();
+        return OperationStartResult::BackendRejected;
+    }
+    m_operationId = operationId;
+    if (kind == OperationKind::Listing)
+        m_isListing = true;
+    else if (kind == OperationKind::Transfer)
+        m_transferActive = true;
+    return OperationStartResult::Started;
+}
+
+void SftpBrowserDialog::cancelCurrentOperation()
+{
+    if (!m_operationId)
+        return;
+    if (m_cancelOperationHandler)
+        m_cancelOperationHandler(m_operationId);
+    else if (m_session)
+        m_session->cancelOperation(m_operationId);
+}
+
+void SftpBrowserDialog::finishOperationLease()
+{
+    if (!m_operationLeaseToken)
+        return;
+    if (m_gate)
+        m_gate->release(m_tabId, m_operationLeaseToken);
+    m_operationLeaseToken = 0;
+    m_operationDescription.clear();
 }
 
 QString SftpBrowserDialog::displayName(const QByteArray &name)

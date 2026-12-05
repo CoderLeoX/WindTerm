@@ -26,12 +26,12 @@ SftpSession::SftpSession(QObject *parent)
     connect(m_worker, &SftpWorker::hostKeyVerificationRequested, this,
             [this](quint64 id, const QString &host, quint16 port,
                    const QString &keyType, const QString &fingerprint) {
-        if (id == m_requestId && isOpening())
+        if (id == m_requestId && m_state == QStringLiteral("Opening"))
             emit hostKeyVerificationRequested(id, host, port, keyType, fingerprint);
     });
     connect(m_worker, &SftpWorker::credentialsRequested, this,
             [this](quint64 id, bool privateKey) {
-        if (id == m_requestId && isOpening())
+        if (id == m_requestId && m_state == QStringLiteral("Opening"))
             emit credentialsRequested(id, privateKey);
     });
     connect(m_worker, &SftpWorker::directoryPageReceived, this,
@@ -129,20 +129,20 @@ bool SftpSession::connectToHost(const QString &host, quint16 port, const QString
 
 void SftpSession::answerHostKey(quint64 requestId, HostKeyDecision decision)
 {
-    if (requestId != m_requestId || !isOpening())
+    if (requestId != m_requestId || m_state != QStringLiteral("Opening"))
         return;
     QMetaObject::invokeMethod(m_worker, [worker = m_worker, requestId, decision] {
         worker->answerHostKey(requestId, static_cast<int>(decision));
     }, Qt::QueuedConnection);
 }
 
-void SftpSession::provideSecret(quint64 requestId, QByteArray secret)
+bool SftpSession::provideSecret(quint64 requestId, QByteArray secret)
 {
-    if (requestId != m_requestId || !isOpening()) {
+    if (!m_worker || requestId != m_requestId || m_state != QStringLiteral("Opening")) {
         secret.fill('\0');
-        return;
+        return false;
     }
-    QMetaObject::invokeMethod(m_worker,
+    return QMetaObject::invokeMethod(m_worker,
         [worker = m_worker, requestId, secret = std::move(secret)]() mutable {
             worker->provideSecret(requestId, std::move(secret));
         }, Qt::QueuedConnection);
@@ -334,12 +334,12 @@ bool SftpSession::ensureWorker()
     connect(m_worker, &SftpWorker::hostKeyVerificationRequested, this,
             [this](quint64 id, const QString &host, quint16 port,
                    const QString &type, const QString &fingerprint) {
-        if (id == m_requestId && isOpening())
+        if (id == m_requestId && m_state == QStringLiteral("Opening"))
             emit hostKeyVerificationRequested(id, host, port, type, fingerprint);
     });
     connect(m_worker, &SftpWorker::credentialsRequested, this,
             [this](quint64 id, bool privateKey) {
-        if (id == m_requestId && isOpening())
+        if (id == m_requestId && m_state == QStringLiteral("Opening"))
             emit credentialsRequested(id, privateKey);
     });
     connect(m_worker, &SftpWorker::directoryPageReceived, this,

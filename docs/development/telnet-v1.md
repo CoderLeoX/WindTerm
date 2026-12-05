@@ -1,6 +1,6 @@
 # Telnet v1 design and acceptance
 
-This document specifies this project's limited Telnet client. It is an original implementation and does not copy the public WindTerm Telnet source. The WindTerm README is product-scope context only; it is not evidence for this implementation's behavior.
+This document specifies this project's limited Telnet client. The project intends to implement it independently. No file-by-file source-origin audit, similarity scan, or line comparison against WindTerm has been performed, so application-wide clean-room status is not independently proven. The WindTerm README is product-scope context only; it is not evidence for this implementation's behavior.
 
 ## Evidence and design boundary
 

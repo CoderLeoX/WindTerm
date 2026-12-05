@@ -1,18 +1,13 @@
 #pragma once
 
-#include "SerialSession.h"
-#include "RawTcpSession.h"
-#include "TelnetSession.h"
-#include "SshSession.h"
-#include "SftpSession.h"
-#include "LocalShellSession.h"
 #include "SessionCatalogStore.h"
 #include "TerminalWidget.h"
-#include "ReceiveDrainGate.h"
+#include "WorkspaceTab.h"
+#include "SessionWorkspacePolicy.h"
+#include "SftpWorkspaceBindings.h"
 
 #include <QMap>
 #include <QMainWindow>
-#include <QSet>
 #include <QPointer>
 #include <memory>
 #include <optional>
@@ -26,8 +21,8 @@ class QLineEdit;
 class QSpinBox;
 class QGroupBox;
 class QDialog;
+class QTabWidget;
 class QCloseEvent;
-class SftpBrowserDialog;
 class SessionCatalogDialog;
 
 class MainWindow final : public QMainWindow
@@ -44,9 +39,7 @@ protected:
 private:
     void refreshPorts();
     void connectOrDisconnect();
-    void handleSessionState(ByteSession *session, const QString &state);
     void togglePayloadLog(bool enabled);
-    void drainReceivedBytes();
     void updateCounters();
     void updateConnectionSummary();
     void initializeCatalog();
@@ -57,7 +50,6 @@ private:
     SessionProfile profileFromForm() const;
     const SessionProfile *selectedProfile() const;
     const SessionProfile *profileById(const QString &id) const;
-    ByteSession *sessionForTransport(SessionTransport transport);
     void markProfileDirty();
     bool saveSelectedProfile();
     void openProfileManager();
@@ -65,26 +57,18 @@ private:
     bool finishDirtySelectionChange();
     bool hasBusySession() const;
     QString describeProfile(const SessionProfile &profile) const;
-    void showHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
-                           const QString &keyType, const QString &fingerprint);
-    void showCredentialsPrompt(quint64 requestId, bool privateKey);
-    void closeSshPrompt();
     void openSftpBrowser();
-    void showSftpHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
-                               const QString &keyType, const QString &fingerprint);
-    void showSftpCredentialsPrompt(quint64 requestId, bool privateKey);
-    void closeSftpPrompt();
     void beginAsyncClose();
-    void maybeAdvanceAsyncClose();
-    void handleAsyncShutdownFinished(QObject *owner);
-    void noteRxSealed(ByteSession *session, bool incomplete);
+    WorkspaceTab *createWorkspaceTab(const SessionProfile &profile);
+    void setCurrentWorkspaceTab(int index);
+    void closeWorkspaceTab(int index);
+    void drainWorkspaceTabs();
+    void handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, const QString &state);
+    void handleWorkspaceRetired(WorkspaceTab *tab);
+    void beginWorkspaceClose();
+    void maybeFinishWorkspaceClose();
+    bool workspaceProfileInUse(const QString &profileId) const;
 
-    SerialSession m_session;
-    RawTcpSession m_tcpSession;
-    TelnetSession m_telnetSession;
-    SshSession m_sshSession;
-    SftpSession m_sftpSession;
-    LocalShellSession m_localShellSession;
     ByteSession *m_activeSession = nullptr;
     QComboBox *m_transport = nullptr;
     QComboBox *m_profiles = nullptr;
@@ -109,6 +93,8 @@ private:
     QCheckBox *m_payloadLog = nullptr;
     QCheckBox *m_autoScroll = nullptr;
     TerminalWidget *m_terminal = nullptr;
+    QTabWidget *m_terminalTabs = nullptr;
+    QPushButton *m_newSession = nullptr;
     QPushButton *m_connect = nullptr;
     QPushButton *m_cancel = nullptr;
     QPushButton *m_sftpButton = nullptr;
@@ -119,9 +105,6 @@ private:
     QLabel *m_counters = nullptr;
     QTimer *m_rxDrainTimer = nullptr;
     QTimer *m_portPollTimer = nullptr;
-    QPointer<QDialog> m_sshPrompt;
-    QPointer<QDialog> m_sftpPrompt;
-    QPointer<SftpBrowserDialog> m_sftpDialog;
     QPointer<SessionCatalogDialog> m_catalogDialog;
     QMap<QString, QString> m_knownPorts;
     SessionCatalogStore m_catalog;
@@ -129,7 +112,6 @@ private:
     QString m_activeProfileId;
     std::optional<SessionProfile> m_activeProfileSnapshot;
     bool m_portCatalogInitialized = false;
-    bool m_finishTerminalInputPending = false;
     bool m_catalogReady = false;
     bool m_loadingProfile = false;
     bool m_profileDirty = false;
@@ -138,12 +120,13 @@ private:
     QString m_sessionState = QStringLiteral("Disconnected");
     QPointer<QDialog> m_closeProgress;
     QLabel *m_closeProgressText = nullptr;
-    QSet<QObject *> m_pendingShutdowns;
     bool m_closeRequested = false;
     bool m_closeCommitted = false;
-    bool m_closePrimarySealed = false;
-    bool m_closeShutdownStarted = false;
-    bool m_closeRxIncomplete = false;
-    quint64 m_terminalGeneration = 0;
-    ReceiveDrainGate m_receiveDrainGate;
+    QVector<WorkspaceTab *> m_workspaceTabs;
+    std::shared_ptr<SessionWorkspacePolicy::PausedFrameBudget> m_pausedFrameBudget
+        = std::make_shared<SessionWorkspacePolicy::PausedFrameBudget>();
+    WorkspaceTab *m_currentWorkspaceTab = nullptr;
+    int m_rxRoundRobinStart = 0;
+    bool m_workspaceCloseStarted = false;
+    SftpWorkspaceBindings m_sftpBindings;
 };

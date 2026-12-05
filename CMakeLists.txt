@@ -39,6 +39,13 @@ if(WIN32)
     endif()
 endif()
 
+function(configure_windows_application_target target)
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+        target_link_libraries(${target} PRIVATE Advapi32)
+    endif()
+endfunction()
+
 if(NOT TARGET ssh)
     message(FATAL_ERROR "libssh 0.12.2 or newer must provide the shared CMake target 'ssh'.")
 endif()
@@ -132,6 +139,10 @@ add_executable(serial-session
     app/main.cpp
     app/MainWindow.cpp
     app/MainWindow.h
+    app/WorkspaceTab.cpp
+    app/WorkspaceTab.h
+    app/SessionWorkspacePolicy.h
+    app/SftpWorkspaceOperationGate.h
     app/SessionProfile.cpp
     app/SessionProfile.h
     app/LegacySerialProfileMigration.cpp
@@ -177,6 +188,12 @@ add_executable(serial-session
     app/SftpTransferPaths.h
     app/SftpBrowserDialog.cpp
     app/SftpBrowserDialog.h
+    app/SftpPromptCoordinator.cpp
+    app/SftpPromptCoordinator.h
+    app/SftpWorkspaceBrowserRouter.cpp
+    app/SftpWorkspaceBrowserRouter.h
+    app/SftpWorkspaceBindings.cpp
+    app/SftpWorkspaceBindings.h
     app/TerminalModel.cpp
     app/TerminalModel.h
     app/TerminalParser.cpp
@@ -201,10 +218,7 @@ if(UNIX AND LOCAL_SHELL_UTIL_LIBRARY)
     target_link_libraries(serial-session PRIVATE ${LOCAL_SHELL_UTIL_LIBRARY})
 endif()
 
-if(WIN32)
-    target_link_libraries(serial-session PRIVATE Advapi32)
-    target_compile_definitions(serial-session PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
-endif()
+configure_windows_application_target(serial-session)
 
 install(TARGETS serial-session RUNTIME DESTINATION bin)
 
@@ -220,9 +234,7 @@ if(BUILD_TESTING)
         app/SessionCatalogStore.h
     )
     target_link_libraries(session-catalog-tests PRIVATE Qt5::Core Qt5::SerialPort)
-    if(WIN32)
-        target_link_libraries(session-catalog-tests PRIVATE Advapi32)
-    endif()
+    configure_windows_application_target(session-catalog-tests)
     add_test(NAME session-catalog-vectors COMMAND session-catalog-tests)
 
     add_executable(terminal-core-tests
@@ -273,6 +285,83 @@ if(BUILD_TESTING)
     add_test(NAME session-lifecycle-vectors COMMAND session-lifecycle-tests)
     set_tests_properties(session-lifecycle-vectors PROPERTIES TIMEOUT 15)
 
+    add_executable(session-workspace-policy-tests
+        app/tests/SessionWorkspacePolicyTests.cpp
+        app/SessionWorkspacePolicy.h
+        app/SftpWorkspaceOperationGate.h
+        app/SessionProfile.h
+    )
+    target_link_libraries(session-workspace-policy-tests PRIVATE Qt5::Core)
+    add_test(NAME session-workspace-policy-vectors COMMAND session-workspace-policy-tests)
+
+    add_executable(session-workspace-sftp-integration-tests
+        app/tests/WorkspaceSftpIntegrationTests.cpp
+        app/WorkspaceTab.cpp
+        app/WorkspaceTab.h
+        app/SessionWorkspacePolicy.h
+        app/SftpWorkspaceOperationGate.h
+        app/ByteSession.h
+        app/ReceiveDrainGate.h
+        app/SessionProfile.h
+        app/TerminalWidget.cpp
+        app/TerminalWidget.h
+        app/TerminalModel.cpp
+        app/TerminalModel.h
+        app/TerminalParser.cpp
+        app/TerminalParser.h
+        app/Unicode13GeneralCategoryMark.h
+        app/Unicode13EastAsianWidth.h
+        app/LocalShellSession.cpp
+        app/LocalShellSession.h
+        app/LocalShellWorker.cpp
+        app/LocalShellWorker.h
+        app/AtomicSharedState.h
+        app/WriteGenerationGate.h
+        app/NativeHandleTransfer.h
+        app/SerialSession.cpp
+        app/SerialSession.h
+        app/SerialPortWorker.cpp
+        app/SerialPortWorker.h
+        app/PayloadLogWorker.cpp
+        app/PayloadLogWorker.h
+        app/RawTcpSession.cpp
+        app/RawTcpSession.h
+        app/RawTcpWorker.cpp
+        app/RawTcpWorker.h
+        app/TelnetSession.cpp
+        app/TelnetSession.h
+        app/TelnetCodec.cpp
+        app/TelnetCodec.h
+        app/SshSession.cpp
+        app/SshSession.h
+        app/SshWorker.cpp
+        app/SshWorker.h
+        app/SftpSession.cpp
+        app/SftpSession.h
+        app/SftpWorker.cpp
+        app/SftpWorker.h
+        app/SftpTransferPaths.cpp
+        app/SftpTransferPaths.h
+        app/SftpBrowserDialog.cpp
+        app/SftpBrowserDialog.h
+        app/SftpPromptCoordinator.cpp
+        app/SftpPromptCoordinator.h
+        app/SftpWorkspaceBrowserRouter.cpp
+        app/SftpWorkspaceBrowserRouter.h
+        app/SftpWorkspaceBindings.cpp
+        app/SftpWorkspaceBindings.h
+    )
+    target_link_libraries(session-workspace-sftp-integration-tests PRIVATE
+        Qt5::Core Qt5::Gui Qt5::Widgets Qt5::SerialPort Qt5::Network ssh Threads::Threads)
+    configure_windows_application_target(session-workspace-sftp-integration-tests)
+    if(UNIX AND LOCAL_SHELL_UTIL_LIBRARY)
+        target_link_libraries(session-workspace-sftp-integration-tests PRIVATE ${LOCAL_SHELL_UTIL_LIBRARY})
+    endif()
+    add_test(NAME session-workspace-sftp-integration
+        COMMAND session-workspace-sftp-integration-tests)
+    set_tests_properties(session-workspace-sftp-integration PROPERTIES
+        TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     if(UNIX AND LOCAL_SHELL_HAS_FORKPTY)
         add_executable(local-shell-integration-tests
             app/tests/LocalShellIntegrationTests.cpp
@@ -288,5 +377,25 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME local-shell-pty-integration COMMAND local-shell-integration-tests)
         set_tests_properties(local-shell-pty-integration PROPERTIES TIMEOUT 45)
+    endif()
+
+    if(WIN32 AND LOCAL_SHELL_HAS_CONPTY)
+        add_executable(windows-local-shell-integration-tests
+            app/tests/WindowsLocalShellIntegrationTests.cpp
+            app/ByteSession.h
+            app/LocalShellSession.cpp
+            app/LocalShellSession.h
+            app/LocalShellWorker.cpp
+            app/LocalShellWorker.h
+            app/AtomicSharedState.h
+            app/WriteGenerationGate.h
+            app/NativeHandleTransfer.h
+        )
+        target_link_libraries(windows-local-shell-integration-tests PRIVATE
+            Qt5::Core Threads::Threads)
+        configure_windows_application_target(windows-local-shell-integration-tests)
+        add_test(NAME windows-local-shell-conpty-integration
+            COMMAND windows-local-shell-integration-tests)
+        set_tests_properties(windows-local-shell-conpty-integration PROPERTIES TIMEOUT 120)
     endif()
 endif()

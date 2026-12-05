@@ -2,9 +2,11 @@
 
 #include "TerminalModel.h"
 #include "TerminalParser.h"
+#include "SessionWorkspacePolicy.h"
 
 #include <QImage>
 #include <QWidget>
+#include <memory>
 
 class QKeyEvent;
 class QPaintEvent;
@@ -15,13 +17,16 @@ class TerminalWidget final : public QWidget
     Q_OBJECT
 
 public:
-    explicit TerminalWidget(QWidget *parent = nullptr);
+    explicit TerminalWidget(std::shared_ptr<SessionWorkspacePolicy::PausedFrameBudget> frameBudget,
+                            QWidget *parent = nullptr);
+    ~TerminalWidget() override;
     QSize sizeHint() const override;
     void feedBytes(const QByteArray &bytes);
     void finishInput();
     void resetSession();
     void clearScreen();
-    void setAutoScrollEnabled(bool enabled);
+    bool setAutoScrollEnabled(bool enabled);
+    void setInputActive(bool enabled) { m_inputActive = enabled; }
     int cellColumns() const { return m_columns; }
     int cellRows() const { return m_rows; }
     const TerminalParser::Counters &parserCounters() const { return m_parser.counters(); }
@@ -29,6 +34,7 @@ public:
 
 signals:
     void sendRequested(const QByteArray &bytes);
+    void responseRequested(const QByteArray &bytes);
     void parserCountersChanged();
     void cellGeometryChanged(int columns, int rows);
 
@@ -43,11 +49,15 @@ private:
     void sendKeyBytes(const QByteArray &bytes);
     void sendPasteText(const QString &text);
     QColor resolveColor(const TerminalColor &color, bool foreground) const;
+    void releasePausedFrame();
 
     TerminalModel m_model;
     TerminalParser m_parser;
     QImage m_pausedFrame;
+    std::shared_ptr<SessionWorkspacePolicy::PausedFrameBudget> m_frameBudget;
+    qint64 m_reservedFrameBytes = 0;
     bool m_autoScroll = true;
+    bool m_inputActive = true;
     int m_cellWidth = 8;
     int m_cellHeight = 16;
     int m_columns = 80;

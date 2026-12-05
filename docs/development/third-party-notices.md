@@ -14,22 +14,78 @@ This ledger distinguishes dependencies used by the current app build from upstre
 
 ## Source retained but not linked by the app
 
-| Path | Version/origin evidence | License evidence | Status / unresolved items |
-|---|---|---|---|
-| `src/libssh/` | `src/libssh/CMakeLists.txt: project(libssh VERSION 0.9.5)`; [`src/README.md`](../../src/README.md) calls it a modified libssh 0.9.5 version and describes changes. | [`src/libssh/COPYING`](../../src/libssh/COPYING) contains LGPL 2.1. | Not referenced by the app's root CMake target. Do not confuse it with the dynamically linked, separately patched upstream 0.12.2 dependency. Per-file patch provenance and distribution policy should be reviewed before migrating or shipping this tree. |
-| `src/Onigmo/` | [`src/Onigmo/oniguruma.h`](../../src/Onigmo/oniguruma.h) identifies 5.13.5; `src/Onigmo/README` describes Onigmo (Oniguruma-mod). | [`src/Onigmo/COPYING`](../../src/Onigmo/COPYING) includes Onigmo/Oniguruma BSD-style notices and Ruby BSD terms. | Not referenced by the app CMake target. Exact upstream commit/import date and any local modifications require per-file provenance review. |
-| `src/Pty/` | [`src/README.md`](../../src/README.md) says the PTY component is based on ptyqt and that most code was rewritten. | [`src/Pty/ptyqt LICENSE`](../../src/Pty/ptyqt%20LICENSE) contains an MIT license notice for ptyqt. | Not referenced by the app CMake target. The license file alone does not prove every current PTY file's provenance, copyright, or the scope of rewritten portions; trace files and authorship before reuse/distribution. |
-| `src/LICENSE` and other retained `src/` modules | [`src/README.md`](../../src/README.md) says released public source except third-party code is Apache-2.0; `src/LICENSE` contains Apache-2.0 text. | Apache-2.0 text is present only under `src/`. | This evidence is not a root license grant and does not settle whether each file qualifies as released source or third-party material. Do not copy or relabel it as root `LICENSE` without per-file scope review. |
+These paths are present in the public-source checkout but are not dependencies
+of the current app target. Paths, headers and license texts are evidence of
+what is present; they do not establish authorship, complete per-file license
+scope, or permission to redistribute the whole checkout.
 
-## Generated Unicode data
+| Path(s) | Observable source/license evidence | Scope and unresolved points |
+|---|---|---|
+| [`src/libssh/`](../../src/libssh/), [`src/libssh/COPYING`](../../src/libssh/COPYING), [`src/libssh/BSD`](../../src/libssh/BSD) | `src/libssh/CMakeLists.txt` declares libssh 0.9.5; [`src/README.md`](../../src/README.md) describes local changes. `COPYING` carries LGPL 2.1 text. `BSD` contains BSD 2-clause text and Markus Friedl attribution. | The repository app CMake does not build/link this tree. `BSD` does not itself map covered source files; exact file-level applicability, local patch provenance and distribution policy remain unverified. The app instead requires the separate, patched upstream 0.12.2+ shared library described above. |
+| [`src/libssh/cmake/Modules/COPYING-CMAKE-SCRIPTS`](../../src/libssh/cmake/Modules/COPYING-CMAKE-SCRIPTS) and `src/libssh/cmake/Modules/*.cmake` | The standalone notice contains a 3-clause BSD-style text. Several module headers name authors and refer to BSD terms or `Copyright.txt`. | The notice file does not name its author. Its exact file mapping and any overlapping `Copyright.txt` obligations require a file-by-file review; do not assume it covers every CMake module. |
+| [`src/libssh/doc/that_style/`](../../src/libssh/doc/that_style/) | The directory contains [`LICENSE`](../../src/libssh/doc/that_style/LICENSE) (MIT, Jan-Lukas Wynen, 2017) and a README describing a Doxygen theme. | Retained theme assets include `img/doc.svg`, `folderclosed.svg`, `folderopen.svg`, `mag_glass.svg`, `nav_edge_inter.svg`, `nav_edge_left.svg`, `nav_edge_right.svg`, `splitbar_handle.svg`, `sync_off.png`, and `sync_on.png`. The directory license is evidence associated with the theme, but provenance/permission for each image has not been independently verified. These are not the upstream promotional images deleted from the repository root. |
+| [`src/Onigmo/`](../../src/Onigmo/) | `src/Onigmo/oniguruma.h` identifies 5.13.5; `README` describes Onigmo (Oniguruma-mod); [`COPYING`](../../src/Onigmo/COPYING) contains BSD-style and Ruby notices. | Not linked by the app target. Exact upstream revision/import date and modifications remain unverified. |
+| [`src/Pty/`](../../src/Pty/) | Eight source/header files are tracked: `ConPty.cpp/.h`, `Pty.cpp/.h`, `UnixPty.cpp/.h`, and `WinPty.cpp/.h`. Each currently begins with a 2020 WindTerm copyright and Apache 2.0 header. [`ptyqt LICENSE`](../../src/Pty/ptyqt%20LICENSE) contains MIT text with Vitaly Petrov, 2019. [`src/README.md`](../../src/README.md) says this component is based on ptyqt and that almost all code was rewritten. | The README and directory license do not identify which code was retained, rewritten, or derived. Do not conclude that one notice cleanly covers every line or that the ptyqt license covers all eight files. Per-file origin and license-scope review is still required before reuse or distribution. The app uses its separately written Local Shell implementation, not these files. |
+| [`benchmark/urandom_test.sh`](../../benchmark/urandom_test.sh) | The script has no author or license header. Its visible behavior creates benchmark data from `/dev/urandom` and reads it with `dd`; it was not run during this audit. | Origin and redistribution basis are unknown. Do not run or redistribute it until its source and permission are established. |
+| [`src/LICENSE`](../../src/LICENSE) and remaining `src/` files | [`src/README.md`](../../src/README.md) says released public source except third-party code is Apache-2.0; Apache 2.0 text is stored at `src/LICENSE`. | This statement and file stay under `src/`; neither is a root license grant. Which remaining files are within the stated public-source scope versus third-party material has not been exhaustively mapped. |
 
-`app/Unicode13EastAsianWidth.h` contains merged W/F code point ranges plus the Unicode 13.0 file's default-W unassigned CJK ranges, from [EastAsianWidth.txt](https://www.unicode.org/Public/13.0.0/ucd/EastAsianWidth.txt). `app/Unicode13GeneralCategoryMark.h` contains merged Mn/Mc/Me ranges generated from [UnicodeData.txt](https://www.unicode.org/Public/13.0.0/ucd/UnicodeData.txt); the recorded upstream mirror blob is `e22f967bbab8f2477a43533a334e21ebc0728eda`. The complete UCD files are not included. Generation method details remain in [terminal-emulation-v1.md](../reverse-engineering/terminal-emulation-v1.md).
+## Generated Unicode 13.0.0 data
+
+The application contains two condensed tables derived from the Unicode 13.0.0
+UCD: [`Unicode13EastAsianWidth.h`](../../app/Unicode13EastAsianWidth.h) and
+[`Unicode13GeneralCategoryMark.h`](../../app/Unicode13GeneralCategoryMark.h).
+The source URLs are the versioned official files [EastAsianWidth.txt](https://www.unicode.org/Public/13.0.0/ucd/EastAsianWidth.txt)
+and [UnicodeData.txt](https://www.unicode.org/Public/13.0.0/ucd/UnicodeData.txt).
+The first table selects W/F records, includes the file's documented default-W
+unassigned CJK ranges, then sorts and merges ranges. The second selects
+General_Category Mn, Mc and Me records (including UnicodeData First/Last
+ranges), then merges adjacent code points. These steps are described in the
+generated headers; no generator script or complete source UCD file is tracked.
+
+Current generated-artifact SHA-256 values:
+
+- `app/Unicode13EastAsianWidth.h`: `b7af5e3cf284281a95186b0a855701ad6a672337331683502752b78130c47373`
+- `app/Unicode13GeneralCategoryMark.h`: `e51b0118e6e00c7ad067880a069cb57ae0f917b39dfe51538860435d51616b09`
+
+The UnicodeData mirror identifier previously recorded as
+`e22f967bbab8f2477a43533a334e21ebc0728eda` is a Git blob SHA-1, not a UCD
+file SHA-256. Version-pinned input files fetched from the official URLs during
+this audit have locally calculated SHA-256 values: EastAsianWidth.txt
+`4f822ec7a9ebbb3138ad29bade8b9688d25b39c7a3c0b7431f01e7229e4fcb6e` and
+UnicodeData.txt `bdbffbbfc8ad4d3a6d01b5891510458f3d36f7170422af4ea2bed3211a73e8bb`.
+These are not Unicode-published checksums. The exact data release is 13.0.0;
+generated-table hashes do not substitute for source-file hashes, and a
+byte-for-byte regeneration check remains open because the generator script
+is not tracked.
 
 Copyright © 2020 Unicode, Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of data files and any associated documentation (the “Data Files”) to deal in the Data Files without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, and/or sell copies of the Data Files, and to permit persons to whom the Data Files are furnished to do so, provided that either (a) this copyright and permission notice appear with all copies of the Data Files, or (b) this copyright and permission notice appear in associated Documentation.
 
 The Data Files are provided “AS IS”, without warranty of any kind, express or implied. The full Unicode License v3 applies: https://www.unicode.org/license.txt
+
+## Repository patch to upstream libssh 0.12.2
+
+[`third_party/patches/libssh-0.12.2-sftp-bounds.patch`](../../third_party/patches/libssh-0.12.2-sftp-bounds.patch)
+is a 557-line, zero-context local patch. Its current SHA-256 is
+`f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817`. The
+replay instructions pin the official 0.12.2 archive URL and record the local
+archive SHA-256/signature-verification procedure in this file and
+[`ssh-v1.md`](ssh-v1.md); the exact archive bytes remain outside the checkout.
+The patch changes upstream libssh source and adds exported APIs. The upstream
+archive's `COPYING` is LGPL 2.1. The patch does not carry a separate explicit
+license grant for the patch itself; its redistribution status is unknown until
+the root project/file-level rights decision is complete. Do not infer that
+`src/LICENSE` licenses this patch.
+
+## Provenance boundary
+
+The path-level audit and evidence classifications are in
+[`source-provenance-ledger.md`](source-provenance-ledger.md). No root project
+license is selected here. The application has not undergone a similarity scan
+or file-by-file line comparison against WindTerm; this notice does not claim
+that such an audit proves clean-room authorship. Commit/author history is not
+treated as proof of source independence.
 
 ## Qt and libssh references
 

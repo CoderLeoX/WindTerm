@@ -1,6 +1,6 @@
 # SSH v1 core contract
 
-This milestone adds a clean-room SSH byte session integrated into MainWindow alongside Serial, Raw TCP, and Telnet. SSH does not use WindTerm UI code, release assets, or binary-derived material.
+This milestone adds the project's SSH byte-session design alongside Serial, Raw TCP, and Telnet. The project intends to implement it independently, but no file-by-file source-origin audit, similarity scan, or line comparison against WindTerm has been performed; this document is not proof of clean-room authorship.
 
 ## Scope and thread ownership
 
@@ -126,4 +126,4 @@ cmake --build build-ssh --config Release --parallel 2
 
 Set `LIBSSH_SRC` to the extracted official source path and `OPENSSL_ROOT_DIR` to a compatible x64 OpenSSL development prefix. The SHA-256 shown above is a local calculation recorded in [third-party notices](third-party-notices.md); the detached signature is the upstream authenticity check. Confirm the signing key fingerprint against the official libssh release page before trusting it. Ensure the matching libssh/OpenSSL runtime DLLs are deployed. Native MSVC build, DLL loading, current-user DACL creation/verification, cancellation, packet-limit behavior, and PTY resize still require Windows validation.
 
-The LGPL 2.1 obligations and release checklist are summarized in [third-party notices](../development/third-party-notices.md). No libssh source/library is copied into this repository.
+The LGPL 2.1 obligations and release checklist are summarized in [third-party notices](../development/third-party-notices.md). The separately patched upstream libssh 0.12.2 source/build remains outside this repository; a modified libssh 0.9.5 source tree is retained at `src/libssh/` and is not linked by the app.
