@@ -5,12 +5,14 @@
 #include "TelnetSession.h"
 #include "SshSession.h"
 #include "SftpSession.h"
+#include "SessionCatalogStore.h"
 #include "TerminalWidget.h"
 
 #include <QMap>
 #include <QMainWindow>
 #include <QPointer>
 #include <memory>
+#include <optional>
 
 class QComboBox;
 class QCheckBox;
@@ -22,6 +24,7 @@ class QSpinBox;
 class QGroupBox;
 class QDialog;
 class SftpBrowserDialog;
+class SessionCatalogDialog;
 
 class MainWindow final : public QMainWindow
 {
@@ -34,14 +37,27 @@ public:
 private:
     void refreshPorts();
     void connectOrDisconnect();
-    void selectTransport(int index);
     void handleSessionState(ByteSession *session, const QString &state);
     void togglePayloadLog(bool enabled);
     void drainReceivedBytes();
     void updateCounters();
     void updateConnectionSummary();
-    void restoreSettings();
-    void saveSettings();
+    void initializeCatalog();
+    void rebuildProfileList(const QString &selectId);
+    void onProfileSelectionChanged(int index);
+    void applySelectedProfile();
+    void applyProfileToForm(const SessionProfile &profile);
+    SessionProfile profileFromForm() const;
+    const SessionProfile *selectedProfile() const;
+    const SessionProfile *profileById(const QString &id) const;
+    ByteSession *sessionForTransport(SessionTransport transport);
+    void markProfileDirty();
+    bool saveSelectedProfile();
+    void openProfileManager();
+    void handleCatalogChanged(const QString &selectedProfileId);
+    bool finishDirtySelectionChange();
+    bool hasBusySession() const;
+    QString describeProfile(const SessionProfile &profile) const;
     void showHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,
                            const QString &keyType, const QString &fingerprint);
     void showCredentialsPrompt(quint64 requestId, bool privateKey);
@@ -59,6 +75,7 @@ private:
     SftpSession m_sftpSession;
     ByteSession *m_activeSession = nullptr;
     QComboBox *m_transport = nullptr;
+    QComboBox *m_profiles = nullptr;
     QGroupBox *m_serialConfig = nullptr;
     QGroupBox *m_tcpConfig = nullptr;
     QGroupBox *m_sshConfig = nullptr;
@@ -81,6 +98,8 @@ private:
     QPushButton *m_cancel = nullptr;
     QPushButton *m_sftpButton = nullptr;
     QPushButton *m_clear = nullptr;
+    QPushButton *m_manageProfiles = nullptr;
+    QPushButton *m_saveProfile = nullptr;
     QLabel *m_connectionSummary = nullptr;
     QLabel *m_counters = nullptr;
     QTimer *m_rxDrainTimer = nullptr;
@@ -88,9 +107,18 @@ private:
     QPointer<QDialog> m_sshPrompt;
     QPointer<QDialog> m_sftpPrompt;
     QPointer<SftpBrowserDialog> m_sftpDialog;
+    QPointer<SessionCatalogDialog> m_catalogDialog;
     QMap<QString, QString> m_knownPorts;
+    SessionCatalogStore m_catalog;
+    QString m_selectedProfileId;
+    QString m_activeProfileId;
+    std::optional<SessionProfile> m_activeProfileSnapshot;
     bool m_portCatalogInitialized = false;
     bool m_finishTerminalInputPending = false;
+    bool m_catalogReady = false;
+    bool m_loadingProfile = false;
+    bool m_profileDirty = false;
+    bool m_legacyNetworkAvailable = false;
+    QString m_legacySerialFallbackNotice;
     QString m_sessionState = QStringLiteral("Disconnected");
-    QString m_selectedTransport = QStringLiteral("Serial");
 };

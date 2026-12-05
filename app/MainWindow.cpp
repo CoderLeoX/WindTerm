@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "LegacySerialProfileMigration.h"
+#include "SessionCatalogDialog.h"
 #include "SftpBrowserDialog.h"
 
 #include <QCheckBox>
@@ -12,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QInputDialog>
 #include <QPushButton>
 #include <QSerialPortInfo>
 #include <QSignalBlocker>
@@ -23,13 +26,83 @@
 #include <QWidget>
 #include <QStandardPaths>
 #include <QDir>
+#include <QUuid>
 
 #include <utility>
+#include <algorithm>
+
+namespace {
+
+bool setComboData(QComboBox *combo, const QVariant &value)
+{
+    const int index = combo->findData(value);
+    if (index < 0)
+        return false;
+    combo->setCurrentIndex(index);
+    return true;
+}
+
+QString parityName(int value)
+{
+    switch (static_cast<QSerialPort::Parity>(value)) {
+    case QSerialPort::NoParity: return QStringLiteral("none");
+    case QSerialPort::EvenParity: return QStringLiteral("even");
+    case QSerialPort::OddParity: return QStringLiteral("odd");
+    case QSerialPort::SpaceParity: return QStringLiteral("space");
+    case QSerialPort::MarkParity: return QStringLiteral("mark");
+    }
+    return {};
+}
+
+QString stopBitsName(int value)
+{
+    switch (static_cast<QSerialPort::StopBits>(value)) {
+    case QSerialPort::OneStop: return QStringLiteral("1");
+    case QSerialPort::OneAndHalfStop: return QStringLiteral("1.5");
+    case QSerialPort::TwoStop: return QStringLiteral("2");
+    }
+    return {};
+}
+
+QString flowControlName(int value)
+{
+    switch (static_cast<QSerialPort::FlowControl>(value)) {
+    case QSerialPort::NoFlowControl: return QStringLiteral("none");
+    case QSerialPort::HardwareControl: return QStringLiteral("hardware");
+    case QSerialPort::SoftwareControl: return QStringLiteral("software");
+    }
+    return {};
+}
+
+int parityValue(const QString &value)
+{
+    if (value == QStringLiteral("even")) return QSerialPort::EvenParity;
+    if (value == QStringLiteral("odd")) return QSerialPort::OddParity;
+    if (value == QStringLiteral("space")) return QSerialPort::SpaceParity;
+    if (value == QStringLiteral("mark")) return QSerialPort::MarkParity;
+    return QSerialPort::NoParity;
+}
+
+int stopBitsValue(const QString &value)
+{
+    if (value == QStringLiteral("1.5")) return QSerialPort::OneAndHalfStop;
+    if (value == QStringLiteral("2")) return QSerialPort::TwoStop;
+    return QSerialPort::OneStop;
+}
+
+int flowControlValue(const QString &value)
+{
+    if (value == QStringLiteral("hardware")) return QSerialPort::HardwareControl;
+    if (value == QStringLiteral("software")) return QSerialPort::SoftwareControl;
+    return QSerialPort::NoFlowControl;
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent), m_activeSession(&m_session)
+    : QMainWindow(parent)
 {
-    setWindowTitle(QStringLiteral("Serial Session"));
+    setWindowTitle(QStringLiteral("Session Catalog"));
     resize(820, 600);
 
     auto *central = new QWidget(this);
@@ -40,7 +113,25 @@ MainWindow::MainWindow(QWidget *parent)
     m_transport->addItem(QStringLiteral("Raw TCP (unencrypted)"), QStringLiteral("TCP"));
     m_transport->addItem(QStringLiteral("Telnet (unencrypted)"), QStringLiteral("Telnet"));
     m_transport->addItem(QStringLiteral("SSH (encrypted; TERM=dumb)"), QStringLiteral("SSH"));
+    m_transport->setEnabled(false);
     layout->addWidget(m_transport);
+
+    auto *profileRow = new QHBoxLayout;
+    m_profiles = new QComboBox(central);
+    m_profiles->setMinimumContentsLength(24);
+    m_profiles->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_profiles->setObjectName(QStringLiteral("profileSelector"));
+    m_profiles->setEnabled(false);
+    m_saveProfile = new QPushButton(QStringLiteral("Save profile"), central);
+    m_saveProfile->setObjectName(QStringLiteral("saveProfileButton"));
+    m_saveProfile->setEnabled(false);
+    m_manageProfiles = new QPushButton(QStringLiteral("Manage profiles…"), central);
+    m_manageProfiles->setEnabled(false);
+    m_manageProfiles->setObjectName(QStringLiteral("manageProfilesButton"));
+    profileRow->addWidget(m_profiles, 1);
+    profileRow->addWidget(m_saveProfile);
+    profileRow->addWidget(m_manageProfiles);
+    layout->addLayout(profileRow);
 
     m_serialConfig = new QGroupBox(QStringLiteral("Serial connection"), central);
     auto *form = new QFormLayout;
@@ -125,6 +216,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     auto *connectionRow = new QHBoxLayout;
     m_connect = new QPushButton(QStringLiteral("Connect"), central);
+    m_connect->setEnabled(false);
     m_cancel = new QPushButton(QStringLiteral("Cancel connection"), central);
     m_cancel->setEnabled(false);
     m_sftpButton = new QPushButton(QStringLiteral("Open SFTP browser"), central);
@@ -157,17 +249,20 @@ MainWindow::MainWindow(QWidget *parent)
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshPorts);
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
     connect(m_sftpButton, &QPushButton::clicked, this, &MainWindow::openSftpBrowser);
-    connect(m_transport, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::selectTransport);
-    connect(m_host, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
-    connect(m_tcpPort, qOverload<int>(&QSpinBox::valueChanged), this, [this] { updateConnectionSummary(); });
-    connect(m_sshUsername, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
+    connect(m_profiles, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            &MainWindow::onProfileSelectionChanged);
+    connect(m_saveProfile, &QPushButton::clicked, this, &MainWindow::saveSelectedProfile);
+    connect(m_manageProfiles, &QPushButton::clicked, this, &MainWindow::openProfileManager);
+    connect(m_host, &QLineEdit::textChanged, this, [this] { markProfileDirty(); });
+    connect(m_tcpPort, qOverload<int>(&QSpinBox::valueChanged), this, [this] { markProfileDirty(); });
+    connect(m_sshUsername, &QLineEdit::textChanged, this, [this] { markProfileDirty(); });
     connect(m_sshAuthMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         const bool usePrivateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
         m_sshKeyPath->setVisible(usePrivateKey);
         m_sshBrowseKey->setVisible(usePrivateKey);
-        updateConnectionSummary();
+        markProfileDirty();
     });
-    connect(m_sshKeyPath, &QLineEdit::textChanged, this, [this] { updateConnectionSummary(); });
+    connect(m_sshKeyPath, &QLineEdit::textChanged, this, [this] { markProfileDirty(); });
     connect(m_sshBrowseKey, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Choose SSH private key"),
             m_sshKeyPath->text(), QStringLiteral("All files (*)"));
@@ -191,7 +286,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_clear, &QPushButton::clicked, m_terminal, &TerminalWidget::clearScreen);
     connect(m_autoScroll, &QCheckBox::toggled, m_terminal, &TerminalWidget::setAutoScrollEnabled);
     connect(m_terminal, &TerminalWidget::sendRequested, this, [this](const QByteArray &bytes) {
-        m_activeSession->sendBytes(bytes);
+        if (m_activeSession)
+            m_activeSession->sendBytes(bytes);
     });
     connect(m_terminal, &TerminalWidget::parserCountersChanged, this, &MainWindow::updateCounters);
     connect(m_terminal, &TerminalWidget::cellGeometryChanged, this,
@@ -200,7 +296,7 @@ MainWindow::MainWindow(QWidget *parent)
         m_sshSession.setWindowSize(columns, rows);
     });
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
-    const auto updateSummary = [this] { updateConnectionSummary(); };
+    const auto updateSummary = [this] { markProfileDirty(); };
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
         connect(box, qOverload<int>(&QComboBox::currentIndexChanged), this, updateSummary);
     m_rxDrainTimer = new QTimer(this);
@@ -274,7 +370,7 @@ MainWindow::MainWindow(QWidget *parent)
                                          || state == QStringLiteral("Connected")));
     });
 
-    restoreSettings();
+    initializeCatalog();
     refreshPorts();
     m_portPollTimer = new QTimer(this);
     m_portPollTimer->setInterval(1000);
@@ -286,7 +382,6 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
-    saveSettings();
     closeSftpPrompt();
     if (m_sftpDialog)
         m_sftpDialog->close();
@@ -328,49 +423,360 @@ void MainWindow::refreshPorts()
         m_port->setCurrentIndex(found);
     }
     m_port->setProperty("lastPort", previous);
+    rebuildProfileList(m_selectedProfileId);
     updateConnectionSummary();
 }
 
-void MainWindow::selectTransport(int index)
+void MainWindow::initializeCatalog()
 {
-    const QString selected = m_transport->itemData(index).toString();
-    if (selected == m_selectedTransport)
-        return;
-    if (m_finishTerminalInputPending || m_activeSession->bufferedReceiveBytes() > 0) {
-        const QSignalBlocker blocker(m_transport);
-        m_transport->setCurrentIndex(m_transport->findData(m_selectedTransport));
-        statusBar()->showMessage(QStringLiteral("Wait for buffered terminal input to drain before changing transport."));
+    const QString appConfig = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (appConfig.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("Profile catalog unavailable: application config directory is missing."));
         return;
     }
-    if (m_session.isConnected() || m_session.isOpening() || m_tcpSession.isConnected()
-        || m_tcpSession.isOpening() || m_telnetSession.isConnected() || m_telnetSession.isOpening()
-        || m_sshSession.isConnected() || m_sshSession.isOpening()
-        || m_sshSession.sessionState() == QStringLiteral("Closing")) {
-        const QSignalBlocker blocker(m_transport);
-        m_transport->setCurrentIndex(m_transport->findData(m_selectedTransport));
-        statusBar()->showMessage(QStringLiteral("Disconnect the current session before changing transport."));
+    QString error;
+    const QString directory = QDir(appConfig).filePath(QStringLiteral("session-catalog"));
+    if (!m_catalog.open(directory, &error)) {
+        statusBar()->showMessage(QStringLiteral("Profile catalog is unavailable; connecting is disabled. %1").arg(error));
         return;
     }
-    if (selected == QStringLiteral("TCP"))
-        m_activeSession = &m_tcpSession;
-    else if (selected == QStringLiteral("Telnet"))
-        m_activeSession = &m_telnetSession;
-    else if (selected == QStringLiteral("SSH"))
-        m_activeSession = &m_sshSession;
-    else
-        m_activeSession = &m_session;
-    m_terminal->resetSession();
-    m_selectedTransport = selected;
-    m_sessionState = m_activeSession->sessionState();
-    statusBar()->showMessage(m_sessionState);
-    m_serialConfig->setVisible(m_activeSession == &m_session);
-    m_tcpConfig->setVisible(m_activeSession != &m_session);
-    m_sshConfig->setVisible(m_activeSession == &m_sshSession);
-    m_sftpButton->setVisible(m_activeSession == &m_sshSession);
-    m_sftpButton->setEnabled(m_activeSession == &m_sshSession && m_sshSession.isConnected());
-    m_finishTerminalInputPending = false;
+
+    QSettings legacy;
+    m_legacyNetworkAvailable = legacy.contains(QStringLiteral("tcp/host"))
+        || legacy.contains(QStringLiteral("tcp/port"))
+        || legacy.contains(QStringLiteral("ssh/username"))
+        || legacy.contains(QStringLiteral("ssh/authMode"))
+        || legacy.contains(QStringLiteral("ssh/privateKeyPath"));
+
+    if (!m_catalog.hasCatalogFile()) {
+        if (!m_catalog.isWritable()) {
+            statusBar()->showMessage(QStringLiteral("Profile catalog is missing and another instance holds the write lock."));
+            return;
+        }
+        QVariantMap legacySerial;
+        for (const QString &key : {QStringLiteral("serial/port"), QStringLiteral("serial/baud"),
+                                   QStringLiteral("serial/dataBits"), QStringLiteral("serial/parity"),
+                                   QStringLiteral("serial/stopBits"), QStringLiteral("serial/flowControl")}) {
+            if (legacy.contains(key))
+                legacySerial.insert(key, legacy.value(key));
+        }
+        LegacySerialProfileMigration migration = migrateLegacySerialProfile(legacySerial);
+        SessionProfile serial = migration.profile;
+        if (!migration.defaultedFields.isEmpty()) {
+            m_legacySerialFallbackNotice = QStringLiteral(
+                "Unsupported legacy serial values were not imported: %1. Defaults were used; edit this profile to set the intended values. Original QSettings were kept.")
+                .arg(migration.defaultedFields.join(QStringLiteral(", ")));
+        }
+        SessionCatalogData initial;
+        initial.profiles.append(serial);
+        initial.selectedProfileId = serial.id;
+        initial.legacyNetworkImportPending = m_legacyNetworkAvailable;
+        if (!m_catalog.commit(initial, &error)) {
+            statusBar()->showMessage(QStringLiteral("Could not create profile catalog; legacy preferences are unchanged. %1").arg(error));
+            return;
+        }
+    }
+
+    m_catalogReady = true;
+    m_selectedProfileId = m_catalog.data().selectedProfileId;
+    rebuildProfileList(m_selectedProfileId);
+    if (const SessionProfile *profile = profileById(m_selectedProfileId)) {
+        applyProfileToForm(*profile);
+        applySelectedProfile();
+    } else {
+        m_profiles->setCurrentIndex(0);
+        m_saveProfile->setEnabled(false);
+        applySelectedProfile();
+    }
+    m_manageProfiles->setEnabled(true);
+    const QString lockNote = m_catalog.isWritable() ? QString() : QStringLiteral(" Catalog is read-only because another instance owns its write lock.");
+    statusBar()->showMessage(QStringLiteral("Profile catalog ready.%1%2")
+        .arg(lockNote, m_legacySerialFallbackNotice.isEmpty()
+            ? QString() : QStringLiteral(" %1").arg(m_legacySerialFallbackNotice)));
     updateConnectionSummary();
+}
+
+void MainWindow::rebuildProfileList(const QString &selectId)
+{
+    const QSignalBlocker blocker(m_profiles);
+    m_profiles->clear();
+    m_profiles->addItem(QStringLiteral("(No profile selected)"), QString());
+    for (const SessionProfile &profile : m_catalog.data().profiles) {
+        QString label = QStringLiteral("%1 — %2").arg(profile.name, sessionTransportLabel(profile.transport));
+        if (profile.transport == SessionTransport::Serial && !profile.portName.isEmpty()
+            && !m_knownPorts.contains(profile.portName))
+            label += QStringLiteral(" — unavailable");
+        m_profiles->addItem(label, profile.id);
+    }
+    const int index = selectId.isEmpty() ? 0 : qMax(0, m_profiles->findData(selectId));
+    m_profiles->setCurrentIndex(index);
+    const bool selected = index > 0 && m_profiles->itemData(index).toString() == selectId;
+    const bool writable = m_catalogReady && m_catalog.isWritable();
+    m_profiles->setEnabled(m_catalogReady);
+    m_saveProfile->setEnabled(writable && selected && m_profileDirty);
+    m_manageProfiles->setEnabled(m_catalogReady);
+    if (m_connect) {
+        const QString state = m_activeSession ? m_activeSession->sessionState() : QStringLiteral("Disconnected");
+        const bool connected = state == QStringLiteral("Connected");
+        const bool transitional = state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling")
+            || state == QStringLiteral("Closing") || m_finishTerminalInputPending;
+        m_connect->setEnabled(connected || (!transitional && m_catalogReady && selectedProfile() != nullptr));
+    }
+}
+
+const SessionProfile *MainWindow::profileById(const QString &id) const
+{
+    for (const SessionProfile &profile : m_catalog.data().profiles) {
+        if (profile.id == id)
+            return &profile;
+    }
+    return nullptr;
+}
+
+const SessionProfile *MainWindow::selectedProfile() const
+{
+    return profileById(m_selectedProfileId);
+}
+
+ByteSession *MainWindow::sessionForTransport(SessionTransport transport)
+{
+    switch (transport) {
+    case SessionTransport::Serial: return &m_session;
+    case SessionTransport::RawTcp: return &m_tcpSession;
+    case SessionTransport::Telnet: return &m_telnetSession;
+    case SessionTransport::Ssh: return &m_sshSession;
+    }
+    return nullptr;
+}
+
+bool MainWindow::hasBusySession() const
+{
+    if (!m_activeSession)
+        return false;
+    const QString state = m_activeSession->sessionState();
+    return state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling")
+        || state == QStringLiteral("Connected") || state == QStringLiteral("Closing")
+        || m_finishTerminalInputPending;
+}
+
+void MainWindow::onProfileSelectionChanged(int index)
+{
+    if (!m_catalogReady || m_loadingProfile)
+        return;
+    const QString id = m_profiles->itemData(index).toString();
+    if (id == m_selectedProfileId)
+        return;
+    if (!finishDirtySelectionChange()) {
+        const QSignalBlocker blocker(m_profiles);
+        m_profiles->setCurrentIndex(m_selectedProfileId.isEmpty() ? 0 : m_profiles->findData(m_selectedProfileId));
+        return;
+    }
+    if (!id.isEmpty() && !profileById(id)) {
+        statusBar()->showMessage(QStringLiteral("Selected profile no longer exists."));
+        rebuildProfileList(m_selectedProfileId);
+        return;
+    }
+    m_selectedProfileId = id;
+    m_profileDirty = false;
+    if (m_catalog.isWritable()) {
+        SessionCatalogData candidate = m_catalog.data();
+        candidate.selectedProfileId = id;
+        QString error;
+        if (!m_catalog.commit(candidate, &error))
+            statusBar()->showMessage(QStringLiteral("Selection is active for this run but was not saved: %1").arg(error));
+    }
+    if (const SessionProfile *profile = selectedProfile())
+        applyProfileToForm(*profile);
+    applySelectedProfile();
+    rebuildProfileList(id);
+    updateConnectionSummary();
+}
+
+void MainWindow::applyProfileToForm(const SessionProfile &profile)
+{
+    m_loadingProfile = true;
+    const QString transportKey = profile.transport == SessionTransport::Serial ? QStringLiteral("Serial")
+        : profile.transport == SessionTransport::RawTcp ? QStringLiteral("TCP")
+        : profile.transport == SessionTransport::Telnet ? QStringLiteral("Telnet") : QStringLiteral("SSH");
+    setComboData(m_transport, transportKey);
+    if (profile.transport == SessionTransport::Serial) {
+        if (!profile.portName.isEmpty() && m_port->findData(profile.portName) < 0)
+            m_port->addItem(QStringLiteral("%1 (unavailable)").arg(profile.portName), profile.portName);
+        setComboData(m_port, profile.portName);
+        setComboData(m_baud, profile.baudRate);
+        setComboData(m_dataBits, profile.dataBits);
+        setComboData(m_parity, parityValue(profile.parity));
+        setComboData(m_stopBits, stopBitsValue(profile.stopBits));
+        setComboData(m_flowControl, flowControlValue(profile.flowControl));
+    } else {
+        m_host->setText(profile.host);
+        m_tcpPort->setValue(profile.port);
+        if (profile.transport == SessionTransport::Ssh) {
+            m_sshUsername->setText(profile.username);
+            setComboData(m_sshAuthMode, profile.authMode);
+            m_sshKeyPath->setText(profile.privateKeyPath);
+            const bool usePrivateKey = profile.authMode == QStringLiteral("privateKey");
+            m_sshKeyPath->setVisible(usePrivateKey);
+            m_sshBrowseKey->setVisible(usePrivateKey);
+        }
+    }
+    m_serialConfig->setVisible(profile.transport == SessionTransport::Serial);
+    m_tcpConfig->setVisible(profile.transport != SessionTransport::Serial);
+    m_sshConfig->setVisible(profile.transport == SessionTransport::Ssh);
+    const bool activeSsh = hasBusySession() && m_activeProfileSnapshot
+        && m_activeProfileSnapshot->transport == SessionTransport::Ssh;
+    m_sftpButton->setVisible(profile.transport == SessionTransport::Ssh || activeSsh);
+    m_sftpButton->setEnabled(activeSsh && m_sshSession.isConnected());
+    m_profileDirty = false;
+    m_loadingProfile = false;
+    updateConnectionSummary();
+}
+
+void MainWindow::applySelectedProfile()
+{
+    if (hasBusySession() || (m_activeSession && m_activeSession->bufferedReceiveBytes() > 0))
+        return;
+    const SessionProfile *profile = selectedProfile();
+    if (!profile) {
+        m_activeSession = nullptr;
+        m_sessionState = QStringLiteral("Disconnected");
+        m_sftpButton->setEnabled(false);
+        updateCounters();
+        updateConnectionSummary();
+        return;
+    }
+    m_activeSession = sessionForTransport(profile->transport);
+    m_sessionState = m_activeSession ? m_activeSession->sessionState() : QStringLiteral("Disconnected");
+    m_sftpButton->setEnabled(profile->transport == SessionTransport::Ssh && m_sshSession.isConnected());
     updateCounters();
+    updateConnectionSummary();
+}
+
+SessionProfile MainWindow::profileFromForm() const
+{
+    SessionProfile profile;
+    if (const SessionProfile *selected = selectedProfile())
+        profile = *selected;
+    if (profile.transport == SessionTransport::Serial) {
+        profile.portName = m_port->currentData().toString();
+        profile.baudRate = m_baud->currentData().toInt();
+        profile.dataBits = m_dataBits->currentData().toInt();
+        profile.parity = parityName(m_parity->currentData().toInt());
+        profile.stopBits = stopBitsName(m_stopBits->currentData().toInt());
+        profile.flowControl = flowControlName(m_flowControl->currentData().toInt());
+    } else {
+        profile.host = m_host->text();
+        profile.port = m_tcpPort->value();
+        if (profile.transport == SessionTransport::Ssh) {
+            profile.username = m_sshUsername->text();
+            profile.authMode = m_sshAuthMode->currentData().toString();
+            profile.privateKeyPath = m_sshKeyPath->text();
+        }
+    }
+    return profile;
+}
+
+void MainWindow::markProfileDirty()
+{
+    updateConnectionSummary();
+    if (m_loadingProfile || !m_catalogReady || m_selectedProfileId.isEmpty())
+        return;
+    m_profileDirty = true;
+    m_saveProfile->setEnabled(m_catalog.isWritable());
+}
+
+bool MainWindow::saveSelectedProfile()
+{
+    if (!m_catalogReady || !m_catalog.isWritable() || !selectedProfile())
+        return false;
+    SessionProfile edited = profileFromForm();
+    QString error;
+    if (!validateSessionProfile(edited, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Profile not saved"), error);
+        return false;
+    }
+    SessionCatalogData candidate = m_catalog.data();
+    for (SessionProfile &profile : candidate.profiles) {
+        if (profile.id == edited.id) {
+            profile = edited;
+            break;
+        }
+    }
+    if (!m_catalog.commit(candidate, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Profile not saved"), error);
+        return false;
+    }
+    m_profileDirty = false;
+    rebuildProfileList(m_selectedProfileId);
+    updateConnectionSummary();
+    statusBar()->showMessage(QStringLiteral("Profile saved."), 4000);
+    return true;
+}
+
+bool MainWindow::finishDirtySelectionChange()
+{
+    if (!m_profileDirty)
+        return true;
+    const auto answer = QMessageBox::question(this, QStringLiteral("Unsaved profile changes"),
+        QStringLiteral("Save changes to the selected profile before switching?"),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (answer == QMessageBox::Cancel)
+        return false;
+    if (answer == QMessageBox::Save)
+        return saveSelectedProfile();
+    m_profileDirty = false;
+    return true;
+}
+
+QString MainWindow::describeProfile(const SessionProfile &profile) const
+{
+    if (profile.transport == SessionTransport::Serial)
+        return QStringLiteral("Serial %1 · %2 baud · %3 data bits · %4 parity · %5 stop · %6 flow")
+            .arg(profile.portName.isEmpty() ? QStringLiteral("(no port)") : profile.portName)
+            .arg(profile.baudRate).arg(profile.dataBits).arg(profile.parity, profile.stopBits, profile.flowControl);
+    if (profile.transport == SessionTransport::Ssh)
+        return QStringLiteral("SSH %1:%2 · %3 · user %4 · TERM=dumb")
+            .arg(profile.host).arg(profile.port).arg(profile.authMode, profile.username);
+    return QStringLiteral("%1 %2:%3 · %4")
+        .arg(sessionTransportLabel(profile.transport), profile.host).arg(profile.port)
+        .arg(profile.transport == SessionTransport::Telnet ? QStringLiteral("unencrypted") : QStringLiteral("unencrypted byte stream"));
+}
+
+void MainWindow::openProfileManager()
+{
+    if (!m_catalogReady || !finishDirtySelectionChange())
+        return;
+    if (m_catalogDialog) {
+        m_catalogDialog->raise();
+        m_catalogDialog->activateWindow();
+        return;
+    }
+    auto *dialog = new SessionCatalogDialog(&m_catalog, m_legacyNetworkAvailable,
+                                             hasBusySession() ? m_activeProfileId : QString(), this);
+    m_catalogDialog = dialog;
+    connect(dialog, &SessionCatalogDialog::catalogChanged,
+            this, &MainWindow::handleCatalogChanged);
+    connect(dialog, &QObject::destroyed, this, [this, dialog] {
+        if (m_catalogDialog == dialog)
+            m_catalogDialog.clear();
+    });
+    dialog->open();
+}
+
+void MainWindow::handleCatalogChanged(const QString &selectedProfileId)
+{
+    if (!selectedProfileId.isEmpty() && profileById(selectedProfileId)) {
+        m_selectedProfileId = selectedProfileId;
+        m_profileDirty = false;
+    } else if (!profileById(m_selectedProfileId)) {
+        m_selectedProfileId.clear();
+        m_profileDirty = false;
+    }
+    rebuildProfileList(m_selectedProfileId);
+    if (const SessionProfile *profile = selectedProfile())
+        applyProfileToForm(*profile);
+    applySelectedProfile();
+    updateConnectionSummary();
 }
 
 void MainWindow::handleSessionState(ByteSession *session, const QString &state)
@@ -405,23 +811,14 @@ void MainWindow::handleSessionState(ByteSession *session, const QString &state)
         m_connect->setText(QStringLiteral("Connect"));
     const bool opening = state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling");
     const bool transitioning = opening || state == QStringLiteral("Closing");
-    m_connect->setEnabled(!transitioning);
+    m_connect->setEnabled(!transitioning && (state == QStringLiteral("Connected")
+        || (m_catalogReady && selectedProfile() != nullptr)));
     const bool sshClosing = session == &m_sshSession && state == QStringLiteral("Closing");
     m_cancel->setEnabled((opening && state != QStringLiteral("Cancelling")) || sshClosing);
     m_cancel->setText(state == QStringLiteral("Cancelling")
         ? QStringLiteral("Cancelling…")
         : sshClosing ? QStringLiteral("Close SSH session") : QStringLiteral("Cancel connection"));
-    m_transport->setEnabled(!transitioning && state != QStringLiteral("Connected"));
-    for (QWidget *control : {static_cast<QWidget *>(m_port), static_cast<QWidget *>(m_baud),
-                             static_cast<QWidget *>(m_dataBits), static_cast<QWidget *>(m_parity),
-                             static_cast<QWidget *>(m_stopBits), static_cast<QWidget *>(m_flowControl),
-                             static_cast<QWidget *>(m_host), static_cast<QWidget *>(m_tcpPort)})
-        control->setEnabled(!transitioning && state != QStringLiteral("Connected"));
-    for (QWidget *control : {static_cast<QWidget *>(m_sshUsername),
-                             static_cast<QWidget *>(m_sshAuthMode),
-                             static_cast<QWidget *>(m_sshKeyPath),
-                             static_cast<QWidget *>(m_sshBrowseKey)})
-        control->setEnabled(!transitioning && state != QStringLiteral("Connected"));
+    m_transport->setEnabled(false);
     statusBar()->showMessage(state);
     if (state == QStringLiteral("Connected"))
         m_terminal->setFocus(Qt::OtherFocusReason);
@@ -430,7 +827,8 @@ void MainWindow::handleSessionState(ByteSession *session, const QString &state)
 
 void MainWindow::openSftpBrowser()
 {
-    if (!m_sshSession.isConnected()) {
+    if (!m_sshSession.isConnected() || m_activeSession != &m_sshSession
+        || !m_activeProfileSnapshot || m_activeProfileSnapshot->transport != SessionTransport::Ssh) {
         statusBar()->showMessage(QStringLiteral("Connect the SSH shell before opening its SFTP browser."));
         return;
     }
@@ -444,9 +842,10 @@ void MainWindow::openSftpBrowser()
             const QString configDirectory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
             const QString knownHosts = configDirectory.isEmpty()
                 ? QString() : QDir(configDirectory).filePath(QStringLiteral("ssh/known_hosts"));
-            const bool privateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
-            m_sftpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()),
-                m_sshUsername->text(), privateKey, m_sshKeyPath->text(), knownHosts);
+            const SessionProfile &active = *m_activeProfileSnapshot;
+            const bool privateKey = active.authMode == QStringLiteral("privateKey");
+            m_sftpSession.connectToHost(active.host, static_cast<quint16>(active.port),
+                active.username, privateKey, active.privateKeyPath, knownHosts);
         }
         return;
     }
@@ -464,10 +863,11 @@ void MainWindow::openSftpBrowser()
     const QString configDirectory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
     const QString knownHosts = configDirectory.isEmpty()
         ? QString() : QDir(configDirectory).filePath(QStringLiteral("ssh/known_hosts"));
-    const bool privateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
-    if (!m_sftpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()),
-                                     m_sshUsername->text(), privateKey,
-                                     m_sshKeyPath->text(), knownHosts)) {
+    const SessionProfile &active = *m_activeProfileSnapshot;
+    const bool privateKey = active.authMode == QStringLiteral("privateKey");
+    if (!m_sftpSession.connectToHost(active.host, static_cast<quint16>(active.port),
+                                     active.username, privateKey,
+                                     active.privateKeyPath, knownHosts)) {
         statusBar()->showMessage(QStringLiteral("Could not start the independent SFTP connection."), 10000);
     }
 }
@@ -482,34 +882,55 @@ void MainWindow::connectOrDisconnect()
         m_activeSession->disconnectSession();
         return;
     }
+    if (!m_catalogReady || !selectedProfile()) {
+        statusBar()->showMessage(QStringLiteral("Select a saved profile before connecting."));
+        return;
+    }
+    if (m_profileDirty && !saveSelectedProfile())
+        return;
+    const SessionProfile *stored = selectedProfile();
+    if (!stored)
+        return;
+    SessionProfile snapshot = *stored;
+    QString validationError;
+    if (!validateSessionProfile(snapshot, &validationError, true)) {
+        QMessageBox::information(this, QStringLiteral("Profile needs attention"), validationError);
+        return;
+    }
+    m_activeProfileSnapshot = snapshot;
+    m_activeProfileId = snapshot.id;
+    m_activeSession = sessionForTransport(snapshot.transport);
+    if (!m_activeSession) {
+        m_activeProfileSnapshot.reset();
+        m_activeProfileId.clear();
+        return;
+    }
+    m_sessionState = m_activeSession->sessionState();
     m_terminal->resetSession();
-    if (m_activeSession == &m_tcpSession) {
-        m_tcpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
-        return;
-    }
-    if (m_activeSession == &m_telnetSession) {
+    bool started = false;
+    if (snapshot.transport == SessionTransport::RawTcp) {
+        started = m_tcpSession.connectToHost(snapshot.host, static_cast<quint16>(snapshot.port));
+    } else if (snapshot.transport == SessionTransport::Telnet) {
         m_telnetSession.setWindowSize(m_terminal->cellColumns(), m_terminal->cellRows());
-        m_telnetSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
-        return;
-    }
-    if (m_activeSession == &m_sshSession) {
-        const bool usePrivateKey = m_sshAuthMode->currentData().toString()
-            == QStringLiteral("privateKey");
+        started = m_telnetSession.connectToHost(snapshot.host, static_cast<quint16>(snapshot.port));
+    } else if (snapshot.transport == SessionTransport::Ssh) {
+        const bool usePrivateKey = snapshot.authMode == QStringLiteral("privateKey");
         m_sshSession.setWindowSize(m_terminal->cellColumns(), m_terminal->cellRows());
-        m_sshSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()),
-            m_sshUsername->text(), usePrivateKey, m_sshKeyPath->text(),
+        started = m_sshSession.connectToHost(snapshot.host, static_cast<quint16>(snapshot.port),
+            snapshot.username, usePrivateKey, snapshot.privateKeyPath,
             m_terminal->cellColumns(), m_terminal->cellRows());
-        return;
+    } else {
+        started = m_session.connectPort(snapshot.portName, snapshot.baudRate,
+            static_cast<QSerialPort::DataBits>(snapshot.dataBits),
+            static_cast<QSerialPort::Parity>(parityValue(snapshot.parity)),
+            static_cast<QSerialPort::StopBits>(stopBitsValue(snapshot.stopBits)),
+            static_cast<QSerialPort::FlowControl>(flowControlValue(snapshot.flowControl)));
     }
-    if (m_port->currentData().toString().isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("Serial session"), QStringLiteral("No serial port is selected."));
-        return;
+    if (!started) {
+        m_activeProfileSnapshot.reset();
+        m_activeProfileId.clear();
     }
-    m_session.connectPort(m_port->currentData().toString(), m_baud->currentData().toInt(),
-                          static_cast<QSerialPort::DataBits>(m_dataBits->currentData().toInt()),
-                          static_cast<QSerialPort::Parity>(m_parity->currentData().toInt()),
-                          static_cast<QSerialPort::StopBits>(m_stopBits->currentData().toInt()),
-                          static_cast<QSerialPort::FlowControl>(m_flowControl->currentData().toInt()));
+    updateConnectionSummary();
 }
 
 void MainWindow::togglePayloadLog(bool enabled)
@@ -535,17 +956,27 @@ void MainWindow::togglePayloadLog(bool enabled)
 
 void MainWindow::drainReceivedBytes()
 {
+    if (!m_activeSession)
+        return;
     const QByteArray bytes = m_activeSession->takeReceivedBytes(64 * 1024);
     if (!bytes.isEmpty())
         m_terminal->feedBytes(bytes);
     if (m_finishTerminalInputPending && m_activeSession->bufferedReceiveBytes() == 0) {
         m_terminal->finishInput();
         m_finishTerminalInputPending = false;
+        m_activeProfileSnapshot.reset();
+        m_activeProfileId.clear();
+        applySelectedProfile();
     }
 }
 
 void MainWindow::updateCounters()
 {
+    if (!m_activeSession) {
+        m_counters->setText(QStringLiteral("No active profile · RX/TX counters unavailable"));
+        m_payloadLog->setVisible(false);
+        return;
+    }
     const TerminalParser::Counters &parser = m_terminal->parserCounters();
     QString transportCounters;
     if (m_activeSession == &m_telnetSession) {
@@ -584,72 +1015,31 @@ void MainWindow::updateCounters()
 
 void MainWindow::updateConnectionSummary()
 {
-    if (m_activeSession == &m_tcpSession) {
-        m_tcpConfig->setTitle(QStringLiteral("Raw TCP connection (unencrypted)"));
-        m_connectionSummary->setText(QStringLiteral("Raw TCP · %1:%2 · unencrypted byte stream")
-            .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
-            .arg(m_tcpPort->value()));
-        return;
+    const SessionProfile *selected = selectedProfile();
+    QString next = QStringLiteral("Next: no profile selected");
+    if (selected) {
+        SessionProfile pending = m_profileDirty ? profileFromForm() : *selected;
+        m_serialConfig->setTitle(QStringLiteral("Serial connection"));
+        m_tcpConfig->setTitle(pending.transport == SessionTransport::Telnet
+            ? QStringLiteral("Telnet connection (unencrypted)")
+            : pending.transport == SessionTransport::Ssh
+                ? QStringLiteral("SSH connection (encrypted)")
+                : QStringLiteral("Network connection (unencrypted)"));
+        next = QStringLiteral("Next: %1 — %2%3")
+            .arg(pending.name, describeProfile(pending), m_profileDirty ? QStringLiteral(" · unsaved edits") : QString());
     }
-    if (m_activeSession == &m_sshSession) {
-        const QString auth = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey")
-            ? QStringLiteral("private key") : QStringLiteral("password");
-        m_tcpConfig->setTitle(QStringLiteral("SSH connection (encrypted)"));
-        m_connectionSummary->setText(QStringLiteral("SSH · %1:%2 · user %3 · %4 · TERM=dumb; limited full-screen compatibility; SSH payload logging disabled")
-            .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
-            .arg(m_tcpPort->value())
-            .arg(m_sshUsername->text().trimmed().isEmpty() ? QStringLiteral("(username required)") : m_sshUsername->text().trimmed())
-            .arg(auth));
-        return;
+    QString summary;
+    if (m_activeProfileSnapshot && hasBusySession()) {
+        const QString activeName = m_activeProfileSnapshot->name;
+        summary = QStringLiteral("Running: %1 — %2 · %3\n%4")
+            .arg(activeName, describeProfile(*m_activeProfileSnapshot), m_sessionState, next);
+    } else {
+        summary = selected ? next
+            : QStringLiteral("No profile selected. Choose a profile before connecting.");
     }
-    if (m_activeSession == &m_telnetSession) {
-        m_tcpConfig->setTitle(QStringLiteral("Telnet connection (unencrypted)"));
-        m_connectionSummary->setText(QStringLiteral("Telnet · %1:%2 · unencrypted · limited terminal profile; no terminal type is declared")
-            .arg(m_host->text().trimmed().isEmpty() ? QStringLiteral("(host required)") : m_host->text().trimmed())
-            .arg(m_tcpPort->value()));
-        return;
-    }
-    const QString port = m_port->currentData().toString().isEmpty()
-        ? QStringLiteral("(no device selected)") : m_port->currentData().toString();
-    m_connectionSummary->setText(QStringLiteral("Connection summary: %1 · %2 baud · %3 data bits · %4 parity · %5 stop bits · %6 flow control")
-        .arg(port, m_baud->currentText(), m_dataBits->currentText(), m_parity->currentText(),
-             m_stopBits->currentText(), m_flowControl->currentText()));
-}
-
-void MainWindow::restoreSettings()
-{
-    QSettings settings;
-    m_baud->setCurrentIndex(m_baud->findData(settings.value(QStringLiteral("serial/baud"), 115200).toInt()));
-    m_dataBits->setCurrentIndex(m_dataBits->findData(settings.value(QStringLiteral("serial/dataBits"), 8).toInt()));
-    m_parity->setCurrentIndex(m_parity->findData(settings.value(QStringLiteral("serial/parity"), QSerialPort::NoParity).toInt()));
-    m_stopBits->setCurrentIndex(m_stopBits->findData(settings.value(QStringLiteral("serial/stopBits"), QSerialPort::OneStop).toInt()));
-    m_flowControl->setCurrentIndex(m_flowControl->findData(settings.value(QStringLiteral("serial/flowControl"), QSerialPort::NoFlowControl).toInt()));
-    m_port->setProperty("lastPort", settings.value(QStringLiteral("serial/port")));
-    m_host->setText(settings.value(QStringLiteral("tcp/host")).toString());
-    m_tcpPort->setValue(settings.value(QStringLiteral("tcp/port"), 0).toInt());
-    m_sshUsername->setText(settings.value(QStringLiteral("ssh/username")).toString());
-    m_sshAuthMode->setCurrentIndex(m_sshAuthMode->findData(
-        settings.value(QStringLiteral("ssh/authMode"), QStringLiteral("password")).toString()));
-    m_sshKeyPath->setText(settings.value(QStringLiteral("ssh/privateKeyPath")).toString());
-    const bool usePrivateKey = m_sshAuthMode->currentData().toString() == QStringLiteral("privateKey");
-    m_sshKeyPath->setVisible(usePrivateKey);
-    m_sshBrowseKey->setVisible(usePrivateKey);
-}
-
-void MainWindow::saveSettings()
-{
-    QSettings settings;
-    settings.setValue(QStringLiteral("serial/port"), m_port->currentData());
-    settings.setValue(QStringLiteral("serial/baud"), m_baud->currentData());
-    settings.setValue(QStringLiteral("serial/dataBits"), m_dataBits->currentData());
-    settings.setValue(QStringLiteral("serial/parity"), m_parity->currentData());
-    settings.setValue(QStringLiteral("serial/stopBits"), m_stopBits->currentData());
-    settings.setValue(QStringLiteral("serial/flowControl"), m_flowControl->currentData());
-    settings.setValue(QStringLiteral("tcp/host"), m_host->text());
-    settings.setValue(QStringLiteral("tcp/port"), m_tcpPort->value());
-    settings.setValue(QStringLiteral("ssh/username"), m_sshUsername->text());
-    settings.setValue(QStringLiteral("ssh/authMode"), m_sshAuthMode->currentData());
-    settings.setValue(QStringLiteral("ssh/privateKeyPath"), m_sshKeyPath->text());
+    if (!m_legacySerialFallbackNotice.isEmpty())
+        summary += QStringLiteral("\n%1").arg(m_legacySerialFallbackNotice);
+    m_connectionSummary->setText(summary);
 }
 
 void MainWindow::showHostKeyPrompt(quint64 requestId, const QString &host, quint16 port,

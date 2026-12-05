@@ -99,6 +99,16 @@ add_executable(serial-session
     app/main.cpp
     app/MainWindow.cpp
     app/MainWindow.h
+    app/SessionProfile.cpp
+    app/SessionProfile.h
+    app/LegacySerialProfileMigration.cpp
+    app/LegacySerialProfileMigration.h
+    app/SessionCatalogStore.cpp
+    app/SessionCatalogStore.h
+    app/SessionCatalogDialog.cpp
+    app/SessionCatalogDialog.h
+    app/SessionProfileEditorDialog.cpp
+    app/SessionProfileEditorDialog.h
     app/ByteSession.h
     app/PayloadLogWorker.cpp
     app/PayloadLogWorker.h
@@ -151,6 +161,21 @@ install(TARGETS serial-session RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(session-catalog-tests
+        app/tests/SessionCatalogTests.cpp
+        app/LegacySerialProfileMigration.cpp
+        app/LegacySerialProfileMigration.h
+        app/SessionProfile.cpp
+        app/SessionProfile.h
+        app/SessionCatalogStore.cpp
+        app/SessionCatalogStore.h
+    )
+    target_link_libraries(session-catalog-tests PRIVATE Qt5::Core Qt5::SerialPort)
+    if(WIN32)
+        target_link_libraries(session-catalog-tests PRIVATE Advapi32)
+    endif()
+    add_test(NAME session-catalog-vectors COMMAND session-catalog-tests)
+
     add_executable(terminal-core-tests
         app/tests/TerminalCoreTests.cpp
         app/TerminalModel.cpp
