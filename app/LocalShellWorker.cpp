@@ -33,7 +33,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #elif defined(Q_OS_WIN)
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <processthreadsapi.h>
 #include <jobapi2.h>
@@ -538,7 +540,10 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     QStringList environmentLines;
     for (const QString &key : environment.keys())
         environmentLines.append(key + QLatin1Char('=') + environment.value(key));
-    std::sort(environmentLines.begin(), environmentLines.end(), Qt::CaseInsensitive);
+    std::sort(environmentLines.begin(), environmentLines.end(),
+              [](const QString &lhs, const QString &rhs) {
+        return QString::compare(lhs, rhs, Qt::CaseInsensitive) < 0;
+    });
     std::vector<wchar_t> environmentBlock;
     for (const QString &entry : environmentLines) {
         environmentBlock.insert(environmentBlock.end(), entry.begin(), entry.end());
