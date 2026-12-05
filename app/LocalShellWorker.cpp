@@ -738,7 +738,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
             DWORD count = 0;
             const BOOL readOk = ReadFile(backend->outputRead, buffer, sizeof(buffer), &count, nullptr);
             if (!readOk || count == 0) {
-                const DWORD error = GetLastError();
+                const DWORD error = readOk ? ERROR_SUCCESS : GetLastError();
                 backend->outputReadError.store(error, std::memory_order_release);
                 if (!readOk && !backend->closeStarted.load(std::memory_order_acquire)
                     && error != ERROR_BROKEN_PIPE)
