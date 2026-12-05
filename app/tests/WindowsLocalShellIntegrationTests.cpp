@@ -96,10 +96,18 @@ bool waitForInitialPrompt(LocalShellSession &session, QByteArray &captured,
               << ", TX accepted by worker: " << session.txBytesAccepted()
               << ", TX bytes written to ConPTY pipe: " << session.txBytesWritten()
               << "; " << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
-    std::cerr << shell << " initial prompt capture: " << captured.size() << " bytes:\n";
-    std::cerr.write(captured.constData(), captured.size());
-    std::cerr << '\n';
     return false;
+}
+
+void printPromptFailureCapture(const char *shell, const QByteArray &captured,
+                               bool closeDrainComplete, const QString &diagnostics)
+{
+    std::cerr << shell << " final prompt-failure capture after close/drain wait ("
+              << (closeDrainComplete ? "complete" : "incomplete") << "): "
+              << captured.size() << " bytes:\n";
+    std::cerr.write(captured.constData(), captured.size());
+    std::cerr << "\nFinal ConPTY diagnostics: "
+              << diagnostics.toLocal8Bit().constData() << '\n';
 }
 
 bool waitForInputPipeWrite(LocalShellSession &session, qint64 expectedTotal,
@@ -225,7 +233,9 @@ void testPowerShellCore(const QTemporaryDir &cwd)
     if (!waitForInitialPrompt(session, output, "pwsh", 10000)) {
         expect(false, "pwsh emits its initial prompt before commands are sent");
         session.disconnectSession();
-        waitForClosedAndDrain(session, output, 15000);
+        const bool closeDrainComplete = waitForClosedAndDrain(session, output, 15000);
+        printPromptFailureCapture("pwsh", output, closeDrainComplete,
+                                  session.windowsDiagnostics());
         session.shutdown();
         return;
     }
@@ -308,7 +318,9 @@ void testCmd(const QTemporaryDir &cwd)
         if (!waitForInitialPrompt(session, output, "cmd.exe", 10000)) {
             expect(false, "cmd.exe emits its initial prompt before commands are sent");
             session.disconnectSession();
-            waitForClosedAndDrain(session, output, 15000);
+            const bool closeDrainComplete = waitForClosedAndDrain(session, output, 15000);
+            printPromptFailureCapture("cmd.exe", output, closeDrainComplete,
+                                      session.windowsDiagnostics());
             session.shutdown();
             return;
         }

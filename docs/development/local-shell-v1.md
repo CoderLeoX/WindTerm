@@ -164,8 +164,11 @@ shell testing. The Windows administrator-shell/elevation workflow is not in
 v1. No WindTerm sample was run.
 
 The Windows ConPTY integration vector waits for the shell's initial prompt before
-sending command probes. If a probe fails, its log includes captured startup
-bytes, app-accepted bytes, worker-accepted bytes, bytes completed by `WriteFile`,
+sending command probes. If initial prompt readiness fails, it requests close,
+waits for the bounded close/drain path, then prints one final captured-output
+snapshot labelled complete or incomplete so output emitted while closing is
+included when available. If a probe fails, its log includes app-accepted bytes,
+worker-accepted bytes, bytes completed by `WriteFile`,
 queued/discarded bytes, input/output pipe error codes, child exit code, close
 trigger, and bounded start/done markers for pipe creation, ConPTY creation,
 attribute setup, process creation, Job assignment, resume, and pump startup/end,
