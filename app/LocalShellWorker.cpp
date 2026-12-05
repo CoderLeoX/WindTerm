@@ -438,11 +438,6 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         return;
     }
 
-    const auto backend = m_windows.load();
-    if (!backend) {
-        retire(true, QStringLiteral("Could not allocate Windows shell backend state."));
-        return;
-    }
     SECURITY_ATTRIBUTES inheritable{};
     inheritable.nLength = sizeof(inheritable);
     inheritable.bInheritHandle = TRUE;
@@ -619,7 +614,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         closeNativeHandle(backend->inputWrite);
         backend->inputDone.store(true, std::memory_order_release);
     });
-    backend->outputPump = std::thread([backend] {
+    backend->outputPump = std::thread([backend, this] {
         char buffer[16 * 1024];
         for (;;) {
             DWORD count = 0;

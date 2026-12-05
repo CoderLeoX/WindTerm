@@ -41,7 +41,7 @@ endif()
 
 function(configure_windows_application_target target)
     if(WIN32)
-        target_compile_definitions(${target} PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+        target_compile_definitions(${target} PRIVATE NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
         target_link_libraries(${target} PRIVATE Advapi32)
     endif()
 endfunction()
@@ -292,6 +292,7 @@ if(BUILD_TESTING)
         app/SessionProfile.h
     )
     target_link_libraries(session-workspace-policy-tests PRIVATE Qt5::Core)
+    configure_windows_application_target(session-workspace-policy-tests)
     add_test(NAME session-workspace-policy-vectors COMMAND session-workspace-policy-tests)
 
     add_executable(session-workspace-sftp-integration-tests

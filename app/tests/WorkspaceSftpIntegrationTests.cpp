@@ -147,7 +147,7 @@ void testLazySftpAndWorkspaceGate()
     thirdBrowser->setCancelOperationHandlerForTesting(
         [&cancelledOperationId](quint64 operationId) { cancelledOperationId = operationId; });
     expect(thirdBrowser->startOperationWithId(QStringLiteral("directory listing"),
-            [] { return closeOperationId; }, SftpBrowserDialog::OperationKind::Listing)
+            [closeOperationId] { return closeOperationId; }, SftpBrowserDialog::OperationKind::Listing)
                == SftpBrowserDialog::OperationStartResult::Started,
            "closing-browser vector starts a tracked operation through the production browser");
     QPointer<SftpBrowserDialog> closingGuard(thirdBrowser);
