@@ -289,9 +289,27 @@ jobs:
 
             $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
             "STEP_START=libssh-patch-check UTC=$([DateTime]::UtcNow.ToString('o'))"
+            $libsshPatchRelativePath = 'third_party/patches/libssh-0.12.2-sftp-bounds.patch'
+            $libsshPatchPath = Join-Path $workspaceRoot $libsshPatchRelativePath
+            $patchEolLines = @(& git -C $workspaceRoot ls-files --eol -- $libsshPatchRelativePath)
+            $patchEolExitCode = $LASTEXITCODE
+            if ($patchEolExitCode -ne 0) { throw "Could not inspect the tracked libssh patch line endings (exit $patchEolExitCode)." }
+            $patchEol = ($patchEolLines -join ' ')
+            "LIBSSH_PATCH_EOL=$patchEol"
+            if ($patchEol -notmatch 'i/lf w/lf attr/text eol=lf') {
+              throw "Expected the libssh patch to be checked out as LF; git reported '$patchEol'."
+            }
+            $patchBytes = [IO.File]::ReadAllBytes($libsshPatchPath)
+            if ($patchBytes -contains [byte]13) { throw 'The checked-out libssh patch contains a CR byte; refusing to apply it.' }
+            'LIBSSH_PATCH_BYTE_EOL=LF'
+            $patchHash = (Get-FileHash $libsshPatchPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "LIBSSH_PATCH_SHA256=$patchHash"
+            if ($patchHash -ne 'f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817') {
+              throw 'The libssh patch hash differs from the value recorded in docs/development/third-party-notices.md.'
+            }
             Push-Location $libsshSource
             try {
-              git apply --check --unidiff-zero (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch')
+              git apply --check --unidiff-zero $libsshPatchPath
               $patchCheckExitCode = $LASTEXITCODE
               $stepTimer.Stop()
               "STEP_DONE=libssh-patch-check exit_code=$patchCheckExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
@@ -299,7 +317,7 @@ jobs:
 
               $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
               "STEP_START=libssh-patch-apply UTC=$([DateTime]::UtcNow.ToString('o'))"
-              git apply --unidiff-zero (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch')
+              git apply --unidiff-zero $libsshPatchPath
               $patchApplyExitCode = $LASTEXITCODE
               $stepTimer.Stop()
               "STEP_DONE=libssh-patch-apply exit_code=$patchApplyExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
@@ -316,15 +334,6 @@ jobs:
             $forkSrcStatusAfter = ($forkSrcStatusAfterLines -join "`n")
             if ($forkSrcStatusAfter -ne $forkSrcStatusBefore) { throw 'libssh patch step changed the WindTerm fork src/ tree.' }
 
-            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
-            "STEP_START=libssh-patch-hash UTC=$([DateTime]::UtcNow.ToString('o'))"
-            $patchHash = (Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch') -Algorithm SHA256).Hash.ToLowerInvariant()
-            $stepTimer.Stop()
-            "STEP_DONE=libssh-patch-hash elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
-            "LIBSSH_PATCH_SHA256=$patchHash"
-            if ($patchHash -ne 'f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817') {
-              throw 'The libssh patch hash differs from the value recorded in docs/development/third-party-notices.md.'
-            }
             $libsshPrefix = Join-Path $env:DEPENDENCY_ROOT 'libssh-install'
             $libsshBuild = Join-Path $env:BUILD_ROOT 'libssh'
             cmake -S $libsshSource -B $libsshBuild -G 'Visual Studio 17 2022' -A x64 -T v142 `

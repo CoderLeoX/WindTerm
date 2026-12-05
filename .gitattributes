@@ -1,0 +1,4 @@
+# GitHub Actions applies this patch to a freshly extracted upstream source tree.
+# Keep the patch itself LF in Windows worktrees; CRLF patch lines do not match
+# the LF-only files in the verified upstream libssh source archive.
+/third_party/patches/libssh-0.12.2-sftp-bounds.patch text eol=lf
