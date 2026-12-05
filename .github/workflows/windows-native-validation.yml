@@ -56,7 +56,8 @@ jobs:
             if ($aqtHash -ne '4f74d4c95c464d238d7e17ec2d9b7f22a7c333f0f5270a62584e2b47fc765150') {
               throw 'aqtinstall standalone binary hash differs from the v3.3.0 release asset.'
             }
-            & $aqtExe --version
+            & $aqtExe version
+            if ($LASTEXITCODE -ne 0) { throw 'Reading the aqtinstall version failed.' }
 
             $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
             $vsRoot = & $vswhere -latest -products '*' -property installationPath
@@ -73,15 +74,27 @@ jobs:
 
             $stage = 'Qt install'
             $qtOutputRoot = Split-Path (Split-Path $env:QT_ROOT -Parent) -Parent
-            $qtModules = (& $aqtExe list-qt windows desktop --modules 5.15.2 win64_msvc2019_64) -split '\s+'
-            if ($LASTEXITCODE -ne 0) { throw 'Listing official Qt modules failed.' }
-            if ($qtModules -notcontains 'qtserialport') { throw 'The official Qt mirror does not list qtserialport for the pinned MSVC kit.' }
-            "QT_MODULES=$($qtModules -join ',')"
             & $aqtExe install-qt --outputdir $qtOutputRoot windows desktop 5.15.2 win64_msvc2019_64 --modules qtserialport
             if ($LASTEXITCODE -ne 0) { throw 'Qt base package install failed.' }
-            & (Join-Path $env:QT_ROOT 'bin\qmake.exe') -query QT_VERSION
-            & (Join-Path $env:QT_ROOT 'bin\qmake.exe') -query QT_INSTALL_PREFIX
-            Get-Content (Join-Path $env:QT_ROOT 'include\QtSerialPort\qtserialportversion.h') | Select-String 'QT_SERIALPORT_VERSION_STR'
+            $qmake = Join-Path $env:QT_ROOT 'bin\qmake.exe'
+            $qtVersion = (& $qmake -query QT_VERSION) -join ''
+            if ($LASTEXITCODE -ne 0) { throw 'Could not query the installed Qt version with qmake.' }
+            $qtVersion = $qtVersion.Trim()
+            "QT_VERSION=$qtVersion"
+            if ($qtVersion -ne '5.15.2') { throw "Expected Qt 5.15.2, but qmake reported '$qtVersion'." }
+            $qtInstallPrefix = (& $qmake -query QT_INSTALL_PREFIX) -join ''
+            if ($LASTEXITCODE -ne 0) { throw 'Could not query the Qt install prefix with qmake.' }
+            "QT_INSTALL_PREFIX=$($qtInstallPrefix.Trim())"
+            $serialPortHeader = Join-Path $env:QT_ROOT 'include\QtSerialPort\qtserialportversion.h'
+            $serialPortHeaderText = Get-Content $serialPortHeader -Raw
+            if ($serialPortHeaderText -notmatch '#define\s+QT_SERIALPORT_VERSION_STR\s+"([^"]+)"') {
+              throw 'Could not read QT_SERIALPORT_VERSION_STR from qtserialportversion.h.'
+            }
+            $serialPortVersion = $Matches[1]
+            "QT_SERIALPORT_VERSION=$serialPortVersion"
+            if ($serialPortVersion -ne '5.15.2') {
+              throw "Expected Qt SerialPort 5.15.2, but its version header reported '$serialPortVersion'."
+            }
 
             $stage = 'OpenSSL build'
             $opensslVersion = '3.5.10'
