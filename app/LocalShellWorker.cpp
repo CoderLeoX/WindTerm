@@ -546,7 +546,8 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     });
     std::vector<wchar_t> environmentBlock;
     for (const QString &entry : environmentLines) {
-        environmentBlock.insert(environmentBlock.end(), entry.begin(), entry.end());
+        const std::wstring wideEntry = entry.toStdWString();
+        environmentBlock.insert(environmentBlock.end(), wideEntry.begin(), wideEntry.end());
         environmentBlock.push_back(L'\0');
     }
     environmentBlock.push_back(L'\0');
