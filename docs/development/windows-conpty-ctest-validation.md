@@ -12,7 +12,13 @@ exited with code 0 before prompt or input (about 659 ms and 20 ms), after only
 ConPTY initialization output. ResumeThread and Job assignment had succeeded;
 input counters remained zero. The subsequent ReadFile error 109 occurred in
 the cleanup sequence after process exit and is not evidence of the cause. The
-root cause remains unknown.
+Run #14 on `ef5b50f` compiled successfully and passed 7/9 CTest; both ConPTY
+tests failed, while the other seven passed. The diagnostic test stopped in its
+first no-Job control case: the child was alive for the 800 ms observation and
+109 output bytes were captured, but the fixed visible token was not found, so
+the remaining control and shell-variant cases did not run. This does not
+establish whether the marker write failed or the captured output differed from
+the expected token. The root cause remains unknown.
 
 ## Target and coverage
 
@@ -64,9 +70,10 @@ executable, arguments, command line, working directory, environment variable
 names only, AutoRun value presence without contents, PowerShell profile paths
 and existence without contents, process exit code/time, captured-output byte
 count, and whether any output arrived. It does not log arbitrary shell output;
-for the control child it reports only whether the fixed startup marker was
-received and its expected length. Event sequence numbers and elapsed
-milliseconds are assigned under one shared lock; `ClosePseudoConsole`
+for the control child it reports only whether the fixed visible startup token
+was received and its expected length, plus the child `WriteFile` result, byte
+count, and error code parsed from a fixed diagnostic status token. Event
+sequence numbers and elapsed milliseconds are assigned under one shared lock; `ClosePseudoConsole`
 start/return, child exit and output EOF therefore have an auditable total
 order. Shell outcomes are observations, not pass/fail fixes; only failure of
 the waiting-child control or a harness API operation fails this diagnostic
@@ -75,10 +82,11 @@ target. The environment comparison between the constructed block and
 The diagnostic target also has a 120-second CTest timeout; its budget is
 separate from the 120-second integration-test timeout.
 
-The Windows workflow now registers nine CTest tests when the SDK ConPTY compile
-check is available. Runs #11–#13 are partial evidence only; the standalone
-diagnostic harness has not yet run on a Windows host. Linux cannot provide
-MSVC/Windows SDK compilation or ConPTY runtime evidence.
+The Windows workflow registers nine CTest tests when the SDK ConPTY compile
+check is available. Run #14 is partial native evidence; the diagnostic matrix
+change that continues after a control assertion failure still requires a new
+Windows run. Linux cannot provide MSVC/Windows SDK compilation or ConPTY runtime
+evidence.
 
 ## Acceptance levels
 

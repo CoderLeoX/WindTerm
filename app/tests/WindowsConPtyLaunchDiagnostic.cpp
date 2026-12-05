@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -193,6 +195,33 @@ struct Scenario {
     int observeMs = 1400;
 };
 
+struct ControlWriteStatus {
+    bool present = false;
+    bool succeeded = false;
+    quint32 written = 0;
+    quint32 expected = 0;
+    quint32 error = 0;
+};
+
+ControlWriteStatus controlWriteStatus(const QByteArray &captured)
+{
+    static const QRegularExpression statusPattern(
+        QStringLiteral("WT_CONPTY_WAIT_CONTROL_WRITE ok=(\\d+) written=(\\d+) expected=(\\d+) error=(\\d+)"));
+    const auto match = statusPattern.match(QString::fromLatin1(captured));
+    if (!match.hasMatch())
+        return {};
+    bool okValue = false;
+    bool writtenOk = false;
+    bool expectedOk = false;
+    bool errorOk = false;
+    const quint32 ok = match.captured(1).toUInt(&okValue);
+    const quint32 written = match.captured(2).toUInt(&writtenOk);
+    const quint32 expected = match.captured(3).toUInt(&expectedOk);
+    const quint32 error = match.captured(4).toUInt(&errorOk);
+    return {okValue && writtenOk && expectedOk && errorOk,
+            ok == 1, written, expected, error};
+}
+
 bool runScenario(const Scenario &scenario, const QString &workingDirectory)
 {
     auto events = std::make_shared<EventLog>();
@@ -241,10 +270,16 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         }
         const QByteArray expectedMarker("WT_CONPTY_WAIT_CONTROL_STARTED");
         const bool markerFound = raw.contains(expectedMarker);
+        const ControlWriteStatus writeStatus = controlWriteStatus(raw);
         if (scenario.controlChild) {
-            events->add(QStringLiteral("CONTROL-%1:fixed-marker-bytes=%2")
-                .arg(markerFound ? QStringLiteral("PASS") : QStringLiteral("FAIL"))
-                .arg(markerFound ? expectedMarker.size() : 0));
+            events->add(QStringLiteral("control-marker=%1 expected-token-bytes=%2; child-WriteFile-present=%3 success=%4 written=%5 expected=%6 getLastError=%7")
+                .arg(markerFound ? QStringLiteral("matched") : QStringLiteral("not-matched"))
+                .arg(expectedMarker.size())
+                .arg(writeStatus.present ? 1 : 0)
+                .arg(writeStatus.succeeded ? 1 : 0)
+                .arg(writeStatus.written)
+                .arg(writeStatus.expected)
+                .arg(writeStatus.error));
         }
         std::cout << "\n=== ConPTY launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
@@ -253,10 +288,12 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         std::cout << "captured-output-bytes=" << raw.size()
                   << " output-received=" << (raw.isEmpty() ? "no" : "yes")
                   << " fixed-control-marker="
-                  << (scenario.controlChild ? (markerFound ? "present" : "missing") : "not-applicable")
+                  << (scenario.controlChild ? (markerFound ? "matched" : "not-matched") : "not-applicable")
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
-        return !scenario.controlChild || markerFound;
+        return !scenario.controlChild || (markerFound && writeStatus.present
+            && writeStatus.succeeded && writeStatus.written == writeStatus.expected
+            && writeStatus.error == ERROR_SUCCESS);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -543,7 +580,20 @@ int main(int argc, char **argv)
         const int duration = std::max(1, std::atoi(argv[2]));
         constexpr char marker[] = "WT_CONPTY_WAIT_CONTROL_STARTED\r\n";
         DWORD written = 0;
-        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), marker, sizeof(marker) - 1, &written, nullptr);
+        SetLastError(ERROR_SUCCESS);
+        const BOOL writeOk = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), marker,
+                                       sizeof(marker) - 1, &written, nullptr);
+        const DWORD writeError = writeOk ? ERROR_SUCCESS : GetLastError();
+        char status[160]{};
+        const int statusLength = std::snprintf(status, sizeof(status),
+            "WT_CONPTY_WAIT_CONTROL_WRITE ok=%u written=%lu expected=%lu error=%lu\r\n",
+            writeOk ? 1u : 0u, static_cast<unsigned long>(written),
+            static_cast<unsigned long>(sizeof(marker) - 1),
+            static_cast<unsigned long>(writeError));
+        DWORD statusWritten = 0;
+        if (statusLength > 0 && static_cast<size_t>(statusLength) < sizeof(status))
+            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), status,
+                      static_cast<DWORD>(statusLength), &statusWritten, nullptr);
         Sleep(static_cast<DWORD>(duration));
         return 0;
     }
@@ -594,12 +644,10 @@ int main(int argc, char **argv)
     bool allHarnessRunsPassed = true;
     for (const Scenario &scenario : scenarios) {
         const bool passed = runScenario(scenario, diagnosticCwd);
-        if (!passed) {
+        if (!passed)
             allHarnessRunsPassed = false;
-            if (scenario.controlChild)
-                allControlsPassed = false;
-            break;
-        }
+        if (scenario.controlChild && !passed)
+            allControlsPassed = false;
     }
     if (!allHarnessRunsPassed) {
         std::cerr << "FAIL: one or more ConPTY diagnostic scenarios failed to create, drain, or close cleanly\n";
