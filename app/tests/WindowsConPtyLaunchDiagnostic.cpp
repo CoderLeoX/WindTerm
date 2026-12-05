@@ -1,11 +1,13 @@
 #include <QCoreApplication>
 #include <QByteArray>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QTemporaryFile>
 #include <QTemporaryDir>
 
 #ifndef NOMINMAX
@@ -197,29 +199,36 @@ struct Scenario {
 
 struct ControlWriteStatus {
     bool present = false;
-    bool succeeded = false;
+    bool stdoutNull = false;
+    bool stdoutInvalid = false;
+    quint32 fileType = 0;
+    quint32 fileTypeError = 0;
+    bool consoleModeSucceeded = false;
+    quint32 consoleModeError = 0;
+    bool writeSucceeded = false;
     quint32 written = 0;
     quint32 expected = 0;
-    quint32 error = 0;
+    quint32 writeError = 0;
 };
 
-ControlWriteStatus controlWriteStatus(const QByteArray &captured)
+ControlWriteStatus controlWriteStatus(const QByteArray &record)
 {
     static const QRegularExpression statusPattern(
-        QStringLiteral("WT_CONPTY_WAIT_CONTROL_WRITE ok=(\\d+) written=(\\d+) expected=(\\d+) error=(\\d+)"));
-    const auto match = statusPattern.match(QString::fromLatin1(captured));
+        QStringLiteral("^stdoutNull=(\\d+) stdoutInvalid=(\\d+) fileType=(\\d+) fileTypeError=(\\d+) "
+                       "consoleModeOk=(\\d+) consoleModeError=(\\d+) writeOk=(\\d+) "
+                       "written=(\\d+) expected=(\\d+) writeError=(\\d+)\\r?\\n?$"));
+    const auto match = statusPattern.match(QString::fromLatin1(record));
     if (!match.hasMatch())
         return {};
-    bool okValue = false;
-    bool writtenOk = false;
-    bool expectedOk = false;
-    bool errorOk = false;
-    const quint32 ok = match.captured(1).toUInt(&okValue);
-    const quint32 written = match.captured(2).toUInt(&writtenOk);
-    const quint32 expected = match.captured(3).toUInt(&expectedOk);
-    const quint32 error = match.captured(4).toUInt(&errorOk);
-    return {okValue && writtenOk && expectedOk && errorOk,
-            ok == 1, written, expected, error};
+    bool fieldsValid = true;
+    quint32 fields[10]{};
+    for (int index = 0; index < 10; ++index) {
+        bool ok = false;
+        fields[index] = match.captured(index + 1).toUInt(&ok);
+        fieldsValid = fieldsValid && ok;
+    }
+    return {fieldsValid, fields[0] != 0, fields[1] != 0, fields[2], fields[3],
+            fields[4] != 0, fields[5], fields[6] != 0, fields[7], fields[8], fields[9]};
 }
 
 bool runScenario(const Scenario &scenario, const QString &workingDirectory)
@@ -239,6 +248,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     std::vector<unsigned char> attributeStorage;
     std::thread outputPump;
     std::thread closeThread;
+    QString sideChannelPath;
     bool failed = false;
 
     const auto recordFailure = [&](const QString &stage, DWORD error) {
@@ -270,16 +280,38 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         }
         const QByteArray expectedMarker("WT_CONPTY_WAIT_CONTROL_STARTED");
         const bool markerFound = raw.contains(expectedMarker);
-        const ControlWriteStatus writeStatus = controlWriteStatus(raw);
+        QByteArray sideChannelRecord;
+        bool sideChannelFileRead = false;
+        if (scenario.controlChild && !sideChannelPath.isEmpty()) {
+            QFile statusFile(sideChannelPath);
+            if (statusFile.open(QIODevice::ReadOnly)) {
+                sideChannelRecord = statusFile.readAll();
+                sideChannelFileRead = statusFile.error() == QFileDevice::NoError;
+                statusFile.close();
+            }
+            QFile::remove(sideChannelPath);
+        }
+        const ControlWriteStatus writeStatus = controlWriteStatus(sideChannelRecord);
         if (scenario.controlChild) {
-            events->add(QStringLiteral("control-marker=%1 expected-token-bytes=%2; child-WriteFile-present=%3 success=%4 written=%5 expected=%6 getLastError=%7")
+            events->add(QStringLiteral("control-marker=%1 expected-token-bytes=%2; status-file-read=%3 "
+                                       "status-record-valid=%4 stdout-null=%5 stdout-invalid=%6 "
+                                       "file-type=%7 file-type-error=%8 console-mode-ok=%9 "
+                                       "console-mode-error=%10 write-ok=%11 written=%12 "
+                                       "expected=%13 write-error=%14")
                 .arg(markerFound ? QStringLiteral("matched") : QStringLiteral("not-matched"))
                 .arg(expectedMarker.size())
+                .arg(sideChannelFileRead ? 1 : 0)
                 .arg(writeStatus.present ? 1 : 0)
-                .arg(writeStatus.succeeded ? 1 : 0)
+                .arg(writeStatus.present ? (writeStatus.stdoutNull ? 1 : 0) : -1)
+                .arg(writeStatus.present ? (writeStatus.stdoutInvalid ? 1 : 0) : -1)
+                .arg(writeStatus.present ? writeStatus.fileType : 0)
+                .arg(writeStatus.present ? writeStatus.fileTypeError : 0)
+                .arg(writeStatus.present ? (writeStatus.consoleModeSucceeded ? 1 : 0) : -1)
+                .arg(writeStatus.present ? writeStatus.consoleModeError : 0)
+                .arg(writeStatus.present ? (writeStatus.writeSucceeded ? 1 : 0) : -1)
                 .arg(writeStatus.written)
                 .arg(writeStatus.expected)
-                .arg(writeStatus.error));
+                .arg(writeStatus.writeError));
         }
         std::cout << "\n=== ConPTY launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
@@ -289,11 +321,12 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << " output-received=" << (raw.isEmpty() ? "no" : "yes")
                   << " fixed-control-marker="
                   << (scenario.controlChild ? (markerFound ? "matched" : "not-matched") : "not-applicable")
+                  << " status-file-read=" << (sideChannelFileRead ? "yes" : "no")
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
-        return !scenario.controlChild || (markerFound && writeStatus.present
-            && writeStatus.succeeded && writeStatus.written == writeStatus.expected
-            && writeStatus.error == ERROR_SUCCESS);
+        return !scenario.controlChild || (markerFound && sideChannelFileRead && writeStatus.present
+            && writeStatus.writeSucceeded && writeStatus.written == writeStatus.expected
+            && writeStatus.writeError == ERROR_SUCCESS);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -312,6 +345,19 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         closeHandle(process);
         closeHandle(job);
     };
+
+    if (scenario.controlChild) {
+        QTemporaryFile statusFile(QDir(workingDirectory).filePath(
+            QStringLiteral("conpty-control-status-XXXXXX.txt")));
+        statusFile.setAutoRemove(false);
+        if (!statusFile.open()) {
+            recordFailure(QStringLiteral("control-status-file-create"), ERROR_CANNOT_MAKE);
+            printResult();
+            return false;
+        }
+        sideChannelPath = statusFile.fileName();
+        statusFile.close();
+    }
 
     events->add(QStringLiteral("scenario:start control=%1 job=%2 env=application-compatible-built-block")
         .arg(scenario.controlChild ? 1 : 0).arg(scenario.withJob ? 1 : 0));
@@ -361,8 +407,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     events->add(QStringLiteral("startup-attribute:pseudoconsole=done"));
 
     QStringList arguments = scenario.arguments;
-    if (scenario.controlChild)
-        arguments << QStringLiteral("--diagnostic-hold-ms") << QStringLiteral("5000");
+    if (scenario.controlChild) {
+        arguments << QStringLiteral("--diagnostic-hold-ms") << QStringLiteral("5000")
+                  << QStringLiteral("--diagnostic-status-file") << sideChannelPath;
+    }
     const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
     events->add(QStringLiteral("executable=%1")
         .arg(QDir::toNativeSeparators(scenario.executable)));
@@ -576,29 +624,55 @@ QString currentExecutablePath()
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && std::string(argv[1]) == "--diagnostic-hold-ms") {
-        const int duration = std::max(1, std::atoi(argv[2]));
+    QCoreApplication app(argc, argv);
+    const QStringList applicationArguments = app.arguments();
+    if (applicationArguments.size() == 5
+        && applicationArguments.at(1) == QStringLiteral("--diagnostic-hold-ms")
+        && applicationArguments.at(3) == QStringLiteral("--diagnostic-status-file")) {
+        const int duration = std::max(1, applicationArguments.at(2).toInt());
+        const QString statusPath = applicationArguments.at(4);
         constexpr char marker[] = "WT_CONPTY_WAIT_CONTROL_STARTED\r\n";
+        HANDLE stdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+        const bool stdoutNull = stdoutHandle == nullptr;
+        const bool stdoutInvalid = stdoutHandle == INVALID_HANDLE_VALUE;
+        SetLastError(ERROR_SUCCESS);
+        const DWORD fileType = GetFileType(stdoutHandle);
+        const DWORD fileTypeError = GetLastError();
+        DWORD consoleMode = 0;
+        SetLastError(ERROR_SUCCESS);
+        const BOOL consoleModeOk = GetConsoleMode(stdoutHandle, &consoleMode);
+        const DWORD consoleModeError = consoleModeOk ? ERROR_SUCCESS : GetLastError();
         DWORD written = 0;
         SetLastError(ERROR_SUCCESS);
-        const BOOL writeOk = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), marker,
+        const BOOL writeOk = WriteFile(stdoutHandle, marker,
                                        sizeof(marker) - 1, &written, nullptr);
         const DWORD writeError = writeOk ? ERROR_SUCCESS : GetLastError();
-        char status[160]{};
+        char status[256]{};
         const int statusLength = std::snprintf(status, sizeof(status),
-            "WT_CONPTY_WAIT_CONTROL_WRITE ok=%u written=%lu expected=%lu error=%lu\r\n",
+            "stdoutNull=%u stdoutInvalid=%u fileType=%lu fileTypeError=%lu "
+            "consoleModeOk=%u consoleModeError=%lu writeOk=%u written=%lu expected=%lu writeError=%lu\r\n",
+            stdoutNull ? 1u : 0u, stdoutInvalid ? 1u : 0u,
+            static_cast<unsigned long>(fileType), static_cast<unsigned long>(fileTypeError),
+            consoleModeOk ? 1u : 0u, static_cast<unsigned long>(consoleModeError),
             writeOk ? 1u : 0u, static_cast<unsigned long>(written),
             static_cast<unsigned long>(sizeof(marker) - 1),
             static_cast<unsigned long>(writeError));
-        DWORD statusWritten = 0;
-        if (statusLength > 0 && static_cast<size_t>(statusLength) < sizeof(status))
-            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), status,
-                      static_cast<DWORD>(statusLength), &statusWritten, nullptr);
+        if (statusLength > 0 && static_cast<size_t>(statusLength) < sizeof(status)) {
+            HANDLE resultFile = CreateFileW(statusPath.toStdWString().c_str(), GENERIC_WRITE,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+            if (resultFile != INVALID_HANDLE_VALUE) {
+                DWORD statusWritten = 0;
+                const BOOL statusOk = WriteFile(resultFile, status,
+                    static_cast<DWORD>(statusLength), &statusWritten, nullptr);
+                if (statusOk && statusWritten == static_cast<DWORD>(statusLength))
+                    FlushFileBuffers(resultFile);
+                CloseHandle(resultFile);
+            }
+        }
         Sleep(static_cast<DWORD>(duration));
         return 0;
     }
 
-    QCoreApplication app(argc, argv);
     const QString self = currentExecutablePath();
     const QString cwd = QDir::currentPath();
     const QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh.exe"));

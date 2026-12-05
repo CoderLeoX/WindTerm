@@ -16,9 +16,27 @@ Run #14 on `ef5b50f` compiled successfully and passed 7/9 CTest; both ConPTY
 tests failed, while the other seven passed. The diagnostic test stopped in its
 first no-Job control case: the child was alive for the 800 ms observation and
 109 output bytes were captured, but the fixed visible token was not found, so
-the remaining control and shell-variant cases did not run. This does not
-establish whether the marker write failed or the captured output differed from
-the expected token. The root cause remains unknown.
+the remaining cases did not run. This did not establish whether the marker
+write failed or the captured output differed from the expected token.
+
+Run #15 (`47580437459`, job `145863417683`, artifact `15958732560`, commit
+`6c4098c68aaba515b1b94ecb63116ba5d3b7f715`) compiled successfully and passed
+7/9 CTest; all six diagnostic scenarios ran. Both control children survived
+their roughly 800 ms observations and each produced 109 bytes in the harness
+capture. The fixed visible token was not found there. The outer CTest log did
+contain the child's marker and `WriteFile` status `ok=1 written=32 expected=32
+error=0`. Thus the child write succeeded, but those bytes did not appear in
+the harness's captured stream; the handle routing cause is not established.
+Shell observations were: current pwsh exited 0 at 637 ms, pwsh `-NoProfile`
+exited 0 at 450 ms, current cmd exited 0 at 12 ms, and `/D /K "echo
+WT_CMD_DIAGNOSTIC_READY"` exited 1 at 12 ms. The production integration still
+observed pwsh/cmd exiting 0 before input (about 461/20 ms; accepted/written/
+pending TX counters were zero). These results do not establish a common cause.
+The current local candidate writes a numeric-only record to a unique temporary
+file after probing stdout handle null/invalid state, `GetFileType`,
+`GetConsoleMode`, and `WriteFile`. The next Windows run should compare these
+fields with captured byte count and token match. No arbitrary shell output or
+environment values are recorded. Root cause remains unknown.
 
 ## Target and coverage
 
@@ -70,23 +88,28 @@ executable, arguments, command line, working directory, environment variable
 names only, AutoRun value presence without contents, PowerShell profile paths
 and existence without contents, process exit code/time, captured-output byte
 count, and whether any output arrived. It does not log arbitrary shell output;
-for the control child it reports only whether the fixed visible startup token
-was received and its expected length, plus the child `WriteFile` result, byte
-count, and error code parsed from a fixed diagnostic status token. Event
-sequence numbers and elapsed milliseconds are assigned under one shared lock; `ClosePseudoConsole`
-start/return, child exit and output EOF therefore have an auditable total
-order. Shell outcomes are observations, not pass/fail fixes; only failure of
-the waiting-child control or a harness API operation fails this diagnostic
-target. The environment comparison between the constructed block and
-`lpEnvironment == nullptr` remains a later experiment.
+for each control child it independently reports whether the fixed visible
+startup token was received, captured-output byte count, and a numeric-only
+status record read from a unique temporary file after scenario cleanup. The
+record contains stdout null/invalid flags, `GetFileType` result/error,
+`GetConsoleMode` result/error, and `WriteFile` success/written/expected/error;
+it never contains arbitrary output or environment values. This distinguishes
+successful child writes that are absent from the captured stream from failed
+child writes, without asserting a handle-routing cause. Event sequence numbers
+and elapsed milliseconds are assigned under one shared lock;
+`ClosePseudoConsole` start/return, child exit and output EOF therefore have an
+auditable total order. Shell outcomes are observations, not pass/fail fixes;
+only failure of the waiting-child control or a harness API operation fails
+this diagnostic target. The environment comparison between the constructed
+block and `lpEnvironment == nullptr` remains a later experiment.
 The diagnostic target also has a 120-second CTest timeout; its budget is
 separate from the 120-second integration-test timeout.
 
 The Windows workflow registers nine CTest tests when the SDK ConPTY compile
-check is available. Run #14 is partial native evidence; the diagnostic matrix
-change that continues after a control assertion failure still requires a new
-Windows run. Linux cannot provide MSVC/Windows SDK compilation or ConPTY runtime
-evidence.
+check is available. Run #15 is partial native evidence: Windows compilation
+succeeded, seven tests passed, and both ConPTY tests failed. The current
+status-file candidate has not been compiled or run on Windows. Linux cannot
+provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 
