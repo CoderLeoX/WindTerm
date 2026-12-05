@@ -4,20 +4,19 @@ The ConPTY integration target and
 `app/tests/WindowsLocalShellIntegrationTests.cpp` are in the project. The
 Windows workflow uses a native GitHub-hosted Windows runner. Linux
 configure/build/CTest validates the platform-independent build but does not
-compile this Windows-only source or execute ConPTY. Run #11 on base `5b117d4`
+compile Windows-only sources or execute ConPTY. Run #11 on base `5b117d4`
 used Windows Server 2022/MSVC and compiled the application and test targets;
-CTest passed 6/8. Run #12 on `cd66daf` compiled and passed 7/8; only
-`windows-local-shell-conpty-integration` failed. Both shells exited with code
-0 before a prompt or test input, after emitting only initial ConPTY
-initialization output. Candidate changes in the current local repair worktree
-close parent ConPTY-side pipe endpoints after `CreateProcessW` and before
-`ResumeThread`, make all pipe handles non-inheritable, and add per-stage
-start/done diagnostics. They have not yet received a native rerun and are not
-recorded as a root-cause fix.
+CTest passed 6/8. Runs #12 and #13 passed 7/8; only
+`windows-local-shell-conpty-integration` failed. In run #13, pwsh and cmd
+exited with code 0 before prompt or input (about 659 ms and 20 ms), after only
+ConPTY initialization output. ResumeThread and Job assignment had succeeded;
+input counters remained zero. The subsequent ReadFile error 109 occurred in
+the cleanup sequence after process exit and is not evidence of the cause. The
+root cause remains unknown.
 
 ## Target and coverage
 
-Windows CMake now registers eight tests when the SDK ConPTY compile check is
+Windows CMake now registers nine tests when the SDK ConPTY compile check is
 available. The new `windows-local-shell-conpty-integration` target is gated by
 the same `LOCAL_SHELL_HAS_CONPTY` result used for the application, and compiles
 the production `LocalShellSession` and `LocalShellWorker` sources. It links
@@ -55,10 +54,31 @@ path, but do not prove every possible OS scheduling race. A future regression
 that needs deterministic pump ordering would require a test-only barrier or an
 injectable backend seam.
 
-The Windows workflow expects this eighth target and runs the full CTest suite.
-Runs #11 and #12 are partial evidence only; the updated candidate still needs a
-full native Windows build/CTest rerun. Linux cannot provide MSVC/Windows SDK
-compilation or ConPTY runtime evidence.
+The Windows workflow also registers `windows-conpty-launch-diagnostic`, a
+standalone Windows-only harness with no product-facing injection API. It runs
+a deterministic child that writes a marker and waits under both no-Job and
+`KILL_ON_JOB_CLOSE` Job configurations, then runs the current pwsh/cmd command
+lines and test-only startup-script-disabled variants (`-NoProfile` for pwsh;
+`/D /K "echo WT_CMD_DIAGNOSTIC_READY"` for cmd). The harness logs resolved
+executable, arguments, command line, working directory, environment variable
+names only, AutoRun value presence without contents, PowerShell profile paths
+and existence without contents, process exit code/time, captured-output byte
+count, and whether any output arrived. It does not log arbitrary shell output;
+for the control child it reports only whether the fixed startup marker was
+received and its expected length. Event sequence numbers and elapsed
+milliseconds are assigned under one shared lock; `ClosePseudoConsole`
+start/return, child exit and output EOF therefore have an auditable total
+order. Shell outcomes are observations, not pass/fail fixes; only failure of
+the waiting-child control or a harness API operation fails this diagnostic
+target. The environment comparison between the constructed block and
+`lpEnvironment == nullptr` remains a later experiment.
+The diagnostic target also has a 120-second CTest timeout; its budget is
+separate from the 120-second integration-test timeout.
+
+The Windows workflow now registers nine CTest tests when the SDK ConPTY compile
+check is available. Runs #11–#13 are partial evidence only; the standalone
+diagnostic harness has not yet run on a Windows host. Linux cannot provide
+MSVC/Windows SDK compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 

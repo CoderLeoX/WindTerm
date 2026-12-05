@@ -363,15 +363,17 @@ jobs:
             $registeredTestNames = @($registeredTests | ForEach-Object { ($_ -split ':\s*', 2)[1] })
             "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
             "WINDOWS_CTEST_NAMES=$($registeredTestNames -join ',')"
-            "WINDOWS_CONPTY_CTEST_TIMEOUT_SECONDS=120"
+            "WINDOWS_CONPTY_DIAGNOSTIC_CTEST_TIMEOUT_SECONDS=120"
+            "WINDOWS_LOCAL_SHELL_CONPTY_CTEST_TIMEOUT_SECONDS=120"
             $expectedWindowsTests = @(
               'session-catalog-vectors', 'terminal-core-vectors', 'sftp-transfer-api-vectors',
               'native-handle-transfer-vectors', 'session-lifecycle-vectors',
               'session-workspace-policy-vectors', 'session-workspace-sftp-integration',
+              'windows-conpty-launch-diagnostic',
               'windows-local-shell-conpty-integration')
             if ($registeredTestNames.Count -ne $expectedWindowsTests.Count -or
                 (Compare-Object $expectedWindowsTests $registeredTestNames)) {
-              throw 'Windows CTest registration differs from the eight expected platform-supported targets, including ConPTY integration.'
+              throw 'Windows CTest registration differs from the nine expected platform-supported targets, including ConPTY diagnostics and integration.'
             }
 
             $stage = 'Application build'
@@ -381,7 +383,31 @@ jobs:
             $stage = 'CTest'
             $env:PATH = "$(Join-Path $env:QT_ROOT 'bin');$(Join-Path $libsshPrefix 'bin');$env:PATH"
             ctest --test-dir $appBuild -C Release --output-on-failure
-            if ($LASTEXITCODE -ne 0) { throw 'CTest failed.' }
+            $ctestExitCode = $LASTEXITCODE
+            $lastTestLog = Join-Path $appBuild 'Testing\Temporary\LastTest.log'
+            $savedLastTestLog = Join-Path $env:LOG_ROOT 'ctest-LastTest.log'
+            $lastTestLogCopyError = $null
+            if (Test-Path -LiteralPath $lastTestLog -PathType Leaf) {
+              try {
+                Copy-Item -LiteralPath $lastTestLog -Destination $savedLastTestLog -Force
+                Write-Host "CTEST_LAST_TEST_LOG_SAVED=$savedLastTestLog"
+              } catch {
+                $lastTestLogCopyError = $_.Exception.Message
+                Write-Host "CTEST_LAST_TEST_LOG_COPY_FAILED=$lastTestLogCopyError"
+              }
+            } else {
+              $lastTestLogCopyError = "CTest log not found at '$lastTestLog'."
+              Write-Host "CTEST_LAST_TEST_LOG_MISSING=$lastTestLog"
+            }
+            if ($ctestExitCode -ne 0) {
+              if ($null -ne $lastTestLogCopyError) {
+                throw "CTest failed with exit code=$ctestExitCode; evidence copy also failed: $lastTestLogCopyError"
+              }
+              throw "CTest failed with exit code=$ctestExitCode."
+            }
+            if ($null -ne $lastTestLogCopyError) {
+              throw "CTest succeeded but its LastTest.log could not be preserved: $lastTestLogCopyError"
+            }
 
             $stage = 'Complete'
             "RESULT=PASS"

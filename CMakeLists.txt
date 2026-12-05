@@ -381,6 +381,15 @@ if(BUILD_TESTING)
     endif()
 
     if(WIN32 AND LOCAL_SHELL_HAS_CONPTY)
+        add_executable(windows-conpty-launch-diagnostic-tests
+            app/tests/WindowsConPtyLaunchDiagnostic.cpp
+        )
+        target_link_libraries(windows-conpty-launch-diagnostic-tests PRIVATE Qt5::Core)
+        configure_windows_application_target(windows-conpty-launch-diagnostic-tests)
+        add_test(NAME windows-conpty-launch-diagnostic
+            COMMAND windows-conpty-launch-diagnostic-tests)
+        set_tests_properties(windows-conpty-launch-diagnostic PROPERTIES TIMEOUT 120)
+
         add_executable(windows-local-shell-integration-tests
             app/tests/WindowsLocalShellIntegrationTests.cpp
             app/ByteSession.h
