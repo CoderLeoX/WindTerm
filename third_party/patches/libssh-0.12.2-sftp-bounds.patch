@@ -2,45 +2,45 @@ diff --git a/include/libssh/libssh.h b/include/libssh/libssh.h
 index 190002b..81d828c 100644
 --- a/include/libssh/libssh.h
 +++ b/include/libssh/libssh.h
-@@ -521,6 +521,9 @@ LIBSSH_API void ssh_channel_set_blocking(ssh_channel channel, int blocking);
- LIBSSH_API void ssh_channel_set_counter(ssh_channel channel,
-                                         ssh_counter counter);
- LIBSSH_API int ssh_channel_write(ssh_channel channel, const void *data, uint32_t len);
+@@ -523,0 +524,3 @@ LIBSSH_API int ssh_channel_write(ssh_channel channel, const void *data, uint32_t
 +/* Internal application patch API: bound the complete write operation in milliseconds. */
 +LIBSSH_API int ssh_channel_write_timeout(ssh_channel channel, const void *data,
 +                                        uint32_t len, int timeout_ms);
- LIBSSH_API int ssh_channel_write_stderr(ssh_channel channel,
-                                         const void *data,
-                                         uint32_t len);
 diff --git a/include/libssh/sftp.h b/include/libssh/sftp.h
-index f401ec0..df2682b 100644
+index f401ec0..f17f2eb 100644
 --- a/include/libssh/sftp.h
 +++ b/include/libssh/sftp.h
-@@ -65,6 +65,9 @@ extern "C" {
- #endif /* _WIN32 */
- 
- #define LIBSFTP_VERSION 3
+@@ -67,0 +68,3 @@ extern "C" {
 +#define LIBSSH_SFTP_PACKET_LIMIT_BYTES 0x00800000u
 +/* Application distribution policy; returns the linked library's single-packet cap. */
 +LIBSSH_API uint32_t sftp_packet_size_limit(void);
- 
- typedef struct sftp_attributes_struct* sftp_attributes;
- typedef struct sftp_client_message_struct* sftp_client_message;
+@@ -482,0 +486,9 @@ LIBSSH_API int sftp_close(sftp_file file);
++/**
++ * @brief Release only the local storage for a file handle after a broken SFTP
++ *        stream. This function sends no SFTP request and does not close the
++ *        remote handle. The caller must discard the associated SFTP session.
++ *
++ * @param file          Open file handle to release locally.
++ */
++LIBSSH_API void sftp_file_release_local(sftp_file file);
++
+@@ -968,0 +981,8 @@ LIBSSH_API int sftp_rename(sftp_session sftp, const char *original, const  char
++/** Rename using SFTP v3 RENAME with no overwrite or POSIX extension fallback. */
++LIBSSH_API int sftp_rename_no_replace(sftp_session sftp, const char *original,
++                                      const char *newname);
++
++/** Replace using posix-rename@openssh.com; fail if the extension is unavailable. */
++LIBSSH_API int sftp_rename_replace(sftp_session sftp, const char *original,
++                                   const char *newname);
++
 diff --git a/include/libssh/sftp_priv.h b/include/libssh/sftp_priv.h
 index 0ddb5b5..521d74f 100644
 --- a/include/libssh/sftp_priv.h
 +++ b/include/libssh/sftp_priv.h
-@@ -22,12 +22,27 @@
- #define SFTP_PRIV_H
- 
- #include <stdbool.h>
+@@ -24,0 +25,2 @@
 +#include "libssh/sftp.h"
 +#include "libssh/misc.h"
- 
- #ifdef __cplusplus
- extern "C" {
- #endif
- 
+@@ -30 +32,14 @@ extern "C" {
 -sftp_packet sftp_packet_read(sftp_session sftp);
 +/* Private allocation wrapper: the public session struct remains byte-for-byte
 + * unchanged and is the first member, preserving the public pointer value. */
@@ -56,26 +56,27 @@ index 0ddb5b5..521d74f 100644
 +}
 +
 +sftp_packet sftp_packet_read(sftp_session sftp, struct ssh_timestamp *deadline);
- int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload);
- void sftp_packet_free(sftp_packet packet);
- int buffer_add_attributes(ssh_buffer buffer, sftp_attributes attr);
-@@ -60,7 +75,7 @@ void sftp_set_error(sftp_session sftp, int errnum);
- 
- void sftp_message_free(sftp_message msg);
- 
+@@ -63 +78 @@ void sftp_message_free(sftp_message msg);
 -int sftp_read_and_dispatch(sftp_session sftp);
 +int sftp_read_and_dispatch(sftp_session sftp, struct ssh_timestamp *deadline);
- 
- sftp_message sftp_dequeue(sftp_session sftp, uint32_t id);
- 
+diff --git a/src/ABI/libssh-4.5.0.symbols b/src/ABI/libssh-4.5.0.symbols
+index 1848fe0..bc5a548 100644
+--- a/src/ABI/libssh-4.5.0.symbols
++++ b/src/ABI/libssh-4.5.0.symbols
+@@ -363,0 +364 @@ sftp_close
++sftp_file_release_local
+@@ -379,0 +381,2 @@ sftp_rename
++sftp_rename_no_replace
++sftp_rename_replace
+@@ -411 +414 @@ sftp_reply_data
+-sftp_handle_remove
+\ No newline at end of file
++sftp_handle_remove
 diff --git a/src/channels.c b/src/channels.c
 index 8f68257..c529ac2 100644
 --- a/src/channels.c
 +++ b/src/channels.c
-@@ -1557,15 +1557,23 @@ int ssh_channel_flush(ssh_channel channel)
-     return ssh_blocking_flush(channel->session, SSH_TIMEOUT_DEFAULT);
- }
- 
+@@ -1560,3 +1560,5 @@ int ssh_channel_flush(ssh_channel channel)
 -static int channel_write_common(ssh_channel channel,
 -                                const void *data,
 -                                uint32_t len, int is_stderr)
@@ -84,61 +85,37 @@ index 8f68257..c529ac2 100644
 +                                       uint32_t len,
 +                                       int is_stderr,
 +                                       int timeout_ms)
- {
-     ssh_session session = NULL;
-     uint32_t origlen = len;
-     uint32_t effectivelen;
+@@ -1566,0 +1569,2 @@ static int channel_write_common(ssh_channel channel,
 +    struct ssh_timestamp deadline;
 +    const bool bounded = timeout_ms >= 0;
-     int rc;
- 
+@@ -1568,0 +1573,4 @@ static int channel_write_common(ssh_channel channel,
 +    if (bounded) {
 +        ssh_timestamp_init(&deadline);
 +    }
 +
-     if (channel == NULL) {
-         return -1;
-     }
-@@ -1604,8 +1612,14 @@ static int channel_write_common(ssh_channel channel,
-     }
- 
-     if (ssh_waitsession_unblocked(session) == 0) {
+@@ -1606,0 +1615,6 @@ static int channel_write_common(ssh_channel channel,
 +        const int wait_ms = bounded ? ssh_timeout_update(&deadline, timeout_ms)
 +                                    : SSH_TIMEOUT_DEFAULT;
 +        if (bounded && wait_ms == 0) {
 +            rc = SSH_AGAIN;
 +            goto out;
 +        }
-         rc = ssh_handle_packets_termination(session,
+@@ -1608 +1622 @@ static int channel_write_common(ssh_channel channel,
 -                                            SSH_TIMEOUT_DEFAULT,
 +                                            wait_ms,
-                                             ssh_waitsession_unblocked,
-                                             session);
-         if (rc == SSH_ERROR || !ssh_waitsession_unblocked(session))
-@@ -1620,11 +1634,18 @@ static int channel_write_common(ssh_channel channel,
-                     len);
-             /* When the window is zero, wait for it to grow */
-             if (channel->remote_window == 0) {
+@@ -1622,0 +1637 @@ static int channel_write_common(ssh_channel channel,
 +                int wait_ms;
-                 /* nothing can be written */
-                 SSH_LOG(SSH_LOG_DEBUG, "Wait for a growing window message...");
+@@ -1624,0 +1640,6 @@ static int channel_write_common(ssh_channel channel,
 +                wait_ms = bounded ? ssh_timeout_update(&deadline, timeout_ms)
 +                                  : SSH_TIMEOUT_DEFAULT;
 +                if (bounded && wait_ms == 0) {
 +                    rc = SSH_AGAIN;
 +                    goto out;
 +                }
-                 rc = ssh_handle_packets_termination(
-                     session,
+@@ -1627 +1648 @@ static int channel_write_common(ssh_channel channel,
 -                    SSH_TIMEOUT_DEFAULT,
 +                    wait_ms,
-                     ssh_channel_waitwindow_termination,
-                     channel);
-                 if (rc == SSH_ERROR ||
-@@ -1695,10 +1716,25 @@ static int channel_write_common(ssh_channel channel,
-         }
-     }
- 
+@@ -1698,4 +1719,19 @@ static int channel_write_common(ssh_channel channel,
 -    /* it's a good idea to flush the socket now */
 -    rc = ssh_channel_flush(channel);
 -    if (rc == SSH_ERROR) {
@@ -162,13 +139,7 @@ index 8f68257..c529ac2 100644
 +        if (rc == SSH_ERROR) {
 +            goto error;
 +        }
-     }
- 
- out:
-@@ -1710,6 +1746,14 @@ error:
-     return SSH_ERROR;
- }
- 
+@@ -1712,0 +1749,8 @@ error:
 +static int channel_write_common(ssh_channel channel,
 +                                const void *data,
 +                                uint32_t len,
@@ -177,13 +148,7 @@ index 8f68257..c529ac2 100644
 +    return channel_write_common_timeout(channel, data, len, is_stderr, -1);
 +}
 +
- /**
-  * @brief Get the remote window size.
-  *
-@@ -1750,6 +1794,21 @@ int ssh_channel_write(ssh_channel channel, const void *data, uint32_t len)
-     return channel_write_common(channel, data, len, 0);
- }
- 
+@@ -1752,0 +1797,15 @@ int ssh_channel_write(ssh_channel channel, const void *data, uint32_t len)
 +int ssh_channel_write_timeout(ssh_channel channel,
 +                              const void *data,
 +                              uint32_t len,
@@ -199,106 +164,195 @@ index 8f68257..c529ac2 100644
 +    return channel_write_common_timeout(channel, data, len, 0, timeout_ms);
 +}
 +
- /**
-  * @brief Check if the channel is open or not.
-  *
 diff --git a/src/libssh.map b/src/libssh.map
-index 81e80d7..c7aa541 100644
+index 81e80d7..1ca3fab 100644
 --- a/src/libssh.map
 +++ b/src/libssh.map
-@@ -510,6 +510,8 @@ LIBSSH_4_11_0    # Released
- LIBSSH_4_12_0    # Released
- {
-     global:
+@@ -62,0 +63 @@ LIBSSH_4_5_0    # Released
++        sftp_file_release_local;
+@@ -90,0 +92,2 @@ LIBSSH_4_5_0    # Released
++        sftp_rename_no_replace;
++        sftp_rename_replace;
+@@ -512,0 +516,2 @@ LIBSSH_4_12_0    # Released
 +        sftp_packet_size_limit;
 +        ssh_channel_write_timeout;
-         ssh_session_kex_is_gss;
-         ssh_userauth_gssapi_keyex;
- } LIBSSH_4_11_0;
 diff --git a/src/sftp.c b/src/sftp.c
-index 562efbd..31be6c2 100644
+index 562efbd..2a25ddf 100644
 --- a/src/sftp.c
 +++ b/src/sftp.c
-@@ -117,7 +117,7 @@ sftp_session sftp_new(ssh_session session)
-         return NULL;
-     }
- 
+@@ -120 +120 @@ sftp_session sftp_new(ssh_session session)
 -    sftp = calloc(1, sizeof(struct sftp_session_struct));
 +    sftp = calloc(1, sizeof(struct sftp_session_private));
-     if (sftp == NULL) {
-         ssh_set_error_oom(session);
- 
-@@ -198,7 +198,7 @@ sftp_new_channel(ssh_session session, ssh_channel channel)
-         return NULL;
-     }
- 
+@@ -201 +201 @@ sftp_new_channel(ssh_session session, ssh_channel channel)
 -    sftp = calloc(1, sizeof(struct sftp_session_struct));
 +    sftp = calloc(1, sizeof(struct sftp_session_private));
-     if (sftp == NULL) {
-         ssh_set_error_oom(session);
-         return NULL;
-@@ -254,11 +254,12 @@ sftp_server_new(ssh_session session, ssh_channel chan)
- {
-     sftp_session sftp = NULL;
- 
+@@ -257 +257 @@ sftp_server_new(ssh_session session, ssh_channel chan)
 -    sftp = calloc(1, sizeof(struct sftp_session_struct));
 +    sftp = calloc(1, sizeof(struct sftp_session_private));
-     if (sftp == NULL) {
-         ssh_set_error_oom(session);
-         return NULL;
-     }
+@@ -261,0 +262 @@ sftp_server_new(ssh_session session, ssh_channel chan)
 +    sftp_session_private(sftp)->server_mode = true;
- 
-     sftp->read_packet = calloc(1, sizeof(struct sftp_packet_struct));
-     if (sftp->read_packet == NULL) {
-@@ -343,6 +344,7 @@ void sftp_server_free(sftp_session sftp)
-     SAFE_FREE(sftp->read_packet);
- 
-     sftp_ext_free(sftp->ext);
+@@ -345,0 +347 @@ void sftp_server_free(sftp_session sftp)
 +    SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
- 
-     SAFE_FREE(sftp);
- }
-@@ -379,6 +381,7 @@ void sftp_free(sftp_session sftp)
- 
-     sftp_ext_free(sftp->ext);
-     sftp_limits_free(sftp->limits);
+@@ -381,0 +384 @@ void sftp_free(sftp_session sftp)
 +    SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
- 
-     id_it = ssh_list_get_iterator(sftp->outstanding_ids);
-     for (; id_it != NULL; id_it = id_it->next) {
-@@ -489,7 +492,8 @@ int sftp_init(sftp_session sftp)
- 
-     SSH_BUFFER_FREE(buffer);
- 
+@@ -492 +495,2 @@ int sftp_init(sftp_session sftp)
 -    packet = sftp_packet_read(sftp);
 +    packet = sftp_packet_read(sftp, sftp_session_private(sftp)->operation_deadline);
 +    SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
-     if (packet == NULL) {
-         return -1;
-     }
+@@ -1037,0 +1042,12 @@ int sftp_close(sftp_file file){
++/* Release only client-side file-handle storage after an unusable stream. */
++void sftp_file_release_local(sftp_file file)
++{
++    if (file == NULL) {
++        return;
++    }
++
++    SAFE_FREE(file->name);
++    SSH_STRING_FREE(file->handle);
++    SAFE_FREE(file);
++}
++
+@@ -1963,0 +1980,127 @@ int sftp_rename(sftp_session sftp, const char *original, const char *newname)
++static int sftp_rename_status(sftp_session sftp,
++                              uint32_t id,
++                              int request_type,
++                              ssh_buffer buffer)
++{
++    sftp_status_message status = NULL;
++    sftp_message msg = NULL;
++    int rc;
++
++    rc = sftp_packet_write(sftp, request_type, buffer);
++    SSH_BUFFER_FREE(buffer);
++    if (rc < 0) {
++        return -1;
++    }
++
++    rc = sftp_recv_response_msg(sftp, id, true, &msg);
++    if (rc != SSH_OK) {
++        return -1;
++    }
++    if (msg->packet_type != SSH_FXP_STATUS) {
++        ssh_set_error(sftp->session, SSH_FATAL,
++                      "Received unexpected response to SFTP rename");
++        sftp_set_error(sftp, SSH_FX_BAD_MESSAGE);
++        sftp_message_free(msg);
++        return -1;
++    }
++
++    status = parse_status_msg(msg);
++    sftp_message_free(msg);
++    if (status == NULL) {
++        return -1;
++    }
++    sftp_set_error(sftp, status->status);
++    if (status->status == SSH_FX_OK) {
++        status_msg_free(status);
++        return 0;
++    }
++    ssh_set_error(sftp->session, SSH_REQUEST_DENIED,
++                  "SFTP server: %s", status->errormsg);
++    status_msg_free(status);
++    return -1;
++}
++
++int sftp_rename_no_replace(sftp_session sftp,
++                           const char *original,
++                           const char *newname)
++{
++    ssh_buffer buffer = NULL;
++    uint32_t id;
++    int rc;
++
++    if (sftp == NULL) {
++        return -1;
++    }
++    if (original == NULL || newname == NULL) {
++        ssh_set_error_invalid(sftp);
++        return -1;
++    }
++    if (sftp->version != 3) {
++        ssh_set_error(sftp->session, SSH_REQUEST_DENIED,
++                      "No-replace rename requires SFTP version 3");
++        sftp_set_error(sftp, SSH_FX_OP_UNSUPPORTED);
++        return -1;
++    }
++    rc = sftp_get_new_id(sftp, &id);
++    if (rc != SSH_OK) {
++        return -1;
++    }
++    buffer = ssh_buffer_new();
++    if (buffer == NULL) {
++        ssh_set_error_oom(sftp->session);
++        sftp_set_error(sftp, SSH_FX_FAILURE);
++        return -1;
++    }
++    rc = ssh_buffer_pack(buffer, "dss", id, original, newname);
++    if (rc != SSH_OK) {
++        ssh_set_error_oom(sftp->session);
++        SSH_BUFFER_FREE(buffer);
++        sftp_set_error(sftp, SSH_FX_FAILURE);
++        return -1;
++    }
++    return sftp_rename_status(sftp, id, SSH_FXP_RENAME, buffer);
++}
++
++int sftp_rename_replace(sftp_session sftp,
++                        const char *original,
++                        const char *newname)
++{
++    static const char extension_name[] = "posix-rename@openssh.com";
++    ssh_buffer buffer = NULL;
++    uint32_t id;
++    int rc;
++
++    if (sftp == NULL) {
++        return -1;
++    }
++    if (original == NULL || newname == NULL) {
++        ssh_set_error_invalid(sftp);
++        return -1;
++    }
++    if (sftp->version != 3
++        || !sftp_extension_supported(sftp, extension_name, "1")) {
++        ssh_set_error(sftp->session, SSH_REQUEST_DENIED,
++                      "Replace rename requires the SFTP v3 POSIX rename extension");
++        sftp_set_error(sftp, SSH_FX_OP_UNSUPPORTED);
++        return -1;
++    }
++    rc = sftp_get_new_id(sftp, &id);
++    if (rc != SSH_OK) {
++        return -1;
++    }
++    buffer = ssh_buffer_new();
++    if (buffer == NULL) {
++        ssh_set_error_oom(sftp->session);
++        sftp_set_error(sftp, SSH_FX_FAILURE);
++        return -1;
++    }
++    rc = ssh_buffer_pack(buffer, "dsss", id, extension_name, original, newname);
++    if (rc != SSH_OK) {
++        ssh_set_error_oom(sftp->session);
++        SSH_BUFFER_FREE(buffer);
++        sftp_set_error(sftp, SSH_FX_FAILURE);
++        return -1;
++    }
++    return sftp_rename_status(sftp, id, SSH_FXP_EXTENDED, buffer);
++}
++
 diff --git a/src/sftp_common.c b/src/sftp_common.c
 index 006c41b..5a35de6 100644
 --- a/src/sftp_common.c
 +++ b/src/sftp_common.c
-@@ -27,6 +27,7 @@
- #include "config.h"
- 
- #include <ctype.h>
+@@ -29,0 +30 @@
 +#include <string.h>
- 
- #include "libssh/sftp.h"
- #include "libssh/sftp_priv.h"
-@@ -36,10 +37,47 @@
- 
- #ifdef WITH_SFTP
- 
+@@ -39,2 +40,3 @@
 -/* Buffer size maximum is 256M */
 -#define SFTP_PACKET_SIZE_MAX 0x10000000
 +/* This bounds one inbound packet, not total application process memory. */
 +#define SFTP_PACKET_SIZE_MAX LIBSSH_SFTP_PACKET_LIMIT_BYTES
 +#define SFTP_OPERATION_DEADLINE_MS 10000
- 
+@@ -42 +44,37 @@
 -sftp_packet sftp_packet_read(sftp_session sftp)
 +static struct ssh_timestamp *sftp_deadline_start(sftp_session sftp)
 +{
@@ -337,13 +391,7 @@ index 006c41b..5a35de6 100644
 +}
 +
 +sftp_packet sftp_packet_read(sftp_session sftp, struct ssh_timestamp *deadline)
- {
-     uint8_t tmpbuf[4];
-     uint8_t *buffer = NULL;
-@@ -76,7 +114,21 @@ sftp_packet sftp_packet_read(sftp_session sftp)
-         int s;
- 
-         /* read from channel until 4 bytes have been read or an error occurs */
+@@ -79 +117,15 @@ sftp_packet sftp_packet_read(sftp_session sftp)
 -        s = ssh_channel_read(sftp->channel, tmpbuf + nread, 4 - nread, 0);
 +        const int timeout_ms = sftp_deadline_remaining(sftp, deadline);
 +        if (deadline != NULL && timeout_ms == 0) {
@@ -360,13 +408,7 @@ index 006c41b..5a35de6 100644
 +            sftp_set_error(sftp, SSH_FX_FAILURE);
 +            goto error;
 +        }
-         if (s < 0) {
-             goto error;
-         } else if (s == 0) {
-@@ -107,7 +159,20 @@ sftp_packet sftp_packet_read(sftp_session sftp)
-     }
- 
-     do {
+@@ -110 +162,14 @@ sftp_packet sftp_packet_read(sftp_session sftp)
 -        nread = ssh_channel_read(sftp->channel, tmpbuf, 1, 0);
 +        const int timeout_ms = sftp_deadline_remaining(sftp, deadline);
 +        if (deadline != NULL && timeout_ms == 0) {
@@ -382,13 +424,7 @@ index 006c41b..5a35de6 100644
 +            sftp_set_error(sftp, SSH_FX_FAILURE);
 +            goto error;
 +        }
-         if (nread < 0) {
-             goto error;
-         } else if (nread == 0) {
-@@ -141,7 +206,20 @@ sftp_packet sftp_packet_read(sftp_session sftp)
-         goto error;
-     }
-     while (size > 0 && size < SFTP_PACKET_SIZE_MAX) {
+@@ -144 +209,14 @@ sftp_packet sftp_packet_read(sftp_session sftp)
 -        nread = ssh_channel_read(sftp->channel, buffer, size, 0);
 +        const int timeout_ms = sftp_deadline_remaining(sftp, deadline);
 +        if (deadline != NULL && timeout_ms == 0) {
@@ -404,23 +440,11 @@ index 006c41b..5a35de6 100644
 +            sftp_set_error(sftp, SSH_FX_FAILURE);
 +            goto error;
 +        }
-         if (nread < 0) {
-             /* TODO: check if there are cases where an error needs to be set here */
-             goto error;
-@@ -181,6 +259,9 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
-     uint32_t payload_size;
-     int size;
-     int rc;
+@@ -183,0 +262,3 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
 +    int remaining;
 +    struct ssh_timestamp *deadline = NULL;
 +    struct ssh_timestamp server_deadline;
- 
-     /* Add size of type */
-     payload_size = ssh_buffer_get_len(payload) + sizeof(uint8_t);
-@@ -194,19 +275,36 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
-         return -1;
-     }
- 
+@@ -197,6 +278,24 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
 -    size = ssh_channel_write(sftp->channel,
 -                             ssh_buffer_get(payload),
 -                             ssh_buffer_get_len(payload));
@@ -451,7 +475,7 @@ index 006c41b..5a35de6 100644
 +        size = ssh_channel_write(sftp->channel,
 +                                 ssh_buffer_get(payload),
 +                                 ssh_buffer_get_len(payload));
-     }
+@@ -204,6 +303,5 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
 -
 -    if ((uint32_t)size != ssh_buffer_get_len(payload)) {
 -        SSH_LOG(SSH_LOG_PACKET,
@@ -463,21 +487,9 @@ index 006c41b..5a35de6 100644
 +                      "SFTP request write failed or exceeded its absolute deadline");
 +        sftp_set_error(sftp, SSH_FX_FAILURE);
 +        return SSH_ERROR;
-     }
- 
-     return size;
-@@ -521,6 +619,7 @@ static sftp_attributes sftp_parse_attr_3(sftp_session sftp,
-                                          int expectname)
- {
-     sftp_attributes attr;
+@@ -523,0 +622 @@ static sftp_attributes sftp_parse_attr_3(sftp_session sftp,
 +    ssh_string raw_name = NULL;
-     int rc;
- 
-     attr = calloc(1, sizeof(struct sftp_attributes_struct));
-@@ -531,9 +630,22 @@ static sftp_attributes sftp_parse_attr_3(sftp_session sftp,
-     }
- 
-     if (expectname) {
+@@ -534,3 +633,16 @@ static sftp_attributes sftp_parse_attr_3(sftp_session sftp,
 -        rc = ssh_buffer_unpack(buf, "ss",
 -                               &attr->name,
 -                               &attr->longname);
@@ -497,36 +509,15 @@ index 006c41b..5a35de6 100644
 +        }
 +
 +        rc = ssh_buffer_unpack(buf, "s", &attr->longname);
-         if (rc != SSH_OK){
-             goto error;
-         }
-@@ -901,12 +1013,12 @@ int sftp_get_new_id(sftp_session sftp, uint32_t *id_out)
-     return SSH_OK;
- }
- 
+@@ -904 +1016 @@ int sftp_get_new_id(sftp_session sftp, uint32_t *id_out)
 -int sftp_read_and_dispatch(sftp_session sftp)
 +int sftp_read_and_dispatch(sftp_session sftp, struct ssh_timestamp *deadline)
- {
-     sftp_packet packet = NULL;
-     sftp_message msg = NULL;
- 
+@@ -909 +1021 @@ int sftp_read_and_dispatch(sftp_session sftp)
 -    packet = sftp_packet_read(sftp);
 +    packet = sftp_packet_read(sftp, deadline);
-     if (packet == NULL) {
-         /* something nasty happened reading the packet */
-         return -1;
-@@ -931,6 +1043,7 @@ int sftp_recv_response_msg(sftp_session sftp,
-                            sftp_message *msg_ptr)
- {
-     sftp_message msg = NULL;
+@@ -933,0 +1046 @@ int sftp_recv_response_msg(sftp_session sftp,
 +    struct ssh_timestamp *deadline = NULL;
-     int rc;
- 
-     if (sftp == NULL) {
-@@ -943,6 +1056,13 @@ int sftp_recv_response_msg(sftp_session sftp,
-         return SSH_ERROR;
-     }
- 
+@@ -945,0 +1059,7 @@ int sftp_recv_response_msg(sftp_session sftp,
 +    if (blocking) {
 +        deadline = sftp_deadline_start(sftp);
 +        if (deadline == NULL) {
@@ -534,37 +525,22 @@ index 006c41b..5a35de6 100644
 +        }
 +    }
 +
-     SSH_LOG(SSH_LOG_PACKET,
-             "Trying to receive response of request id %" PRIu32 " in %s mode",
-             id,
-@@ -993,24 +1113,32 @@ int sftp_recv_response_msg(sftp_session sftp,
-             rc = ssh_channel_poll(sftp->channel, 0);
-             if (rc == SSH_ERROR) {
-                 sftp_set_error(sftp, SSH_FX_FAILURE);
+@@ -996 +1116,2 @@ int sftp_recv_response_msg(sftp_session sftp,
 -                return SSH_ERROR;
 +                rc = SSH_ERROR;
 +                goto out;
-             }
- 
-             if (rc == 0) {
-                 /* nothing available and we cannot block */
+@@ -1001 +1122,2 @@ int sftp_recv_response_msg(sftp_session sftp,
 -                return SSH_AGAIN;
 +                rc = SSH_AGAIN;
 +                goto out;
-             }
-         }
- 
+@@ -1005 +1127 @@ int sftp_recv_response_msg(sftp_session sftp,
 -        rc = sftp_read_and_dispatch(sftp);
 +        rc = sftp_read_and_dispatch(sftp, deadline);
-         if (rc == -1) {
-             /* something nasty has happened */
+@@ -1008 +1130,2 @@ int sftp_recv_response_msg(sftp_session sftp,
 -            return SSH_ERROR;
 +            rc = SSH_ERROR;
 +            goto out;
-         }
-     }
- 
-     *msg_ptr = msg;
+@@ -1013 +1136,6 @@ int sftp_recv_response_msg(sftp_session sftp,
 -    return SSH_OK;
 +    rc = SSH_OK;
 +out:
@@ -572,19 +548,10 @@ index 006c41b..5a35de6 100644
 +        SAFE_FREE(sftp_session_private(sftp)->operation_deadline);
 +    }
 +    return rc;
- }
- 
- sftp_status_message parse_status_msg(sftp_message msg)
 diff --git a/src/sftpserver.c b/src/sftpserver.c
 index e926ccc..20076cd 100644
 --- a/src/sftpserver.c
 +++ b/src/sftpserver.c
-@@ -298,7 +298,7 @@ sftp_client_message sftp_get_client_message(sftp_session sftp)
- {
-     sftp_packet packet = NULL;
- 
+@@ -301 +301 @@ sftp_client_message sftp_get_client_message(sftp_session sftp)
 -    packet = sftp_packet_read(sftp);
 +    packet = sftp_packet_read(sftp, NULL);
-     if (packet == NULL) {
-         return NULL;
-     }

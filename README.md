@@ -7,15 +7,15 @@ An independent Qt Widgets terminal-session client. WindTerm 2.7.0 is used only a
 - Serial connection configuration and asynchronous byte I/O.
 - One active Raw TCP or limited Telnet connection.
 - One active SSH interactive shell with host-key verification and transient credentials; SSH uses `TERM=dumb` and does not promise full-screen TUI compatibility.
-- A separate, read-only SFTP directory browser; file transfer and SCP are not implemented.
+- A separate SFTP directory browser with single-file upload/download; SCP, recursive transfer, and user-directed rename/delete are not implemented.
 - A single-window named session catalog for supported transports.
 - A bounded terminal parser/model/widget with a documented limited profile.
 
-There is one active session. Local shell, multi-tab sessions, port forwarding, proxy support, SFTP transfer, SCP, and broad terminal-protocol compatibility are not implemented. See [`app/README.md`](app/README.md) and the contracts under [`docs/development/`](docs/development/).
+There is one active session. Local shell, multi-tab sessions, port forwarding, proxy support, SCP, and broad terminal-protocol compatibility are not implemented. See [`app/README.md`](app/README.md) and the contracts under [`docs/development/`](docs/development/).
 
 ## Build and validation status
 
-The recorded Linux CMake build uses Qt 5.15 and a dynamically linked patched libssh 0.12.2 or newer. Module records document successful Linux application builds, libssh API/ABI compile-link checks, and project-owned session-catalog and terminal vectors. The SFTP browse milestone itself did not run a test suite. Windows and macOS have not had native builds or runtime acceptance in this workspace. Linux compilation does not establish serial-hardware, SSH/SFTP-peer, GUI, or cross-platform behavior.
+The recorded Linux CMake build uses Qt 5.15 and a dynamically linked patched libssh 0.12.2 or newer. The app CMake API/ABI compile-link gate and all three project CTest targets pass, including the local SFTP transfer API vector. No SFTP peer or GUI acceptance has been run for transfer v1. Windows and macOS have not had native builds or runtime acceptance in this workspace. Linux compilation does not establish serial-hardware, SSH/SFTP-peer, GUI, or cross-platform behavior.
 
 See [`app/README.md`](app/README.md) for developer setup and [`docs/development/third-party-notices.md`](docs/development/third-party-notices.md) for dependency, source, and license evidence.
 

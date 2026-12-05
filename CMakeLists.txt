@@ -84,15 +84,21 @@ ASSERT_NEXT_FIELD(struct sftp_session_struct, limits, outstanding_ids);
 #undef ASSERT_NEXT_FIELD
 int main() {
     sftp_session (*volatile create_sftp)(ssh_session) = sftp_new;
-    ssize_t (*volatile begin_read)(sftp_file, size_t, sftp_aio *) = sftp_aio_begin_read;
-    ssize_t (*volatile begin_write)(sftp_file, const void *, size_t, sftp_aio *) = sftp_aio_begin_write;
+    ssize_t (*volatile read_file)(sftp_file, void *, size_t) = sftp_read;
+    ssize_t (*volatile write_file)(sftp_file, const void *, size_t) = sftp_write;
+    int (*volatile rename_no_replace)(sftp_session, const char *, const char *) = sftp_rename_no_replace;
+    int (*volatile rename_replace)(sftp_session, const char *, const char *) = sftp_rename_replace;
+    void (*volatile release_local)(sftp_file) = sftp_file_release_local;
+    int (*volatile version)(sftp_session) = sftp_server_version;
     int (*volatile bounded_write)(ssh_channel, const void *, uint32_t, int) = ssh_channel_write_timeout;
     uint32_t (*volatile packet_limit)(void) = sftp_packet_size_limit;
-    return create_sftp == 0 || begin_read == 0 || begin_write == 0 || bounded_write == 0 || packet_limit == 0;
+    return create_sftp == 0 || read_file == 0 || write_file == 0 || rename_no_replace == 0
+        || rename_replace == 0 || release_local == 0 || version == 0
+        || bounded_write == 0 || packet_limit == 0;
 }" LIBSSH_HAS_REQUIRED_SFTP_API)
 unset(CMAKE_REQUIRED_LIBRARIES)
 if(NOT LIBSSH_HAS_REQUIRED_SFTP_API)
-    message(FATAL_ERROR "SFTP v1 requires patched shared libssh with WITH_SFTP=ON, public SFTP/AIO symbols, bounded channel-write API, and the original public SFTP struct layouts.")
+    message(FATAL_ERROR "SFTP requires patched shared libssh with WITH_SFTP=ON, blocking file I/O, explicit rename/release APIs, bounded channel-write API, and the original public SFTP struct layouts.")
 endif()
 
 add_executable(serial-session
@@ -132,6 +138,8 @@ add_executable(serial-session
     app/SftpSession.h
     app/SftpWorker.cpp
     app/SftpWorker.h
+    app/SftpTransferPaths.cpp
+    app/SftpTransferPaths.h
     app/SftpBrowserDialog.cpp
     app/SftpBrowserDialog.h
     app/TerminalModel.cpp
@@ -187,4 +195,12 @@ if(BUILD_TESTING)
     )
     target_link_libraries(terminal-core-tests PRIVATE Qt5::Core)
     add_test(NAME terminal-core-vectors COMMAND terminal-core-tests)
+
+    add_executable(sftp-transfer-api-tests
+        app/tests/SftpTransferApiTests.cpp
+        app/SftpTransferPaths.cpp
+        app/SftpTransferPaths.h
+    )
+    target_link_libraries(sftp-transfer-api-tests PRIVATE Qt5::Core ssh)
+    add_test(NAME sftp-transfer-api-vectors COMMAND sftp-transfer-api-tests)
 endif()

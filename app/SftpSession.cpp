@@ -42,8 +42,27 @@ SftpSession::SftpSession(QObject *parent)
     });
     connect(m_worker, &SftpWorker::operationFinished, this,
             [this](quint64 id, quint64 op, bool success, const QString &message) {
-        if (id == m_requestId && op == m_operationId)
+        if (id == m_requestId && op == m_operationId) {
             emit operationFinished(id, op, success, message);
+            m_operationId = 0;
+        }
+    });
+    connect(m_worker, &SftpWorker::overwriteConfirmationRequested, this,
+            [this](quint64 id, quint64 op, const QString &path) {
+        if (id == m_requestId && op == m_operationId)
+            emit overwriteConfirmationRequested(id, op, path);
+    });
+    connect(m_worker, &SftpWorker::transferProgress, this,
+            [this](quint64 id, quint64 op, quint64 completed, quint64 total) {
+        if (id == m_requestId && op == m_operationId)
+            emit transferProgress(id, op, completed, total);
+    });
+    connect(m_worker, &SftpWorker::transferFinished, this,
+            [this](quint64 id, quint64 op, bool success, const QString &message, bool mayRemain) {
+        if (id == m_requestId && op == m_operationId) {
+            emit transferFinished(id, op, success, message, mayRemain);
+            m_operationId = 0;
+        }
     });
     connect(m_worker, &SftpWorker::errorOccurred, this,
             [this](quint64 id, const QString &message) {
@@ -125,7 +144,7 @@ void SftpSession::provideSecret(quint64 requestId, QByteArray secret)
 
 quint64 SftpSession::listDirectory(const QByteArray &path)
 {
-    if (!isConnected() || !m_worker)
+    if (!isConnected() || !m_worker || m_operationId)
         return 0;
     if (m_nextOperationId == std::numeric_limits<quint64>::max()) {
         emit errorOccurred(m_requestId, QStringLiteral("The SFTP operation ID space is exhausted; reconnect the application."));
@@ -136,8 +155,10 @@ quint64 SftpSession::listDirectory(const QByteArray &path)
     const quint64 requestId = m_requestId;
     if (!QMetaObject::invokeMethod(m_worker, [worker = m_worker, requestId, operationId, path] {
             worker->listDirectory(requestId, operationId, path);
-        }, Qt::QueuedConnection))
+        }, Qt::QueuedConnection)) {
+        m_operationId = 0;
         return 0;
+    }
     return operationId;
 }
 
@@ -148,6 +169,55 @@ bool SftpSession::loadNextPage(quint64 operationId)
     const quint64 requestId = m_requestId;
     return QMetaObject::invokeMethod(m_worker, [worker = m_worker, requestId, operationId] {
         worker->loadNextPage(requestId, operationId);
+    }, Qt::QueuedConnection);
+}
+
+quint64 SftpSession::uploadFile(const QString &localPath, const QByteArray &remotePath)
+{
+    if (!isConnected() || !m_worker || m_operationId)
+        return 0;
+    if (m_nextOperationId == std::numeric_limits<quint64>::max())
+        return 0;
+    const quint64 operationId = ++m_nextOperationId;
+    m_operationId = operationId;
+    const quint64 requestId = m_requestId;
+    if (!QMetaObject::invokeMethod(m_worker,
+            [worker = m_worker, requestId, operationId, localPath, remotePath] {
+                worker->uploadFile(requestId, operationId, localPath, remotePath);
+            }, Qt::QueuedConnection)) {
+        m_operationId = 0;
+        return 0;
+    }
+    return operationId;
+}
+
+quint64 SftpSession::downloadFile(const QByteArray &remotePath, const QString &localPath,
+                                 bool replaceConfirmed)
+{
+    if (!isConnected() || !m_worker || m_operationId)
+        return 0;
+    if (m_nextOperationId == std::numeric_limits<quint64>::max())
+        return 0;
+    const quint64 operationId = ++m_nextOperationId;
+    m_operationId = operationId;
+    const quint64 requestId = m_requestId;
+    if (!QMetaObject::invokeMethod(m_worker,
+            [worker = m_worker, requestId, operationId, remotePath, localPath, replaceConfirmed] {
+                worker->downloadFile(requestId, operationId, remotePath, localPath, replaceConfirmed);
+            }, Qt::QueuedConnection)) {
+        m_operationId = 0;
+        return 0;
+    }
+    return operationId;
+}
+
+void SftpSession::answerOverwrite(quint64 operationId, bool replace)
+{
+    if (!m_worker || !operationId || operationId != m_operationId)
+        return;
+    const quint64 requestId = m_requestId;
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, requestId, operationId, replace] {
+        worker->answerOverwrite(requestId, operationId, replace);
     }, Qt::QueuedConnection);
 }
 

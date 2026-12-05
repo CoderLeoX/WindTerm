@@ -3,13 +3,18 @@
 #include "SftpSession.h"
 
 #include <QInputDialog>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
+#include <QTimer>
 #include <QVBoxLayout>
+#include <QCloseEvent>
 
 #include <libssh/sftp.h>
 
@@ -36,10 +41,14 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
     m_up = new QPushButton(QStringLiteral("Up"), this);
     m_enterPath = new QPushButton(QStringLiteral("Enter path…"), this);
     m_refresh = new QPushButton(QStringLiteral("Refresh"), this);
+    m_upload = new QPushButton(QStringLiteral("Upload file…"), this);
+    m_download = new QPushButton(QStringLiteral("Download selected…"), this);
     pathRow->addWidget(m_path, 1);
     pathRow->addWidget(m_up);
     pathRow->addWidget(m_enterPath);
     pathRow->addWidget(m_refresh);
+    pathRow->addWidget(m_upload);
+    pathRow->addWidget(m_download);
     layout->addLayout(pathRow);
 
     m_entries = new QTreeWidget(this);
@@ -53,7 +62,7 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
     m_status = new QLabel(QStringLiteral("Opening a separate SFTP connection…"), this);
     m_status->setWordWrap(true);
     m_next = new QPushButton(QStringLiteral("Load next page"), this);
-    m_cancelListing = new QPushButton(QStringLiteral("Cancel listing"), this);
+    m_cancelListing = new QPushButton(QStringLiteral("Cancel operation"), this);
     m_cancelListing->setEnabled(false);
     auto *close = new QPushButton(QStringLiteral("Close"), this);
     bottom->addWidget(m_status, 1);
@@ -65,6 +74,52 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
     connect(m_up, &QPushButton::clicked, this, &SftpBrowserDialog::goUp);
     connect(m_enterPath, &QPushButton::clicked, this, &SftpBrowserDialog::enterPath);
     connect(m_refresh, &QPushButton::clicked, this, [this] { navigate(m_currentPath); });
+    connect(m_upload, &QPushButton::clicked, this, [this] {
+        if (!m_session || !m_session->isConnected() || m_transferActive)
+            return;
+        const QString localPath = QFileDialog::getOpenFileName(this, QStringLiteral("Select one file to upload"));
+        if (localPath.isEmpty())
+            return;
+        const QByteArray leaf = QFileInfo(localPath).fileName().toUtf8();
+        const QByteArray remotePath = joinRemotePath(m_currentPath, leaf);
+        m_transferActive = true;
+        m_status->setText(QStringLiteral("Preparing a single-file upload; existing remote files require explicit confirmation…"));
+        m_operationId = m_session->uploadFile(localPath, remotePath);
+        if (!m_operationId) {
+            m_transferActive = false;
+            m_status->setText(QStringLiteral("Could not schedule the upload; finish the current operation first."));
+        }
+        updateActions();
+    });
+    connect(m_download, &QPushButton::clicked, this, [this] {
+        if (!m_session || !m_session->isConnected() || m_transferActive)
+            return;
+        const auto selected = m_entries->selectedItems();
+        if (selected.isEmpty() || selected.constFirst()->data(0, Qt::UserRole + 1).toUInt() != SSH_FILEXFER_TYPE_REGULAR) {
+            m_status->setText(QStringLiteral("Select one regular remote file to download."));
+            return;
+        }
+        const QByteArray name = selected.constFirst()->data(0, Qt::UserRole).toByteArray();
+        const QByteArray remotePath = joinRemotePath(m_currentPath, name);
+        const QString suggested = QString::fromUtf8(name.constData(), name.size());
+        const QString localPath = QFileDialog::getSaveFileName(this, QStringLiteral("Download one remote file"), suggested);
+        if (localPath.isEmpty())
+            return;
+        const QFileInfo targetInfo(localPath);
+        const bool exists = targetInfo.exists() || targetInfo.isSymLink();
+        if (exists && QMessageBox::question(this, QStringLiteral("Replace local file?"),
+                QStringLiteral("The selected local file already exists. Replace its contents only after the download is complete? If another process changes this path before commit, the completed download may replace the path's then-current contents."),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        m_transferActive = true;
+        m_status->setText(QStringLiteral("Preparing an atomic single-file download…"));
+        m_operationId = m_session->downloadFile(remotePath, localPath, exists);
+        if (!m_operationId) {
+            m_transferActive = false;
+            m_status->setText(QStringLiteral("Could not schedule the download; finish the current operation first."));
+        }
+        updateActions();
+    });
     connect(m_next, &QPushButton::clicked, this, [this] {
         if (m_session && m_hasMore && m_operationId)
             m_session->loadNextPage(m_operationId);
@@ -72,8 +127,8 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
         updateActions();
     });
     connect(m_cancelListing, &QPushButton::clicked, this, [this] {
-        if (m_session && m_operationId && m_isListing) {
-            m_status->setText(QStringLiteral("Cancellation requested; waiting up to 10 seconds for the current SFTP request to return…"));
+        if (m_session && m_operationId && (m_isListing || m_transferActive)) {
+            m_status->setText(QStringLiteral("Cancellation requested; waiting for the current bounded SFTP request to return…"));
             m_session->cancelOperation(m_operationId);
         }
     });
@@ -98,8 +153,13 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
         else if (state == QStringLiteral("Cancelling"))
             m_status->setText(QStringLiteral("Cancellation requested; waiting for current connection call to return…"));
         else if (state == QStringLiteral("Error") || state == QStringLiteral("Disconnected")
-                 || state == QStringLiteral("Cancelled"))
+                 || state == QStringLiteral("Cancelled")) {
             m_status->setText(QStringLiteral("SFTP: %1").arg(state));
+            m_transferActive = false;
+            m_isListing = false;
+            m_hasMore = false;
+            m_operationId = 0;
+        }
         updateActions();
     });
     connect(m_session, &SftpSession::progressChanged, this,
@@ -150,6 +210,36 @@ SftpBrowserDialog::SftpBrowserDialog(SftpSession *session, QWidget *parent)
         if (m_session && id == m_session->requestId())
             m_status->setText(message);
     });
+    connect(m_session, &SftpSession::overwriteConfirmationRequested, this,
+            [this](quint64 id, quint64 op, const QString &displayPath) {
+        if (!m_session || id != m_session->requestId() || op != m_operationId)
+            return;
+        const auto answer = QMessageBox::question(this, QStringLiteral("Replace remote file?"),
+            QStringLiteral("The remote destination already exists:\n%1\n\nReplace only through the server's advertised POSIX rename extension? If unsupported, the upload will stop and leave the old file unchanged.")
+                .arg(displayPath), QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        m_session->answerOverwrite(op, answer == QMessageBox::Yes);
+    });
+    connect(m_session, &SftpSession::transferProgress, this,
+            [this](quint64 id, quint64 op, quint64 completed, quint64 total) {
+        if (!m_session || id != m_session->requestId() || op != m_operationId)
+            return;
+        m_status->setText(total == 0
+            ? QStringLiteral("Transferring empty file…")
+            : QStringLiteral("Transfer progress: %1 / %2 bytes")
+                  .arg(completed).arg(total));
+    });
+    connect(m_session, &SftpSession::transferFinished, this,
+            [this](quint64 id, quint64 op, bool success, const QString &message, bool remoteMayRemain) {
+        Q_UNUSED(success)
+        Q_UNUSED(remoteMayRemain)
+        if (!m_session || id != m_session->requestId() || op != m_operationId)
+            return;
+        m_transferActive = false;
+        m_status->setText(message);
+        updateActions();
+        if (m_session->isConnected() && success)
+            QTimer::singleShot(0, this, [this] { if (m_session && m_session->isConnected()) navigate(m_currentPath); });
+    });
     updatePathLabel();
     updateActions();
 }
@@ -164,7 +254,7 @@ void SftpBrowserDialog::onSftpConnected()
 {
     if (!m_session || !m_session->isConnected())
         return;
-    m_status->setText(QStringLiteral("Connected on a separate SSH session. This browser is read-only in v1a."));
+    m_status->setText(QStringLiteral("Connected on a separate SSH session. Single-file upload and download are supported."));
     if (!m_operationId)
         navigate({});
     updateActions();
@@ -245,11 +335,28 @@ void SftpBrowserDialog::updatePathLabel()
 void SftpBrowserDialog::updateActions()
 {
     const bool connected = m_session && m_session->isConnected();
-    m_up->setEnabled(connected && !m_currentPath.isEmpty());
-    m_enterPath->setEnabled(connected);
-    m_refresh->setEnabled(connected);
-    m_next->setEnabled(connected && m_hasMore);
-    m_cancelListing->setEnabled(connected && m_isListing);
+    m_upload->setEnabled(connected && !m_transferActive && !m_isListing);
+    m_download->setEnabled(connected && !m_transferActive && !m_isListing);
+    m_up->setEnabled(connected && !m_transferActive && !m_currentPath.isEmpty());
+    m_enterPath->setEnabled(connected && !m_transferActive);
+    m_refresh->setEnabled(connected && !m_transferActive);
+    m_next->setEnabled(connected && !m_transferActive && m_hasMore);
+    m_cancelListing->setEnabled(connected && (m_isListing || m_transferActive));
+    if (m_transferActive)
+        m_cancelListing->setText(QStringLiteral("Cancel transfer"));
+    else
+        m_cancelListing->setText(QStringLiteral("Cancel operation"));
+}
+
+void SftpBrowserDialog::closeEvent(QCloseEvent *event)
+{
+    if (m_transferActive && m_session && m_operationId) {
+        m_session->cancelOperation(m_operationId);
+        m_status->setText(QStringLiteral("Cancellation requested; waiting for the current SFTP/local file operation to return before closing."));
+        event->ignore();
+        return;
+    }
+    QDialog::closeEvent(event);
 }
 
 QString SftpBrowserDialog::displayName(const QByteArray &name)

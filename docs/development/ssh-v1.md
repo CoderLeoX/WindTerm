@@ -44,7 +44,7 @@ sha256sum -c <<'EOF'
 EOF
 gpg --verify /path/to/libssh-0.12.2.tar.xz.asc /path/to/libssh-0.12.2.tar.xz
 cd "$LIBSSH_SRC"
-git apply /path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
+git apply --unidiff-zero /path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
 cd -
 cmake -S "$LIBSSH_SRC" -B /tmp/libssh-build \
   -DCMAKE_BUILD_TYPE=Release \
@@ -80,7 +80,7 @@ shasum -a 256 -c <<'EOF'
 EOF
 gpg --verify /path/to/libssh-0.12.2.tar.xz.asc /path/to/libssh-0.12.2.tar.xz
 cd "$LIBSSH_SRC"
-git apply /path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
+git apply --unidiff-zero /path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
 cd -
 cmake -S "$LIBSSH_SRC" -B /tmp/libssh-build \
   -DCMAKE_BUILD_TYPE=Release \
@@ -109,7 +109,7 @@ $actual = (Get-FileHash C:/path/to/libssh-0.12.2.tar.xz -Algorithm SHA256).Hash.
 if ($actual -ne $expected) { throw "Unexpected libssh archive SHA-256: $actual" }
 gpg --verify C:/path/to/libssh-0.12.2.tar.xz.asc C:/path/to/libssh-0.12.2.tar.xz
 Set-Location $env:LIBSSH_SRC
-git apply C:/path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
+git apply --unidiff-zero C:/path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
 Set-Location -
 cmake -S $env:LIBSSH_SRC -B build-libssh -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_INSTALL_PREFIX="$env:LOCALAPPDATA/libssh-0.12.2" `

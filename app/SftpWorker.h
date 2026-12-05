@@ -29,6 +29,11 @@ public slots:
     void provideSecret(quint64 requestId, QByteArray secret);
     void listDirectory(quint64 requestId, quint64 operationId, QByteArray path);
     void loadNextPage(quint64 requestId, quint64 operationId);
+    void uploadFile(quint64 requestId, quint64 operationId, QString localPath,
+                    QByteArray remotePath);
+    void downloadFile(quint64 requestId, quint64 operationId, QByteArray remotePath,
+                      QString localPath, bool replaceConfirmed);
+    void answerOverwrite(quint64 requestId, quint64 operationId, bool replace);
     void cancelOpening(quint64 requestId);
     void disconnectSession(quint64 requestId);
     void shutdown();
@@ -44,6 +49,12 @@ signals:
                                bool hasMore, bool truncated);
     void operationFinished(quint64 requestId, quint64 operationId, bool success,
                            const QString &message);
+    void overwriteConfirmationRequested(quint64 requestId, quint64 operationId,
+                                       const QString &remotePath);
+    void transferProgress(quint64 requestId, quint64 operationId, quint64 completed,
+                          quint64 total);
+    void transferFinished(quint64 requestId, quint64 operationId, bool success,
+                          const QString &message, bool remoteTemporaryMayRemain);
     void errorOccurred(quint64 requestId, const QString &message);
 
 private slots:
@@ -64,6 +75,14 @@ private:
     void processListingOne();
     void publishPage(bool finalPage, bool truncated);
     void finishListing(bool success, const QString &message);
+    void runUpload();
+    void runDownload();
+    void finishTransfer(bool success, const QString &message, bool remoteTemporaryMayRemain,
+                        bool brokenConnection);
+    bool transferCancelled() const;
+    bool transferDeadlineExpired() const;
+    void emitTransferProgress(bool force = false);
+    bool validRemoteLeaf(const QByteArray &name, QString *reason) const;
     void setState(const QString &state);
     void setProgress(const QString &phase);
     void wipeSecret();
@@ -76,6 +95,7 @@ private:
     ssh_session m_session = nullptr;
     sftp_session m_sftp = nullptr;
     sftp_dir m_directory = nullptr;
+    sftp_file m_transferFile = nullptr;
     ssh_key m_privateKey = nullptr;
     QByteArray m_secret;
     QString m_host;
@@ -88,10 +108,24 @@ private:
     Phase m_phase = Phase::Idle;
     QElapsedTimer m_connectDeadline;
     QElapsedTimer m_listingDeadline;
+    QElapsedTimer m_transferDeadline;
+    QElapsedTimer m_progressThrottle;
     std::atomic<quint64> m_cancelledRequestId{0};
     std::atomic<quint64> m_cancelledOperationId{0};
     QVector<SftpEntry> m_page;
+    QString m_transferLocalPath;
     QByteArray m_listingPath;
+    QByteArray m_transferRemotePath;
+    QByteArray m_transferTemporaryPath;
+    QByteArray m_transferFinalPath;
+    enum class TransferKind { None, Upload, Download };
+    TransferKind m_transferKind = TransferKind::None;
+    quint64 m_transferTotal = 0;
+    quint64 m_transferCompleted = 0;
+    bool m_transferReplace = false;
+    bool m_transferAwaitingOverwrite = false;
+    bool m_transferTempCreated = false;
+    bool m_transferTempMayExist = false;
     qint64 m_listingBytes = 0;
     int m_listingEntries = 0;
     int m_scannedEntries = 0;
@@ -106,10 +140,12 @@ private:
     static constexpr int IdleReadTimeoutSeconds = 10;
     static constexpr int ConnectTimeoutMs = 15000;
     static constexpr int MaxListingDurationMs = 120000;
+    static constexpr quint64 MaxTransferBytes = 8ull * 1024ull * 1024ull * 1024ull;
+    static constexpr int TransferChunkBytes = 64 * 1024;
+    static constexpr qint64 MaxTransferDurationMs = 24ll * 60ll * 60ll * 1000ll;
     static constexpr int PageEntries = 200;
     static constexpr int MaxListingEntries = 10000;
     static constexpr int MaxScannedEntries = 20000;
     static constexpr qint64 MaxListingBytes = 4 * 1024 * 1024;
     static constexpr qsizetype MaxNameBytes = 4096;
-    static constexpr qsizetype MaxPathBytes = 16 * 1024;
 };

@@ -1,14 +1,18 @@
 #include "SftpWorker.h"
+#include "SftpTransferPaths.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRandomGenerator>
+#include <QSaveFile>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
 
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -20,6 +24,20 @@
 #endif
 
 namespace {
+bool hasPosixRename(sftp_session sftp)
+{
+    if (!sftp || sftp_server_version(sftp) != 3)
+        return false;
+    for (unsigned int i = 0; i < sftp_extensions_get_count(sftp); ++i) {
+        const char *name = sftp_extensions_get_name(sftp, i);
+        const char *version = sftp_extensions_get_data(sftp, i);
+        if (name && version && std::strcmp(name, "posix-rename@openssh.com") == 0
+            && std::strcmp(version, "1") == 0)
+            return true;
+    }
+    return false;
+}
+
 void eraseBytes(QByteArray *bytes)
 {
     if (!bytes || bytes->isEmpty())
@@ -262,6 +280,452 @@ void SftpWorker::loadNextPage(quint64 requestId, quint64 operationId)
     m_listingWaitingForNextPage = false;
 }
 
+void SftpWorker::uploadFile(quint64 requestId, quint64 operationId, QString localPath,
+                            QByteArray remotePath)
+{
+    if (!requestStillActive(requestId) || m_phase != Phase::Ready || m_listingActive
+        || m_transferKind != TransferKind::None || operationId == 0)
+        return;
+    QString reason;
+    const qsizetype slash = remotePath.lastIndexOf('/');
+    const QByteArray leaf = slash < 0 ? remotePath : remotePath.mid(slash + 1);
+    if (!validRemotePath(remotePath, &reason) || !validRemoteLeaf(leaf, &reason)) {
+        emit transferFinished(requestId, operationId, false, reason, false);
+        return;
+    }
+    m_operationId = operationId;
+    m_transferKind = TransferKind::Upload;
+    m_transferLocalPath = std::move(localPath);
+    m_transferRemotePath = std::move(remotePath);
+    m_transferFinalPath = m_transferRemotePath;
+    m_transferReplace = false;
+    m_transferAwaitingOverwrite = false;
+    m_transferTotal = 0;
+    m_transferCompleted = 0;
+    m_transferDeadline.start();
+    m_progressThrottle.invalidate();
+
+    sftp_attributes target = sftp_lstat(m_sftp, m_transferFinalPath.constData());
+    if (target) {
+        const bool regularTarget = target->type == SSH_FILEXFER_TYPE_REGULAR;
+        sftp_attributes_free(target);
+        if (!regularTarget) {
+            finishTransfer(false, QStringLiteral("The remote destination exists but is not a regular file; upload was refused."), false, false);
+            return;
+        }
+        if (!hasPosixRename(m_sftp)) {
+            finishTransfer(false, QStringLiteral("The remote destination exists, but this server lacks the SFTP v3 POSIX rename extension required for safe overwrite. The old file was left untouched."), false, false);
+            return;
+        }
+        if (!m_transferReplace) {
+            m_transferAwaitingOverwrite = true;
+            emit overwriteConfirmationRequested(requestId, operationId,
+                                                QString::fromUtf8(m_transferFinalPath.toHex(' ')));
+            return;
+        }
+        if (sftp_server_version(m_sftp) != 3 || !hasPosixRename(m_sftp)) {
+            finishTransfer(false, QStringLiteral("The server does not support the SFTP v3 POSIX replace extension; the existing remote file was left untouched."), false, false);
+            return;
+        }
+    } else if (ssh_get_error_code(m_session) != SSH_REQUEST_DENIED
+               || sftp_get_error(m_sftp) != SSH_FX_NO_SUCH_FILE) {
+        const QString message = QStringLiteral("Could not inspect the remote upload target: %1. The SFTP connection was discarded because the response could not be classified as a complete not-found status.").arg(sshError(m_session));
+        finishTransfer(false, message, false, true);
+        return;
+    }
+    runUpload();
+}
+
+void SftpWorker::downloadFile(quint64 requestId, quint64 operationId, QByteArray remotePath,
+                              QString localPath, bool replaceConfirmed)
+{
+    if (!requestStillActive(requestId) || m_phase != Phase::Ready || m_listingActive
+        || m_transferKind != TransferKind::None || operationId == 0)
+        return;
+    QString reason;
+    const qsizetype slash = remotePath.lastIndexOf('/');
+    const QByteArray leaf = slash < 0 ? remotePath : remotePath.mid(slash + 1);
+    if (!validRemotePath(remotePath, &reason) || !validRemoteLeaf(leaf, &reason)) {
+        emit transferFinished(requestId, operationId, false, reason, false);
+        return;
+    }
+    const QFileInfo localInfo(localPath);
+    if ((localInfo.exists() || localInfo.isSymLink()) && !replaceConfirmed) {
+        emit transferFinished(requestId, operationId, false,
+                              QStringLiteral("The local destination exists and requires explicit overwrite confirmation."), false);
+        return;
+    }
+    sftp_attributes attrs = sftp_lstat(m_sftp, remotePath.constData());
+    if (!attrs) {
+        const bool completeStatus = ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+        const QString message = QStringLiteral("Could not inspect the remote download source: %1%2")
+            .arg(sshError(m_session), completeStatus ? QString() : QStringLiteral(" The SFTP connection was discarded because the response may be incomplete."));
+        emit transferFinished(requestId, operationId, false, message, false);
+        if (!completeStatus)
+            failConnection(message, true);
+        return;
+    }
+    if (attrs->type != SSH_FILEXFER_TYPE_REGULAR
+        || (attrs->flags & SSH_FILEXFER_ATTR_SIZE) == 0) {
+        sftp_attributes_free(attrs);
+        emit transferFinished(requestId, operationId, false,
+                              QStringLiteral("Download requires a regular remote file with a known size."), false);
+        return;
+    }
+    const quint64 size = attrs->size;
+    sftp_attributes_free(attrs);
+    if (size > MaxTransferBytes) {
+        emit transferFinished(requestId, operationId, false,
+                              QStringLiteral("Remote files are limited to 8 GiB."), false);
+        return;
+    }
+    m_operationId = operationId;
+    m_transferKind = TransferKind::Download;
+    m_transferLocalPath = std::move(localPath);
+    m_transferRemotePath = std::move(remotePath);
+    m_transferFinalPath.clear();
+    m_transferReplace = replaceConfirmed;
+    m_transferAwaitingOverwrite = false;
+    m_transferTotal = size;
+    m_transferCompleted = 0;
+    m_transferDeadline.start();
+    m_progressThrottle.invalidate();
+    runDownload();
+}
+
+void SftpWorker::answerOverwrite(quint64 requestId, quint64 operationId, bool replace)
+{
+    if (!requestStillActive(requestId) || operationId != m_operationId
+        || m_transferKind != TransferKind::Upload || !m_transferAwaitingOverwrite)
+        return;
+    m_transferAwaitingOverwrite = false;
+    if (!replace) {
+        finishTransfer(false, QStringLiteral("Upload cancelled; the existing remote file was not changed."), false, false);
+        return;
+    }
+    if (sftp_server_version(m_sftp) != 3 || !hasPosixRename(m_sftp)) {
+        finishTransfer(false, QStringLiteral("Overwrite is unavailable because the server does not advertise SFTP v3 POSIX rename; the existing remote file was left untouched."), false, false);
+        return;
+    }
+    m_transferReplace = true;
+    runUpload();
+}
+
+bool SftpWorker::transferCancelled() const
+{
+    return m_cancelledRequestId.load(std::memory_order_acquire) == m_requestId
+        || m_cancelledOperationId.load(std::memory_order_acquire) == m_operationId;
+}
+
+bool SftpWorker::transferDeadlineExpired() const
+{
+    return m_transferDeadline.isValid()
+        && m_transferDeadline.elapsed() >= MaxTransferDurationMs;
+}
+
+void SftpWorker::emitTransferProgress(bool force)
+{
+    if (!force && m_progressThrottle.isValid() && m_progressThrottle.elapsed() < 200)
+        return;
+    m_progressThrottle.restart();
+    emit transferProgress(m_requestId, m_operationId, m_transferCompleted, m_transferTotal);
+}
+
+bool SftpWorker::validRemoteLeaf(const QByteArray &name, QString *reason) const
+{
+    if (name.isEmpty() || name.size() > MaxNameBytes || name == "." || name == ".."
+        || name.contains('\0') || name.contains('/') || name.contains('\\')) {
+        if (reason)
+            *reason = QStringLiteral("Remote file names must be 1–4096 raw bytes and cannot contain NUL, '.', '..', or path separators.");
+        return false;
+    }
+    return true;
+}
+
+void SftpWorker::runUpload()
+{
+    QFile local(m_transferLocalPath);
+    if (!local.open(QIODevice::ReadOnly)) {
+        finishTransfer(false, QStringLiteral("Could not open the local upload source: %1").arg(local.errorString()), false, false);
+        return;
+    }
+    const QFileInfo info(local);
+    if (!info.isFile() || info.isSymLink() || local.size() < 0
+        || static_cast<quint64>(local.size()) > MaxTransferBytes) {
+        finishTransfer(false, QStringLiteral("Upload requires a regular local file no larger than 8 GiB."), false, false);
+        return;
+    }
+    const quint64 expectedSize = static_cast<quint64>(local.size());
+    m_transferTotal = expectedSize;
+    m_transferCompleted = 0;
+    emitTransferProgress(true);
+    if (transferCancelled() || transferDeadlineExpired()) {
+        finishTransfer(false, transferCancelled() ? QStringLiteral("Upload cancelled before opening the remote temporary file.")
+                                                  : QStringLiteral("Upload exceeded its 24-hour total time limit."), false, false);
+        return;
+    }
+
+    const QByteArray random = QByteArray::number(QRandomGenerator::system()->generate64(), 16)
+        + QByteArray::number(QRandomGenerator::system()->generate64(), 16);
+    const QByteArray leaf = QByteArray(".client-upload-") + random + QByteArray(".tmp");
+    m_transferTemporaryPath = SftpTransferPaths::temporaryPathForTarget(m_transferFinalPath, leaf);
+    if (!SftpTransferPaths::isWithinRemotePathLimit(m_transferTemporaryPath)) {
+        finishTransfer(false, QStringLiteral("The remote upload directory leaves no room for a bounded temporary name."), false, false);
+        return;
+    }
+    // From this point an unanswered OPEN may have created the remote file even
+    // if the reply is lost. Never unlink on an ambiguous open result.
+    m_transferTempMayExist = true;
+    m_transferFile = sftp_open(m_sftp, m_transferTemporaryPath.constData(),
+                               O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (!m_transferFile) {
+        const bool completeStatus = ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+        if (completeStatus)
+            m_transferTempMayExist = false;
+        const QString message = QStringLiteral("Could not create an exclusive remote upload temporary file: %1%2")
+            .arg(sshError(m_session), completeStatus ? QString() : QStringLiteral(" The SFTP connection was discarded because the response may be incomplete."));
+        finishTransfer(false, message, !completeStatus, !completeStatus);
+        return;
+    }
+    m_transferTempCreated = true;
+
+    QByteArray block(TransferChunkBytes, Qt::Uninitialized);
+    while (m_transferCompleted < expectedSize) {
+        if (transferCancelled() || transferDeadlineExpired()) {
+            finishTransfer(false, transferCancelled() ? QStringLiteral("Upload cancelled after the current SFTP request returned.")
+                                                      : QStringLiteral("Upload exceeded its 24-hour total time limit."), true, false);
+            return;
+        }
+        const qint64 want = static_cast<qint64>(qMin<quint64>(TransferChunkBytes,
+                                                              expectedSize - m_transferCompleted));
+        const qint64 got = local.read(block.data(), want);
+        if (got <= 0) {
+            finishTransfer(false, got < 0 ? QStringLiteral("Local upload read failed: %1").arg(local.errorString())
+                                          : QStringLiteral("The local source shrank while it was being uploaded."), true, false);
+            return;
+        }
+        qint64 offset = 0;
+        while (offset < got) {
+            if (transferCancelled() || transferDeadlineExpired()) {
+                finishTransfer(false, transferCancelled() ? QStringLiteral("Upload cancelled after the current SFTP request returned.")
+                                                          : QStringLiteral("Upload exceeded its 24-hour total time limit."), true, false);
+                return;
+            }
+            const ssize_t wrote = sftp_write(m_transferFile, block.constData() + offset,
+                                             static_cast<size_t>(got - offset));
+            if (wrote <= 0 || wrote > got - offset) {
+                const bool completeStatus = ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+                const QString message = QStringLiteral("Remote upload write failed: %1%2")
+                    .arg(sshError(m_session), completeStatus ? QString() : QStringLiteral(" The SFTP connection was discarded; remote temporary-file state may be unknown."));
+                finishTransfer(false, message, true, !completeStatus);
+                return;
+            }
+            offset += wrote;
+            m_transferCompleted += static_cast<quint64>(wrote);
+            emitTransferProgress();
+        }
+    }
+    const QByteArray growthProbe = local.read(1);
+    if (growthProbe.size() != 0) {
+        finishTransfer(false, QStringLiteral("The local source grew while it was being uploaded; the incomplete remote temporary file will be removed if the connection remains healthy."), true, false);
+        return;
+    }
+    if (local.error() != QFileDevice::NoError) {
+        finishTransfer(false, QStringLiteral("Local upload source validation failed: %1").arg(local.errorString()), true, false);
+        return;
+    }
+    if (transferCancelled() || transferDeadlineExpired()) {
+        finishTransfer(false, transferCancelled() ? QStringLiteral("Upload cancelled before remote publication.")
+                                                  : QStringLiteral("Upload exceeded its 24-hour total time limit."), true, false);
+        return;
+    }
+    const int closeResult = sftp_close(m_transferFile);
+    m_transferFile = nullptr;
+    if (closeResult != SSH_OK) {
+        finishTransfer(false, QStringLiteral("Closing the remote upload temporary file failed: %1; the SFTP session was discarded without further cleanup.").arg(sshError(m_session)), true, true);
+        return;
+    }
+    if (transferCancelled() || transferDeadlineExpired()) {
+        finishTransfer(false, transferCancelled() ? QStringLiteral("Upload cancelled before remote publication; the previous destination was not replaced.")
+                                                  : QStringLiteral("Upload exceeded its 24-hour total time limit before publication."), true, false);
+        return;
+    }
+    const int renameResult = m_transferReplace
+        ? sftp_rename_replace(m_sftp, m_transferTemporaryPath.constData(), m_transferFinalPath.constData())
+        : sftp_rename_no_replace(m_sftp, m_transferTemporaryPath.constData(), m_transferFinalPath.constData());
+    if (renameResult != SSH_OK) {
+        const bool completeStatus = ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+        const QString message = completeStatus
+            ? QStringLiteral("The server rejected remote publication: %1%2")
+                  .arg(sshError(m_session), m_transferReplace
+                       ? QString()
+                       : QStringLiteral(" The destination may have appeared concurrently; it was not overwritten."))
+            : QStringLiteral("Remote publication result is unknown. The final path may already have appeared or replaced its previous contents. Check the remote directory before retrying. Final path bytes (hex): %1; temporary path bytes (hex): %2.")
+                  .arg(QString::fromLatin1(m_transferFinalPath.toHex()),
+                       QString::fromLatin1(m_transferTemporaryPath.toHex()));
+        finishTransfer(false, message, true, !completeStatus);
+        return;
+    }
+    m_transferTempCreated = false;
+    m_transferTemporaryPath.clear();
+    finishTransfer(true, QStringLiteral("Upload complete. The file became visible when the server accepted the rename."), false, false);
+}
+
+void SftpWorker::runDownload()
+{
+    if (transferCancelled() || transferDeadlineExpired()) {
+        finishTransfer(false, transferCancelled() ? QStringLiteral("Download cancelled before opening the local temporary file.")
+                                                  : QStringLiteral("Download exceeded its 24-hour total time limit."), false, false);
+        return;
+    }
+    QSaveFile local(m_transferLocalPath);
+    local.setDirectWriteFallback(false);
+    if (!local.open(QIODevice::WriteOnly)) {
+        finishTransfer(false, QStringLiteral("Could not create the atomic local download temporary file: %1").arg(local.errorString()), false, false);
+        return;
+    }
+    m_transferFile = sftp_open(m_sftp, m_transferRemotePath.constData(), O_RDONLY, 0);
+    if (!m_transferFile) {
+        const bool completeStatus = ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+        finishTransfer(false, QStringLiteral("Could not open the remote download source: %1%2")
+                       .arg(sshError(m_session), completeStatus ? QString() : QStringLiteral(" The SFTP connection was discarded because the response may be incomplete.")),
+                       false, !completeStatus);
+        local.cancelWriting();
+        return;
+    }
+    m_transferCompleted = 0;
+    emitTransferProgress(true);
+    QByteArray block(TransferChunkBytes, Qt::Uninitialized);
+    while (m_transferCompleted < m_transferTotal) {
+        if (transferCancelled() || transferDeadlineExpired()) {
+            local.cancelWriting();
+            finishTransfer(false, transferCancelled() ? QStringLiteral("Download cancelled after the current SFTP request returned; the previous local destination was preserved.")
+                                                      : QStringLiteral("Download exceeded its 24-hour total time limit; the previous local destination was preserved."), false, false);
+            return;
+        }
+        const size_t want = static_cast<size_t>(qMin<quint64>(TransferChunkBytes,
+                                                              m_transferTotal - m_transferCompleted));
+        const ssize_t got = sftp_read(m_transferFile, block.data(), want);
+        if (got <= 0 || static_cast<size_t>(got) > want) {
+            const bool completeStatus = got == 0 || ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+            local.cancelWriting();
+            finishTransfer(false, got == 0
+                           ? QStringLiteral("The remote file became shorter than its initial size; the previous local destination was preserved.")
+                           : QStringLiteral("Remote download read failed: %1%2").arg(sshError(m_session), completeStatus ? QString() : QStringLiteral(" The SFTP connection was discarded because the response may be incomplete.")),
+                           false, !completeStatus);
+            return;
+        }
+        qint64 offset = 0;
+        while (offset < got) {
+            const qint64 wrote = local.write(block.constData() + offset, got - offset);
+            if (wrote <= 0) {
+                local.cancelWriting();
+                finishTransfer(false, QStringLiteral("Writing the local download temporary file failed: %1").arg(local.errorString()), false, false);
+                return;
+            }
+            offset += wrote;
+        }
+        m_transferCompleted += static_cast<quint64>(got);
+        emitTransferProgress();
+    }
+    if (transferCancelled() || transferDeadlineExpired()) {
+        local.cancelWriting();
+        finishTransfer(false, transferCancelled() ? QStringLiteral("Download cancelled before local publication; the previous destination was preserved.")
+                                                  : QStringLiteral("Download exceeded its 24-hour total time limit; the previous destination was preserved."), false, false);
+        return;
+    }
+    char probe = 0;
+    const ssize_t extra = sftp_read(m_transferFile, &probe, 1);
+    if (extra != 0) {
+        const bool completeStatus = extra > 0 || ssh_get_error_code(m_session) == SSH_REQUEST_DENIED;
+        local.cancelWriting();
+        finishTransfer(false, extra > 0
+                       ? QStringLiteral("The remote file grew while it was being downloaded; the previous local destination was preserved.")
+                       : QStringLiteral("Could not verify remote EOF: %1%2").arg(sshError(m_session), completeStatus ? QString() : QStringLiteral(" The SFTP connection was discarded because the response may be incomplete.")),
+                       false, !completeStatus);
+        return;
+    }
+    const int closeResult = sftp_close(m_transferFile);
+    m_transferFile = nullptr;
+    if (closeResult != SSH_OK) {
+        local.cancelWriting();
+        finishTransfer(false, QStringLiteral("Closing the remote download source failed: %1; the SFTP session was discarded.").arg(sshError(m_session)), false, true);
+        return;
+    }
+    if (transferCancelled() || transferDeadlineExpired()) {
+        local.cancelWriting();
+        finishTransfer(false, transferCancelled() ? QStringLiteral("Download cancelled before local publication; the previous destination was preserved.")
+                                                  : QStringLiteral("Download exceeded its 24-hour total time limit before local publication."), false, false);
+        return;
+    }
+    const QFileInfo publishTarget(m_transferLocalPath);
+    if ((publishTarget.exists() || publishTarget.isSymLink()) && !m_transferReplace) {
+        local.cancelWriting();
+        finishTransfer(false, QStringLiteral("A local destination appeared during the download; publication was refused and the existing file was preserved."), false, false);
+        return;
+    }
+    if (!local.commit()) {
+        finishTransfer(false, QStringLiteral("Could not atomically publish the local download: %1. The previous destination was preserved.").arg(local.errorString()), false, false);
+        return;
+    }
+    finishTransfer(true, QStringLiteral("Download complete. The local file was published atomically after the remote size and EOF checks."), false, false);
+}
+
+void SftpWorker::finishTransfer(bool success, const QString &message,
+                                bool remoteTemporaryMayRemain, bool brokenConnection)
+{
+    const quint64 requestId = m_requestId;
+    const quint64 operationId = m_operationId;
+    bool tempMayRemain = remoteTemporaryMayRemain
+        && (m_transferTempCreated || m_transferTempMayExist);
+    QString finalMessage = message;
+    if (m_transferFile) {
+        if (brokenConnection) {
+            sftp_file_release_local(m_transferFile);
+            m_transferFile = nullptr;
+        } else {
+            const int closeResult = sftp_close(m_transferFile);
+            m_transferFile = nullptr;
+            if (closeResult != SSH_OK) {
+                brokenConnection = true;
+                finalMessage += QStringLiteral(" Remote file CLOSE failed; the separate SFTP session was discarded.");
+            }
+        }
+    }
+    if (!success && m_transferTempCreated && !brokenConnection && m_sftp
+        && !m_transferTemporaryPath.isEmpty()) {
+        if (sftp_unlink(m_sftp, m_transferTemporaryPath.constData()) == SSH_OK) {
+            m_transferTempCreated = false;
+            m_transferTempMayExist = false;
+            tempMayRemain = false;
+        } else if (ssh_get_error_code(m_session) != SSH_REQUEST_DENIED) {
+            brokenConnection = true;
+        }
+    }
+    if (tempMayRemain) {
+        finalMessage += QStringLiteral(" Remote temporary file cleanup could not be confirmed; raw path bytes: ")
+            + QString::fromLatin1(m_transferTemporaryPath.toHex());
+    }
+    m_transferKind = TransferKind::None;
+    m_transferAwaitingOverwrite = false;
+    m_transferDeadline.invalidate();
+    emitTransferProgress(true);
+    if (brokenConnection) {
+        clearHandles(true);
+        m_phase = Phase::Idle;
+        setState(QStringLiteral("Error"));
+    }
+    emit transferFinished(requestId, operationId, success, finalMessage, tempMayRemain);
+    if (brokenConnection)
+        emit errorOccurred(requestId, finalMessage);
+    m_transferTemporaryPath.clear();
+    m_transferRemotePath.clear();
+    m_transferFinalPath.clear();
+    m_transferLocalPath.clear();
+    m_transferTempCreated = false;
+    m_transferTempMayExist = false;
+}
+
 void SftpWorker::cancelOpening(quint64 requestId)
 {
     markCancelled(requestId, 0);
@@ -296,7 +760,10 @@ void SftpWorker::processPending()
     if (m_shuttingDown || m_phase == Phase::Idle)
         return;
     if (m_cancelledRequestId.load(std::memory_order_acquire) == m_requestId) {
-        if (m_listingActive) {
+        if (m_transferKind != TransferKind::None) {
+            finishTransfer(false, QStringLiteral("SFTP connection close cancelled the transfer before its next operation."),
+                           m_transferTempCreated || m_transferTempMayExist, false);
+        } else if (m_listingActive) {
             closeHealthyDirectory();
             finishListing(false, QStringLiteral("Listing cancellation requested; the current SFTP call returned and listing stopped."));
         } else {
@@ -320,7 +787,13 @@ void SftpWorker::processPending()
         processConnection();
         break;
     case Phase::Ready:
-        if (m_listingActive
+        if (m_transferAwaitingOverwrite && transferDeadlineExpired()) {
+            finishTransfer(false, QStringLiteral("Transfer expired while waiting for overwrite confirmation."),
+                           m_transferTempCreated || m_transferTempMayExist, false);
+        } else if (m_transferAwaitingOverwrite
+            && m_cancelledOperationId.load(std::memory_order_acquire) == m_operationId) {
+            finishTransfer(false, QStringLiteral("Transfer cancelled before overwrite confirmation; the existing destination was not changed."), false, false);
+        } else if (m_listingActive
             && m_cancelledOperationId.load(std::memory_order_acquire) == m_operationId) {
             closeHealthyDirectory();
             if (m_phase != Phase::Idle)
@@ -512,6 +985,10 @@ void SftpWorker::processConnection()
             setState(QStringLiteral("Cancelled"));
             return;
         }
+        if (sftp_server_version(m_sftp) != 3) {
+            failConnection(QStringLiteral("This SFTP transfer implementation supports protocol version 3 only; the server negotiated another version."), true);
+            return;
+        }
         m_connectDeadline.invalidate();
         m_phase = Phase::Ready;
         setState(QStringLiteral("Connected"));
@@ -546,6 +1023,16 @@ void SftpWorker::clearHandles(bool broken)
                 broken = true;
         }
     }
+    if (m_transferFile) {
+        if (broken) {
+            sftp_file_release_local(m_transferFile);
+        } else {
+            const int result = sftp_close(m_transferFile);
+            if (result != SSH_OK && ssh_get_error_code(m_session) != SSH_REQUEST_DENIED)
+                broken = true;
+        }
+        m_transferFile = nullptr;
+    }
     if (m_sftp) {
         if (m_session)
             ssh_set_blocking(m_session, 0);
@@ -566,6 +1053,9 @@ void SftpWorker::clearHandles(bool broken)
     m_listingActive = false;
     m_listingWaitingForNextPage = false;
     m_page.clear();
+    m_transferKind = TransferKind::None;
+    m_transferAwaitingOverwrite = false;
+    m_transferTemporaryPath.clear();
 }
 
 void SftpWorker::closeHealthyDirectory()
@@ -730,7 +1220,7 @@ bool SftpWorker::requestStillActive(quint64 requestId) const
 
 bool SftpWorker::validRemotePath(const QByteArray &path, QString *reason) const
 {
-    if (path.size() > MaxPathBytes || path.contains('\0')) {
+    if (!SftpTransferPaths::isWithinRemotePathLimit(path) || path.contains('\0')) {
         if (reason) *reason = QStringLiteral("Remote paths are limited to 16 KiB and cannot contain NUL.");
         return false;
     }

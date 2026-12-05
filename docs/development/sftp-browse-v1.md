@@ -1,6 +1,6 @@
 # SFTP browse v1a contract
 
-This slice implements a read-only remote directory browser. Upload and download are deliberately deferred to a separately reviewed milestone. It does not copy WindTerm code, UI text, or assets.
+This document records the read-only directory-browser slice. Single-file transfer behavior is specified separately in [`sftp-transfer-v1.md`](sftp-transfer-v1.md). Both are clean-room designs and do not copy WindTerm code, UI text, or assets.
 
 ## Connection and security boundary
 
@@ -20,12 +20,12 @@ This slice implements a read-only remote directory browser. Upload and download 
 
 ## Dependency patch and build contract
 
-The application requires shared libssh 0.12.2 or newer built with SFTP. `CMakeLists.txt` compile-links `sftp_new`, the AIO API symbols, the patched bounded-write API, and `sftp_packet_size_limit`; configuration fails if those symbols are absent. At worker initialization, the runtime function must report exactly 8 MiB. This also detects an unpatched shared library at runtime.
+The application requires shared libssh 0.12.2 or newer built with SFTP. `CMakeLists.txt` compile-links the blocking file I/O, transfer rename/local-release APIs, patched bounded-write API, and `sftp_packet_size_limit`; configuration fails if these symbols are absent. At worker initialization, the runtime function must report exactly 8 MiB. This also detects an unpatched shared library at runtime. SFTP Transfer v1 behavior is specified separately in [`sftp-transfer-v1.md`](sftp-transfer-v1.md).
 
 The reproducible patch is [`third_party/patches/libssh-0.12.2-sftp-bounds.patch`](../../third_party/patches/libssh-0.12.2-sftp-bounds.patch). Starting with the signature-verified official `libssh-0.12.2.tar.xz` archive listed in [third-party notices](third-party-notices.md), apply it from the source root with:
 
 ```sh
-git apply /path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
+git apply --unidiff-zero /path/to/WindTerm/third_party/patches/libssh-0.12.2-sftp-bounds.patch
 cmake -S . -B build -DBUILD_SHARED_LIBS=ON -DWITH_SFTP=ON -DWITH_SERVER=OFF \
   -DWITH_GSSAPI=OFF -DWITH_EXAMPLES=OFF -DWITH_ZLIB=OFF -DWITH_PCAP=OFF \
   -DWITH_EXEC=OFF -DUNIT_TESTING=OFF -DCLIENT_TESTING=OFF -DSERVER_TESTING=OFF
@@ -41,4 +41,4 @@ Use the same source version and patch on Linux, macOS, and Windows; select nativ
 - Linux compile/link validation: passed for the patched shared libssh (`WITH_SERVER=OFF`), the app CMake compile-link/API/ABI check, and the application build. A separate shared libssh build with `WITH_SERVER=ON` also compiled the patched server reply/free paths, including `sftpserver.c`. No test suite, app, SFTP peer, or target sample was run in this milestone.
 - Protocol interoperability remains unverified. In particular, the 8 MiB packet cap, the 10-second absolute request deadline, timeout cleanup after partial packets, server-specific name bytes, large-directory paging, and behavior when SFTP is disabled must be checked against supported servers.
 - Windows and macOS native builds and runtime checks have not been performed. The patch is source-identical across platforms, but that is not platform validation.
-- Read-only v1a does not upload, download, rename, delete, follow symlinks, recurse, or modify permissions. No SFTP payload is exposed to the terminal parser or payload logger.
+- Browser v1a remains read-only; the separate Transfer v1 supports only one-file upload/download. User-requested rename, delete, recursion, SCP, and permission changes remain out of scope. No SFTP payload is exposed to the terminal parser or payload logger.

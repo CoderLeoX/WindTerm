@@ -34,6 +34,10 @@ public:
     void provideSecret(quint64 requestId, QByteArray secret);
     quint64 listDirectory(const QByteArray &path);
     bool loadNextPage(quint64 operationId);
+    quint64 uploadFile(const QString &localPath, const QByteArray &remotePath);
+    quint64 downloadFile(const QByteArray &remotePath, const QString &localPath,
+                         bool replaceConfirmed);
+    void answerOverwrite(quint64 operationId, bool replace);
     void cancelOperation(quint64 operationId);
     void cancelOpening();
     void disconnectSession();
@@ -56,6 +60,12 @@ signals:
                                bool hasMore, bool truncated);
     void operationFinished(quint64 requestId, quint64 operationId, bool success,
                            const QString &message);
+    void overwriteConfirmationRequested(quint64 requestId, quint64 operationId,
+                                       const QString &remotePath);
+    void transferProgress(quint64 requestId, quint64 operationId, quint64 completed,
+                          quint64 total);
+    void transferFinished(quint64 requestId, quint64 operationId, bool success,
+                          const QString &message, bool remoteTemporaryMayRemain);
     void errorOccurred(quint64 requestId, const QString &message);
 
 private:
