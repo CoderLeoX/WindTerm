@@ -296,7 +296,7 @@ jobs:
             if ($patchEolExitCode -ne 0) { throw "Could not inspect the tracked libssh patch line endings (exit $patchEolExitCode)." }
             $patchEol = ($patchEolLines -join ' ')
             "LIBSSH_PATCH_EOL=$patchEol"
-            if ($patchEol -notmatch 'i/lf w/lf attr/text eol=lf') {
+            if ($patchEol -notmatch 'i/lf\s+w/lf\s+attr/text eol=lf') {
               throw "Expected the libssh patch to be checked out as LF; git reported '$patchEol'."
             }
             $patchBytes = [IO.File]::ReadAllBytes($libsshPatchPath)
