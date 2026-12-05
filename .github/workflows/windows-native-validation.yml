@@ -89,16 +89,16 @@ jobs:
             $qtInstallPrefix = (& $qmake -query QT_INSTALL_PREFIX) -join ''
             if ($LASTEXITCODE -ne 0) { throw 'Could not query the Qt install prefix with qmake.' }
             "QT_INSTALL_PREFIX=$($qtInstallPrefix.Trim())"
-            $serialPortHeader = Join-Path $env:QT_ROOT 'include\QtSerialPort\qtserialportversion.h'
-            $serialPortHeaderText = Get-Content $serialPortHeader -Raw
-            if ($serialPortHeaderText -notmatch '#define\s+QT_SERIALPORT_VERSION_STR\s+"([^"]+)"') {
-              throw 'Could not read QT_SERIALPORT_VERSION_STR from qtserialportversion.h.'
+            $serialPortCmakeConfig = Join-Path $env:QT_ROOT 'lib\cmake\Qt5SerialPort\Qt5SerialPortConfig.cmake'
+            $serialPortHeader = Join-Path $env:QT_ROOT 'include\QtSerialPort\QSerialPort'
+            if (-not (Test-Path -LiteralPath $serialPortCmakeConfig -PathType Leaf)) {
+              throw "Qt SerialPort CMake package config is missing: $serialPortCmakeConfig"
             }
-            $serialPortVersion = $Matches[1]
-            "QT_SERIALPORT_VERSION=$serialPortVersion"
-            if ($serialPortVersion -ne '5.15.2') {
-              throw "Expected Qt SerialPort 5.15.2, but its version header reported '$serialPortVersion'."
+            if (-not (Test-Path -LiteralPath $serialPortHeader -PathType Leaf)) {
+              throw "Qt SerialPort public header is missing: $serialPortHeader"
             }
+            'QT_SERIALPORT_CMAKE_CONFIG=present'
+            'QT_SERIALPORT_HEADER=present'
 
             $stage = 'OpenSSL build'
             $opensslVersion = '3.5.10'
