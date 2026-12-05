@@ -34,7 +34,8 @@ QByteArray takeAvailable(LocalShellSession &session)
 }
 
 bool waitForOutput(LocalShellSession &session, QByteArray &captured,
-                   const QByteArray &marker, int timeoutMs)
+                   const QByteArray &marker, int timeoutMs,
+                   bool stopWhenDisconnected = false)
 {
     QElapsedTimer timer;
     timer.start();
@@ -43,6 +44,12 @@ bool waitForOutput(LocalShellSession &session, QByteArray &captured,
         captured += takeAvailable(session);
         if (captured.contains(marker))
             return true;
+        if (stopWhenDisconnected
+            && session.sessionState() != QStringLiteral("Connected")) {
+            QCoreApplication::processEvents();
+            captured += takeAvailable(session);
+            return captured.contains(marker);
+        }
         QThread::msleep(5);
     }
     QCoreApplication::processEvents();
@@ -69,13 +76,19 @@ bool waitForState(LocalShellSession &session, const QString &state, int timeoutM
         QThread::msleep(5);
     }
     QCoreApplication::processEvents();
-    return session.sessionState() == state;
+    const bool reached = session.sessionState() == state;
+    if (!reached) {
+        std::cerr << "Timed out waiting for state " << state.toLocal8Bit().constData()
+                  << "; actual=" << session.sessionState().toLocal8Bit().constData()
+                  << "; " << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
+    }
+    return reached;
 }
 
 bool waitForInitialPrompt(LocalShellSession &session, QByteArray &captured,
                           const char *shell, int timeoutMs)
 {
-    if (waitForOutput(session, captured, ">", timeoutMs))
+    if (waitForOutput(session, captured, ">", timeoutMs, true))
         return true;
     std::cerr << shell << " did not emit a shell prompt before input; session state: "
               << session.sessionState().toLocal8Bit().constData()
@@ -83,6 +96,9 @@ bool waitForInitialPrompt(LocalShellSession &session, QByteArray &captured,
               << ", TX accepted by worker: " << session.txBytesAccepted()
               << ", TX bytes written to ConPTY pipe: " << session.txBytesWritten()
               << "; " << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
+    std::cerr << shell << " initial prompt capture: " << captured.size() << " bytes:\n";
+    std::cerr.write(captured.constData(), captured.size());
+    std::cerr << '\n';
     return false;
 }
 
@@ -182,9 +198,10 @@ void reportSessionErrors(LocalShellSession &session, const QString &shell)
                   << state.toLocal8Bit().constData() << '\n';
     });
     QObject::connect(&session, &ByteSession::errorOccurred, &session,
-                     [shell](const QString &message) {
+                     [shell, &session](const QString &message) {
         std::cerr << "Local shell error (" << shell.toLocal8Bit().constData() << "): "
-                  << message.toLocal8Bit().constData() << '\n';
+                  << message.toLocal8Bit().constData() << "; "
+                  << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
     });
 }
 
@@ -197,7 +214,8 @@ void testPowerShellCore(const QTemporaryDir &cwd)
            "pwsh session request is accepted");
     if (!waitForState(session, QStringLiteral("Connected"), 5000)) {
         std::cerr << "pwsh state at startup timeout: "
-                  << session.sessionState().toLocal8Bit().constData() << '\n';
+                  << session.sessionState().toLocal8Bit().constData() << "; "
+                  << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
         expect(false, "pwsh reaches Connected within 5 seconds");
         session.disconnectSession();
         waitForClosedAndDrain(session, output, 15000);

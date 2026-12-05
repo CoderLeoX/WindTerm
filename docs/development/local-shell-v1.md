@@ -85,8 +85,11 @@ The app resolves ConPTY entry points at runtime and reports an unavailable API
 instead of failing to load on Windows releases without ConPTY.
 
 The ConPTY input pump owns the app-to-pseudoconsole pipe write endpoint. The
-output pump owns the pseudoconsole-to-app read endpoint. The opposite endpoints
-passed to `CreatePseudoConsole` are closed in the parent after process startup.
+output pump owns the pseudoconsole-to-app read endpoint. All four pipe handles
+are non-inheritable. After `CreateProcessW` attaches the suspended child to the
+ConPTY, the parent closes its copies of the two ConPTY-side endpoints before
+Job assignment and `ResumeThread`; the pumps retain the app-side endpoints.
+This follows Microsoft's [ConPTY process-creation guidance](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session).
 The control path is separate from both pumps and resize calls. On close, new TX
 stops, queued TX is counted as discarded, the input pump closes its endpoint,
 and a detached control thread calls `ClosePseudoConsole` while the output pump
@@ -140,10 +143,19 @@ ctest --test-dir /tmp/serial-session-build --output-on-failure
 
 Linux source build and project vectors pass. Windows run #11 on base `5b117d4`
 used Windows Server 2022/MSVC and compiled the application and test targets;
-CTest passed 6/8, with `windows-local-shell-conpty-integration` failing because
-command markers did not arrive. Candidate `e46db3d` adds an initial-prompt
-readiness gate and byte/pipe/process diagnostics, but has not yet been rerun on
-Windows; it is not evidence that the runtime issue is fixed. Windows still
+CTest passed 6/8. Run #12 on `cd66daf` compiled and passed 7/8, including the
+catalog vectors, but `windows-local-shell-conpty-integration` still failed for
+both `pwsh.exe` and `cmd.exe`: each emitted only the initial ConPTY screen/title
+sequence, accepted and wrote no input bytes, then exited with code 0 before a
+prompt was observed. The pipe error counters were zero. This locates the
+failure before the first prompt, but does not identify its cause. The current
+unverified candidate closes non-inheritable parent ConPTY endpoints immediately
+after `CreateProcessW` and before resuming the child, matching Microsoft's
+documented ownership handoff, and records per-stage start/completion details.
+The prompt wait now returns early if the session leaves Connected and prints
+captured output. These changes are a diagnostic/ownership hypothesis, not a
+confirmed root-cause fix; the next Windows run must determine whether the
+startup stages complete and whether both shells remain alive. Windows still
 requires native runtime acceptance for suspended creation, Job assignment
 failure, ConPTY pipes, resize, closing generation tail drain, old/new Windows
 close behavior, elevation warning, and process-tree cleanup. macOS still requires native configure/build, shell
@@ -152,8 +164,13 @@ shell testing. The Windows administrator-shell/elevation workflow is not in
 v1. No WindTerm sample was run.
 
 The Windows ConPTY integration vector waits for the shell's initial prompt before
-sending command probes. If a probe fails, its log includes app-accepted bytes,
-worker-accepted bytes, bytes completed by `WriteFile`, queued/discarded bytes,
-the input write error code, child exit code, and close trigger. This distinguishes
-startup readiness, pipe delivery, and child exit; it does not substitute for a
-native Windows rerun.
+sending command probes. If a probe fails, its log includes captured startup
+bytes, app-accepted bytes, worker-accepted bytes, bytes completed by `WriteFile`,
+queued/discarded bytes, input/output pipe error codes, child exit code, close
+trigger, and bounded start/done markers for pipe creation, ConPTY creation,
+attribute setup, process creation, Job assignment, resume, and pump startup/end,
+each with elapsed milliseconds from backend creation. Connected-state timeout
+and shell-error paths also print this diagnostic record. The initial-prompt
+wait also stops when the session leaves Connected. This
+distinguishes startup readiness, pipe delivery, and child exit; it does not
+substitute for a native Windows rerun or prove a root cause.

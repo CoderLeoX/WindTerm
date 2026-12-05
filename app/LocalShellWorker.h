@@ -56,6 +56,8 @@ private:
 #ifdef Q_OS_WIN
     void processWindowsIo();
     struct WindowsBackend;
+    static void recordWindowsStage(const std::shared_ptr<WindowsBackend> &backend,
+                                   const QString &stage);
     AtomicSharedState<WindowsBackend> m_windows;
 #endif
 

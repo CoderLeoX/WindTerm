@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QSocketNotifier>
 #include <QMutexLocker>
+#include <QStringList>
 
 #include <algorithm>
 #include <cerrno>
@@ -139,6 +140,7 @@ bool validNativeHandle(HANDLE handle)
 #ifdef Q_OS_WIN
 struct LocalShellWorker::WindowsBackend {
     quint64 generation = 0;
+    const std::chrono::steady_clock::time_point startupStarted = std::chrono::steady_clock::now();
     // Detached pumps retain this shared counter without dereferencing the worker.
     std::shared_ptr<std::atomic<qint64>> rxDroppedTotal;
     std::mutex mutex;
@@ -163,18 +165,31 @@ struct LocalShellWorker::WindowsBackend {
     std::atomic<bool> inputDone{false};
     std::atomic<bool> closeStarted{false};
     std::atomic<bool> processExited{false};
+    std::atomic<bool> processExitStageRecorded{false};
     std::atomic<bool> terminateSent{false};
     std::atomic<bool> inputFailed{false};
     std::atomic<bool> outputFailed{false};
     std::atomic<DWORD> inputWriteError{ERROR_SUCCESS};
+    std::atomic<DWORD> outputReadError{ERROR_SUCCESS};
     std::atomic<DWORD> processExitCode{STILL_ACTIVE};
     bool rxSealed = false;
     bool ioErrorReported = false;
     bool failedClose = false;
     bool complete = false;
     QString closeTrigger;
+    QStringList startupStages;
     qint64 closeElapsedMs = 0;
 };
+
+void LocalShellWorker::recordWindowsStage(
+    const std::shared_ptr<WindowsBackend> &backend, const QString &stage)
+{
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - backend->startupStarted).count();
+    std::lock_guard<std::mutex> lock(backend->mutex);
+    if (backend->startupStages.size() < 64)
+        backend->startupStages.append(QStringLiteral("[+%1ms] %2").arg(elapsed).arg(stage));
+}
 #endif
 
 LocalShellWorker::LocalShellWorker(QObject *parent) : QObject(parent)
@@ -248,7 +263,7 @@ QString LocalShellWorker::windowsDiagnostics() const
     if (!backend)
         return QStringLiteral("Windows backend unavailable");
     std::lock_guard<std::mutex> lock(backend->mutex);
-    return QStringLiteral("trigger=%1; accepted=%2; WriteFile-completed=%3; pending=%4; discarded=%5; inputFailed=%6; outputFailed=%7; WriteFile-GetLastError=%8; child-exit-code=%9")
+    return QStringLiteral("trigger=%1; accepted=%2; WriteFile-completed=%3; pending=%4; discarded=%5; inputFailed=%6; outputFailed=%7; WriteFile-GetLastError=%8; ReadFile-GetLastError=%9; child-exit-code=%10; startup-stages=[%11]")
         .arg(backend->closeTrigger)
         .arg(backend->txAccepted.load(std::memory_order_relaxed))
         .arg(backend->txWritten.load(std::memory_order_relaxed))
@@ -257,7 +272,9 @@ QString LocalShellWorker::windowsDiagnostics() const
         .arg(backend->inputFailed.load(std::memory_order_acquire) ? 1 : 0)
         .arg(backend->outputFailed.load(std::memory_order_acquire) ? 1 : 0)
         .arg(backend->inputWriteError.load(std::memory_order_acquire))
-        .arg(backend->processExitCode.load(std::memory_order_acquire));
+        .arg(backend->outputReadError.load(std::memory_order_acquire))
+        .arg(backend->processExitCode.load(std::memory_order_acquire))
+        .arg(backend->startupStages.join(QStringLiteral(" | ")));
 #else
     return QStringLiteral("Windows diagnostics unavailable on this platform");
 #endif
@@ -496,14 +513,13 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         retire(true, QStringLiteral("Could not allocate Windows shell backend state."));
         return;
     }
-    SECURITY_ATTRIBUTES inheritable{};
-    inheritable.nLength = sizeof(inheritable);
-    inheritable.bInheritHandle = TRUE;
     HANDLE inputRead = INVALID_HANDLE_VALUE;
     HANDLE outputWrite = INVALID_HANDLE_VALUE;
     HANDLE inputWrite = INVALID_HANDLE_VALUE;
     HANDLE outputRead = INVALID_HANDLE_VALUE;
     auto failStartup = [&](const QString &what, DWORD code) {
+        recordWindowsStage(backend,
+            QStringLiteral("startup-failed context=%1 winerr=%2").arg(what).arg(code));
         closeNativeHandle(inputRead);
         closeNativeHandle(inputWrite);
         closeNativeHandle(outputRead);
@@ -528,29 +544,37 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         retire(true, what + QStringLiteral(": ") + windowsError(code));
     };
 
-    if (!CreatePipe(&inputRead, &inputWrite, &inheritable, 64 * 1024)
-        || !SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0)
-        || !CreatePipe(&outputRead, &outputWrite, &inheritable, 64 * 1024)
-        || !SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0)) {
+    recordWindowsStage(backend, QStringLiteral("pipe-create:start"));
+    if (!CreatePipe(&inputRead, &inputWrite, nullptr, 64 * 1024)
+        || !CreatePipe(&outputRead, &outputWrite, nullptr, 64 * 1024)) {
         const DWORD error = GetLastError();
+        recordWindowsStage(backend, QStringLiteral("pipe-create:failed winerr=%1").arg(error));
         failStartup(QStringLiteral("Could not create ConPTY pipes"), error);
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("pipe-create:done; all endpoints non-inheritable"));
 
     COORD size{static_cast<SHORT>(qBound(1, columns, 500)),
                static_cast<SHORT>(qBound(1, rows, 200))};
+    recordWindowsStage(backend, QStringLiteral("pseudoconsole-api-check:start"));
     if (!conPtyApi().create || !conPtyApi().resize || !conPtyApi().close) {
+        recordWindowsStage(backend, QStringLiteral("pseudoconsole-api-check:failed missing-entry-point"));
         failStartup(QStringLiteral("This Windows version does not provide the required ConPTY APIs"),
                     ERROR_PROC_NOT_FOUND);
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("pseudoconsole-api-check:done"));
+    recordWindowsStage(backend, QStringLiteral("pseudoconsole-create:start"));
     const HRESULT ptyResult = conPtyApi().create(size, inputRead, outputWrite, 0,
                                                   &backend->pseudoConsole);
     if (FAILED(ptyResult)) {
+        recordWindowsStage(backend, QStringLiteral("pseudoconsole-create:failed hr=%1")
+            .arg(static_cast<quint32>(ptyResult)));
         failStartup(QStringLiteral("Could not create a Windows pseudo console"),
                     static_cast<DWORD>(ptyResult));
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("pseudoconsole-create:done"));
 
     SIZE_T attributeBytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
@@ -560,16 +584,22 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
                                                                        &attributeBytes) != 0;
     if (!attributeListReady) {
         const DWORD error = GetLastError();
+        recordWindowsStage(backend, QStringLiteral("startup-attributes:init-failed winerr=%1")
+            .arg(error));
         failStartup(QStringLiteral("Could not configure the ConPTY process attribute"), error);
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("startup-attributes:init-done"));
     if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                    backend->pseudoConsole, sizeof(HPCON), nullptr, nullptr)) {
         const DWORD error = GetLastError();
         DeleteProcThreadAttributeList(attributes);
+        recordWindowsStage(backend, QStringLiteral("startup-attributes:pseudoconsole-failed winerr=%1")
+            .arg(error));
         failStartup(QStringLiteral("Could not configure the ConPTY process attribute"), error);
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("startup-attributes:pseudoconsole-done"));
 
     QStringList arguments{executable};
     if (shell == QStringLiteral("powershell")) arguments << QStringLiteral("-NoLogo") << QStringLiteral("-NoExit");
@@ -604,6 +634,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     startup.StartupInfo.cb = sizeof(startup);
     startup.lpAttributeList = attributes;
     PROCESS_INFORMATION processInfo{};
+    recordWindowsStage(backend, QStringLiteral("create-process:start suspended=1 inheritHandles=0"));
     const BOOL created = CreateProcessW(executable.toStdWString().c_str(), mutableCommand.data(),
         nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
             | CREATE_UNICODE_ENVIRONMENT,
@@ -612,40 +643,61 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     DeleteProcThreadAttributeList(attributes);
     if (!created) {
         const DWORD error = GetLastError();
+        recordWindowsStage(backend, QStringLiteral("create-process:failed winerr=%1").arg(error));
         failStartup(QStringLiteral("Could not start the selected local shell"), error);
         return;
     }
     backend->process = processInfo.hProcess;
     backend->thread = processInfo.hThread;
+    recordWindowsStage(backend, QStringLiteral("create-process:done pid=%1 suspended" )
+        .arg(processInfo.dwProcessId));
+
+    // Match the documented ConPTY ownership handoff: after CreateProcess has
+    // attached the child, release this process's copies of the ConPTY-side
+    // endpoints before the child is resumed. The pumps retain only the app
+    // endpoints; all four handles are non-inheritable.
+    closeNativeHandle(inputRead);
+    closeNativeHandle(outputWrite);
+    recordWindowsStage(backend, QStringLiteral("pseudoconsole-endpoints:closed-before-resume"));
+
+    recordWindowsStage(backend, QStringLiteral("job-create:start"));
     backend->job = CreateJobObjectW(nullptr, nullptr);
     if (!backend->job) {
         const DWORD error = GetLastError();
+        recordWindowsStage(backend, QStringLiteral("job-create:failed winerr=%1").arg(error));
         failStartup(QStringLiteral("Could not create the local shell job"), error);
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("job-create:done"));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    recordWindowsStage(backend, QStringLiteral("job-assign:start"));
     if (!SetInformationJobObject(backend->job, JobObjectExtendedLimitInformation,
                                   &limits, sizeof(limits))
         || !AssignProcessToJobObject(backend->job, backend->process)) {
         const DWORD error = GetLastError();
+        recordWindowsStage(backend, QStringLiteral("job-assign:failed winerr=%1").arg(error));
         failStartup(QStringLiteral("Could not assign the shell to its restricted job"), error);
         return;
     }
-    if (ResumeThread(backend->thread) == static_cast<DWORD>(-1)) {
+    recordWindowsStage(backend, QStringLiteral("job-assign:done kill-on-close=1"));
+    recordWindowsStage(backend, QStringLiteral("resume-thread:start"));
+    const DWORD previousSuspendCount = ResumeThread(backend->thread);
+    if (previousSuspendCount == static_cast<DWORD>(-1)) {
         const DWORD error = GetLastError();
+        recordWindowsStage(backend, QStringLiteral("resume-thread:failed winerr=%1").arg(error));
         failStartup(QStringLiteral("Could not resume the shell after job assignment"), error);
         return;
     }
+    recordWindowsStage(backend, QStringLiteral("resume-thread:done previousSuspendCount=%1")
+        .arg(previousSuspendCount));
 
-    // The ConPTY owns its input-read/output-write endpoints after creation;
-    // the input/output pumps exclusively own the opposite endpoints.
-    closeNativeHandle(inputRead);
-    closeNativeHandle(outputWrite);
+    // The input/output pumps exclusively own the application endpoints.
     backend->inputWrite = inputWrite;
     backend->outputRead = outputRead;
     inputWrite = outputRead = INVALID_HANDLE_VALUE;
     backend->inputPump = std::thread([backend] {
+        recordWindowsStage(backend, QStringLiteral("input-pump:start"));
         for (;;) {
             QByteArray batch;
             {
@@ -677,17 +729,22 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         }
         closeNativeHandle(backend->inputWrite);
         backend->inputDone.store(true, std::memory_order_release);
+        recordWindowsStage(backend, QStringLiteral("input-pump:done"));
     });
     backend->outputPump = std::thread([backend] {
+        recordWindowsStage(backend, QStringLiteral("output-pump:start"));
         char buffer[16 * 1024];
         for (;;) {
             DWORD count = 0;
             const BOOL readOk = ReadFile(backend->outputRead, buffer, sizeof(buffer), &count, nullptr);
             if (!readOk || count == 0) {
                 const DWORD error = GetLastError();
+                backend->outputReadError.store(error, std::memory_order_release);
                 if (!readOk && !backend->closeStarted.load(std::memory_order_acquire)
                     && error != ERROR_BROKEN_PIPE)
                     backend->outputFailed.store(true, std::memory_order_release);
+                recordWindowsStage(backend, QStringLiteral("output-pump:read-ended ok=%1 bytes=%2 winerr=%3")
+                    .arg(readOk ? 1 : 0).arg(count).arg(error));
                 break;
             }
             std::lock_guard<std::mutex> lock(backend->mutex);
@@ -704,11 +761,15 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         }
         closeNativeHandle(backend->outputRead);
         backend->outputEof.store(true, std::memory_order_release);
+        recordWindowsStage(backend, QStringLiteral("output-pump:done eof=1"));
     });
+    recordWindowsStage(backend, QStringLiteral("pumps-created"));
     if (m_cancelledGeneration.load(std::memory_order_acquire) == generation)
         beginClose();
-    else
+    else {
+        recordWindowsStage(backend, QStringLiteral("session-state:Connected"));
         setState(QStringLiteral("Connected"));
+    }
 #else
     Q_UNUSED(rows);
     Q_UNUSED(columns);
@@ -820,6 +881,7 @@ void LocalShellWorker::beginClose(const QString &reason)
             backend->txDiscarded += backend->tx.size();
             backend->tx.clear();
         }
+        recordWindowsStage(backend, QStringLiteral("close-requested reason=%1").arg(reason));
         backend->stopInput.store(true, std::memory_order_release);
         backend->cv.notify_all();
         setState(QStringLiteral("Closing"));
@@ -1016,6 +1078,9 @@ void LocalShellWorker::processWindowsIo()
         DWORD exitCode = STILL_ACTIVE;
         if (GetExitCodeProcess(backend->process, &exitCode))
             backend->processExitCode.store(exitCode, std::memory_order_release);
+        if (!backend->processExitStageRecorded.exchange(true, std::memory_order_acq_rel))
+            recordWindowsStage(backend,
+                QStringLiteral("shell-process:signaled exit=%1").arg(exitCode));
     }
 
     if (!m_closing && backend->processExited.load(std::memory_order_acquire)) {

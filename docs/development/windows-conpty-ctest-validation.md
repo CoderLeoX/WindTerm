@@ -5,11 +5,15 @@ The ConPTY integration target and
 Windows workflow uses a native GitHub-hosted Windows runner. Linux
 configure/build/CTest validates the platform-independent build but does not
 compile this Windows-only source or execute ConPTY. Run #11 on base `5b117d4`
-used Windows Server 2022/MSVC and compiled the application and test targets.
-CTest passed 6/8; `session-catalog-vectors` and
-`windows-local-shell-conpty-integration` failed. Candidate `e46db3d` contains
-catalog and ConPTY test/diagnostic changes, but has not yet received a native
-Windows rerun and is not recorded as accepted.
+used Windows Server 2022/MSVC and compiled the application and test targets;
+CTest passed 6/8. Run #12 on `cd66daf` compiled and passed 7/8; only
+`windows-local-shell-conpty-integration` failed. Both shells exited with code
+0 before a prompt or test input, after emitting only initial ConPTY
+initialization output. Candidate changes in the current local repair worktree
+close parent ConPTY-side pipe endpoints after `CreateProcessW` and before
+`ResumeThread`, make all pipe handles non-inheritable, and add per-stage
+start/done diagnostics. They have not yet received a native rerun and are not
+recorded as a root-cause fix.
 
 ## Target and coverage
 
@@ -29,7 +33,10 @@ The test drives the public session API and covers:
   close/drain. A setup-complete output marker gates the cwd/TERM probe instead
   of relying on a fixed delay.
 - Bounded waits for startup, command output, close/drain, and process exit;
-  state transitions, shell errors, and captured output are printed on failure.
+  state transitions, captured output, pipe/process diagnostics, close trigger,
+  and bounded startup stage markers are printed on failure. Initial prompt
+  waiting returns early if the session leaves Connected; startup stage markers
+  include elapsed milliseconds and also print on Connected-state timeout.
   `pwsh` may be skipped on a local machine where it is absent, but its absence
   fails on GitHub-hosted CI. The 120-second outer timeout covers the serial
   worst case across these individually bounded waits.
@@ -46,9 +53,9 @@ that needs deterministic pump ordering would require a test-only barrier or an
 injectable backend seam.
 
 The Windows workflow expects this eighth target and runs the full CTest suite.
-The run #11 result above is partial evidence only; the updated candidate still
-needs a full native Windows build/CTest rerun. Linux cannot provide MSVC/Windows
-SDK compilation or ConPTY runtime evidence.
+Runs #11 and #12 are partial evidence only; the updated candidate still needs a
+full native Windows build/CTest rerun. Linux cannot provide MSVC/Windows SDK
+compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 

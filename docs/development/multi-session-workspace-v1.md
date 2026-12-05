@@ -109,10 +109,12 @@ tab/app prompt close, retirement cleanup, asynchronous worker stop, and the
 cancelled-browser reconnect callback. It does not instantiate the complete
 MainWindow or validate real server replies or desktop prompt presentation.
 Linux CMake/CTest evidence must be recorded separately from GUI and peer
-acceptance. Windows run #11 on base `5b117d4` compiled all application and test
-targets on Server 2022/MSVC but passed only 6/8 CTest; catalog and ConPTY tests
-failed. Candidate `e46db3d` includes targeted fixes and awaits a native rerun.
-After that rerun, desktop acceptance remains necessary, especially multiple
+acceptance. Windows run #12 on base `cd66daf` compiled all application and test
+targets on Server 2022/MSVC and passed 7/8 CTest; only the ConPTY integration
+failed, with pwsh and cmd exiting before prompt/input. The current local
+candidate changes parent ConPTY endpoint closure timing and adds elapsed stage
+diagnostics; cause remains unconfirmed pending a native rerun. After that
+rerun, desktop acceptance remains necessary, especially multiple
 ConPTY tabs, Job cleanup, prompt ownership, tab close, and application
 Stay/close. macOS remains in the source compatibility scope but has no native
 test host in the current environment.
