@@ -138,11 +138,15 @@ cmake --build /tmp/serial-session-build --parallel 2
 ctest --test-dir /tmp/serial-session-build --output-on-failure
 ```
 
-Linux source build and project vectors are the only platform evidence currently
-available. Windows still requires native SDK compilation and runtime acceptance
-for suspended creation, Job assignment failure, ConPTY pipes, resize, closing
-generation tail drain, old/new Windows close behavior, elevation warning, and
-process-tree cleanup. macOS still requires native configure/build, shell
+Linux source build and project vectors pass. Windows run #11 on base `5b117d4`
+used Windows Server 2022/MSVC and compiled the application and test targets;
+CTest passed 6/8, with `windows-local-shell-conpty-integration` failing because
+command markers did not arrive. Candidate `e46db3d` adds an initial-prompt
+readiness gate and byte/pipe/process diagnostics, but has not yet been rerun on
+Windows; it is not evidence that the runtime issue is fixed. Windows still
+requires native runtime acceptance for suspended creation, Job assignment
+failure, ConPTY pipes, resize, closing generation tail drain, old/new Windows
+close behavior, elevation warning, and process-tree cleanup. macOS still requires native configure/build, shell
 discovery, `forkpty`/libutil linkage, resize, signals, close drain, and supported
 shell testing. The Windows administrator-shell/elevation workflow is not in
 v1. No WindTerm sample was run.

@@ -120,6 +120,12 @@ unavailable, with no substitution, then reattach it and confirm matching by
 port name. No real serial, SSH, TCP, or Telnet peer is required for the catalog
 UI checks.
 
-Only Linux build and automated vectors have been verified on this host. Windows
-ACL behavior and Windows/macOS builds require native validation. No claim is
-made about WindTerm profile storage or runtime behavior.
+Linux build and automated vectors pass. Windows run #11 on base `5b117d4` used
+Windows Server 2022/MSVC and compiled the app and test targets, but CTest passed
+6/8; `session-catalog-vectors` failed the v1 migration and Qt group/other
+permission assertions. Candidate `e46db3d` closes the source file before the
+same-path atomic migration and replaces the Windows permission proxy with a
+native DACL assertion, but these changes still need a Windows rerun. Windows
+ACL behavior is therefore not yet accepted; macOS build and runtime validation
+are also pending. No claim is made about WindTerm profile storage or runtime
+behavior.

@@ -109,9 +109,12 @@ tab/app prompt close, retirement cleanup, asynchronous worker stop, and the
 cancelled-browser reconnect callback. It does not instantiate the complete
 MainWindow or validate real server replies or desktop prompt presentation.
 Linux CMake/CTest evidence must be recorded separately from GUI and peer
-acceptance. Windows native build/CTest and desktop acceptance are the next
-platform priority, especially multiple ConPTY tabs, Job cleanup, prompt
-ownership, tab close, and application Stay/close. macOS remains in the source
-compatibility scope but has no native test host in the current environment.
+acceptance. Windows run #11 on base `5b117d4` compiled all application and test
+targets on Server 2022/MSVC but passed only 6/8 CTest; catalog and ConPTY tests
+failed. Candidate `e46db3d` includes targeted fixes and awaits a native rerun.
+After that rerun, desktop acceptance remains necessary, especially multiple
+ConPTY tabs, Job cleanup, prompt ownership, tab close, and application
+Stay/close. macOS remains in the source compatibility scope but has no native
+test host in the current environment.
 No real SSH/SFTP peer, serial hardware, or multi-window GUI result follows from
 these policy vectors or a Linux build.

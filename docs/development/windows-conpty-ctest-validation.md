@@ -4,8 +4,12 @@ The ConPTY integration target and
 `app/tests/WindowsLocalShellIntegrationTests.cpp` are in the project. The
 Windows workflow uses a native GitHub-hosted Windows runner. Linux
 configure/build/CTest validates the platform-independent build but does not
-compile this Windows-only source or execute ConPTY. Native Windows build and
-CTest results are still pending.
+compile this Windows-only source or execute ConPTY. Run #11 on base `5b117d4`
+used Windows Server 2022/MSVC and compiled the application and test targets.
+CTest passed 6/8; `session-catalog-vectors` and
+`windows-local-shell-conpty-integration` failed. Candidate `e46db3d` contains
+catalog and ConPTY test/diagnostic changes, but has not yet received a native
+Windows rerun and is not recorded as accepted.
 
 ## Target and coverage
 
@@ -42,8 +46,9 @@ that needs deterministic pump ordering would require a test-only barrier or an
 injectable backend seam.
 
 The Windows workflow expects this eighth target and runs the full CTest suite.
-The new test and workflow have not yet passed on native Windows; Linux cannot
-provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
+The run #11 result above is partial evidence only; the updated candidate still
+needs a full native Windows build/CTest rerun. Linux cannot provide MSVC/Windows
+SDK compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 
