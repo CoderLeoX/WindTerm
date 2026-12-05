@@ -37,7 +37,8 @@ The test drives the public session API and covers:
   and bounded startup stage markers are printed on failure. Initial prompt
   waiting returns early if the session leaves Connected. On initial prompt
   failure, the test requests close and prints its final captured bytes only
-  after the close/drain wait, labelled complete or incomplete. Startup stage
+  after the close/drain wait, labelled `drain-complete` or `drain-incomplete`;
+  this label describes queue/state completion, not lossless capture. Startup stage
   markers include elapsed milliseconds and print on Connected-state timeout.
   `pwsh` may be skipped on a local machine where it is absent, but its absence
   fails on GitHub-hosted CI. The 120-second outer timeout covers the serial

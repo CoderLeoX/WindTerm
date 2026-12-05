@@ -103,7 +103,7 @@ void printPromptFailureCapture(const char *shell, const QByteArray &captured,
                                bool closeDrainComplete, const QString &diagnostics)
 {
     std::cerr << shell << " final prompt-failure capture after close/drain wait ("
-              << (closeDrainComplete ? "complete" : "incomplete") << "): "
+              << (closeDrainComplete ? "drain-complete" : "drain-incomplete") << "): "
               << captured.size() << " bytes:\n";
     std::cerr.write(captured.constData(), captured.size());
     std::cerr << "\nFinal ConPTY diagnostics: "
