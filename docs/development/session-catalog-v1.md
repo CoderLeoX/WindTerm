@@ -41,9 +41,12 @@ read-only if a catalog already exists. If a catalog is absent while another
 process owns the lock, startup fails closed. Linux/macOS use owner-only directory
 and file permissions and verify the resulting permissions. Windows creates and
 verifies a protected DACL granting access only to the current user, with child
-inheritance on the catalog directory. Native permission verification has only
-been exercised on the current Linux host; Windows and macOS still need native
-acceptance.
+inheritance on the catalog directory. The Windows ACL set/verify path ran during
+catalog directory/file creation and commit in run #11, but the catalog vector
+failed overall on that base revision, including its non-portable Qt permission
+assertions. This is partial execution evidence, not accepted Windows permission
+verification. The candidate's native DACL assertions still need a passing
+Windows rerun; macOS also needs native acceptance.
 
 Schema-v1 migration reads and validates the original bytes, closes the source
 `QFile`, then writes schema v2 through `QSaveFile` to the same path. The exact
