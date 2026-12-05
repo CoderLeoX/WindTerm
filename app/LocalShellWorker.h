@@ -72,7 +72,8 @@ private:
     qint64 m_shellSessionId = -1;
     qint64 m_initialProcessGroup = -1;
     qint64 m_foregroundProcessGroup = -1;
-    std::atomic<qint64> m_rxDroppedTotal{0};
+    std::shared_ptr<std::atomic<qint64>> m_rxDroppedTotal
+        = std::make_shared<std::atomic<qint64>>(0);
     qint64 m_txDiscarded = 0;
     qint64 m_closeElapsedMs = 0;
     bool m_execConfirmed = false;

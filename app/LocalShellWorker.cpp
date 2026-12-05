@@ -137,6 +137,8 @@ bool validNativeHandle(HANDLE handle)
 #ifdef Q_OS_WIN
 struct LocalShellWorker::WindowsBackend {
     quint64 generation = 0;
+    // Detached pumps retain this shared counter without dereferencing the worker.
+    std::shared_ptr<std::atomic<qint64>> rxDroppedTotal;
     std::mutex mutex;
     std::condition_variable cv;
     QByteArray rx;
@@ -246,7 +248,7 @@ int LocalShellWorker::bufferedReceiveBytes() const
 
 qint64 LocalShellWorker::receivedBytesDropped() const
 {
-    return m_rxDroppedTotal.load(std::memory_order_relaxed);
+    return m_rxDroppedTotal->load(std::memory_order_relaxed);
 }
 
 qint64 LocalShellWorker::txBytesDiscarded() const
@@ -322,12 +324,13 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     m_failurePending = false;
     m_failureMessage.clear();
 #ifdef Q_OS_WIN
-    auto backend = std::make_shared<WindowsBackend>();
-    backend->generation = generation;
+    auto newBackend = std::make_shared<WindowsBackend>();
+    newBackend->generation = generation;
+    newBackend->rxDroppedTotal = m_rxDroppedTotal;
     // Never reset and reuse a backend: detached close/pump/reaper work from an
     // older generation retains only its captured object and cannot mutate this
     // generation's completion flags or queues.
-    m_windows.store(backend);
+    m_windows.store(newBackend);
 #endif
     {
         QMutexLocker lock(&m_bufferMutex);
@@ -438,6 +441,11 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         return;
     }
 
+    const auto backend = m_windows.load();
+    if (!backend) {
+        retire(true, QStringLiteral("Could not allocate Windows shell backend state."));
+        return;
+    }
     SECURITY_ATTRIBUTES inheritable{};
     inheritable.nLength = sizeof(inheritable);
     inheritable.bInheritHandle = TRUE;
@@ -614,7 +622,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         closeNativeHandle(backend->inputWrite);
         backend->inputDone.store(true, std::memory_order_release);
     });
-    backend->outputPump = std::thread([backend, this] {
+    backend->outputPump = std::thread([backend] {
         char buffer[16 * 1024];
         for (;;) {
             DWORD count = 0;
@@ -629,14 +637,14 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
             std::lock_guard<std::mutex> lock(backend->mutex);
             if (backend->rxSealed) {
                 backend->rxDropped += count;
-                m_rxDroppedTotal.fetch_add(count, std::memory_order_relaxed);
+                backend->rxDroppedTotal->fetch_add(count, std::memory_order_relaxed);
                 continue;
             }
             const qsizetype keep = qMin<qsizetype>(count, MaxRxBytes - backend->rx.size());
             if (keep > 0) backend->rx.append(buffer, static_cast<int>(keep));
             backend->rxDropped += count - keep;
             if (keep < count)
-                m_rxDroppedTotal.fetch_add(count - keep, std::memory_order_relaxed);
+                backend->rxDroppedTotal->fetch_add(count - keep, std::memory_order_relaxed);
         }
         closeNativeHandle(backend->outputRead);
         backend->outputEof.store(true, std::memory_order_release);
@@ -980,7 +988,7 @@ void LocalShellWorker::appendReceived(const char *data, int size)
 {
     QMutexLocker lock(&m_bufferMutex);
     if (m_rxSealed) {
-        m_rxDroppedTotal.fetch_add(size, std::memory_order_relaxed);
+        m_rxDroppedTotal->fetch_add(size, std::memory_order_relaxed);
         m_incompleteRx = true;
         return;
     }
@@ -988,7 +996,7 @@ void LocalShellWorker::appendReceived(const char *data, int size)
     if (keep > 0)
         m_rx.append(data, static_cast<int>(keep));
     if (keep < size) {
-        m_rxDroppedTotal.fetch_add(size - keep, std::memory_order_relaxed);
+        m_rxDroppedTotal->fetch_add(size - keep, std::memory_order_relaxed);
         m_incompleteRx = true;
     }
 }

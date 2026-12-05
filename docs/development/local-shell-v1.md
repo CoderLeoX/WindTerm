@@ -106,6 +106,8 @@ hold a local snapshot; pumps, detached close calls, and shutdown reapers retain
 only the backend they captured. A retry never resets or reuses the prior
 generation's completion flags or queues, so a late `ClosePseudoConsole`
 completion cannot mark a newer session closed.
+The Windows output pump updates the cumulative RX-drop count through a shared
+atomic retained by its backend; it never dereferences the worker after detach.
 The TX enqueue path checks the captured backend's immutable generation while
 holding its queue mutex, then checks the shared generation/open gate before
 appending. Generation handoff closes that gate under the old queue mutex before
