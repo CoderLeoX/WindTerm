@@ -140,26 +140,79 @@ jobs:
               throw 'libssh archive hash differs from the recorded upstream 0.12.2 archive hash.'
             }
             $libsshSourceRoot = Join-Path $env:DEPENDENCY_ROOT 'libssh-src'
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=libssh-source-directory-create UTC=$([DateTime]::UtcNow.ToString('o'))"
             New-Item -ItemType Directory -Force -Path $libsshSourceRoot | Out-Null
+            $stepTimer.Stop()
+            "STEP_DONE=libssh-source-directory-create elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=libssh-source-extract UTC=$([DateTime]::UtcNow.ToString('o'))"
             tar -xf $libsshArchive -C $libsshSourceRoot
+            $tarExitCode = $LASTEXITCODE
+            $stepTimer.Stop()
+            "STEP_DONE=libssh-source-extract exit_code=$tarExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+            if ($tarExitCode -ne 0) { throw 'Extracting the libssh source archive failed.' }
             $libsshSource = Join-Path $libsshSourceRoot "libssh-$libsshVersion"
+
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=libssh-source-layout-check UTC=$([DateTime]::UtcNow.ToString('o'))"
+            $libsshCmakeFile = Join-Path $libsshSource 'CMakeLists.txt'
+            if (-not (Test-Path -LiteralPath $libsshCmakeFile -PathType Leaf)) {
+              throw "Extracted libssh source is missing CMakeLists.txt: $libsshCmakeFile"
+            }
             $workspaceRoot = [IO.Path]::GetFullPath((Resolve-Path $env:GITHUB_WORKSPACE).Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
             $libsshSourcePath = [IO.Path]::GetFullPath((Resolve-Path $libsshSource).Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
             if ($libsshSourcePath.StartsWith($workspaceRoot, [StringComparison]::OrdinalIgnoreCase) -or
                 $workspaceRoot.StartsWith($libsshSourcePath, [StringComparison]::OrdinalIgnoreCase)) {
               throw 'Refusing to apply the patch because the libssh source and WindTerm workspace are not separate trees.'
             }
-            $forkSrcStatusBefore = (@(& git -C $workspaceRoot status --porcelain -- src) -join "`n")
+            $stepTimer.Stop()
+            "STEP_DONE=libssh-source-layout-check elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=fork-src-status-before UTC=$([DateTime]::UtcNow.ToString('o'))"
+            $forkSrcStatusBeforeLines = @(& git -C $workspaceRoot status --porcelain -- src)
+            $gitStatusExitCode = $LASTEXITCODE
+            $stepTimer.Stop()
+            "STEP_DONE=fork-src-status-before exit_code=$gitStatusExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+            if ($gitStatusExitCode -ne 0) { throw 'Reading the WindTerm fork src/ status before patching failed.' }
+            $forkSrcStatusBefore = ($forkSrcStatusBeforeLines -join "`n")
+
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=libssh-patch-check UTC=$([DateTime]::UtcNow.ToString('o'))"
             Push-Location $libsshSource
             try {
               git apply --check --unidiff-zero (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch')
-              if ($LASTEXITCODE -ne 0) { throw 'Patch check failed in the extracted libssh source directory.' }
+              $patchCheckExitCode = $LASTEXITCODE
+              $stepTimer.Stop()
+              "STEP_DONE=libssh-patch-check exit_code=$patchCheckExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+              if ($patchCheckExitCode -ne 0) { throw "Patch check failed in the extracted libssh source directory (exit $patchCheckExitCode)." }
+
+              $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+              "STEP_START=libssh-patch-apply UTC=$([DateTime]::UtcNow.ToString('o'))"
               git apply --unidiff-zero (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch')
-              if ($LASTEXITCODE -ne 0) { throw 'Applying the repository libssh patch failed.' }
+              $patchApplyExitCode = $LASTEXITCODE
+              $stepTimer.Stop()
+              "STEP_DONE=libssh-patch-apply exit_code=$patchApplyExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+              if ($patchApplyExitCode -ne 0) { throw 'Applying the repository libssh patch failed.' }
             } finally { Pop-Location }
-            $forkSrcStatusAfter = (@(& git -C $workspaceRoot status --porcelain -- src) -join "`n")
+
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=fork-src-status-after UTC=$([DateTime]::UtcNow.ToString('o'))"
+            $forkSrcStatusAfterLines = @(& git -C $workspaceRoot status --porcelain -- src)
+            $gitStatusExitCode = $LASTEXITCODE
+            $stepTimer.Stop()
+            "STEP_DONE=fork-src-status-after exit_code=$gitStatusExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
+            if ($gitStatusExitCode -ne 0) { throw 'Reading the WindTerm fork src/ status after patching failed.' }
+            $forkSrcStatusAfter = ($forkSrcStatusAfterLines -join "`n")
             if ($forkSrcStatusAfter -ne $forkSrcStatusBefore) { throw 'libssh patch step changed the WindTerm fork src/ tree.' }
+
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            "STEP_START=libssh-patch-hash UTC=$([DateTime]::UtcNow.ToString('o'))"
             $patchHash = (Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'third_party/patches/libssh-0.12.2-sftp-bounds.patch') -Algorithm SHA256).Hash.ToLowerInvariant()
+            $stepTimer.Stop()
+            "STEP_DONE=libssh-patch-hash elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
             "LIBSSH_PATCH_SHA256=$patchHash"
             if ($patchHash -ne 'f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817') {
               throw 'The libssh patch hash differs from the value recorded in docs/development/third-party-notices.md.'
