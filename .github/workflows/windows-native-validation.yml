@@ -25,11 +25,6 @@ jobs:
   windows-native:
     runs-on: windows-2022
     timeout-minutes: 120
-    env:
-      QT_ROOT: ${{ runner.temp }}\Qt\5.15.2\msvc2019_64
-      DEPENDENCY_ROOT: ${{ runner.temp }}\deps
-      BUILD_ROOT: ${{ runner.temp }}\windterm-build
-      LOG_ROOT: ${{ runner.temp }}\windterm-logs
 
     steps:
       - name: Checkout source
@@ -39,6 +34,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:QT_ROOT = Join-Path $env:RUNNER_TEMP 'Qt\5.15.2\msvc2019_64'
+          $env:DEPENDENCY_ROOT = Join-Path $env:RUNNER_TEMP 'deps'
+          $env:BUILD_ROOT = Join-Path $env:RUNNER_TEMP 'windterm-build'
+          $env:LOG_ROOT = Join-Path $env:RUNNER_TEMP 'windterm-logs'
           New-Item -ItemType Directory -Force -Path $env:DEPENDENCY_ROOT, $env:BUILD_ROOT, $env:LOG_ROOT | Out-Null
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Force
           $stage = 'Runner preflight'
