@@ -49,6 +49,15 @@ void TerminalWidget::finishInput()
     emit parserCountersChanged();
 }
 
+void TerminalWidget::resetSession()
+{
+    m_model.reset();
+    m_parser.reset();
+    m_pausedFrame = QImage{};
+    update();
+    emit parserCountersChanged();
+}
+
 void TerminalWidget::clearScreen()
 {
     m_model.clear();

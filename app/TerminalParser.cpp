@@ -4,12 +4,31 @@
 
 namespace {
 constexpr int MaxCsiBytes = 256;
+constexpr int MaxCsiParameters = 32;
+constexpr int MaxEscapeBytes = 32;
 constexpr int MaxStringPayloadBytes = 8 * 1024;
 }
 
 TerminalParser::TerminalParser(TerminalModel *model, SendCallback send)
     : m_model(model), m_send(std::move(send))
 {
+}
+
+void TerminalParser::reset()
+{
+    m_state = State::Ground;
+    m_stringKind = StringKind::Osc;
+    m_csiDiscard = false;
+    m_csiLength = 0;
+    m_csiParameterCount = 1;
+    m_csiBytes.clear();
+    m_escapeLength = 0;
+    m_stringDiscard = false;
+    m_pendingStringEsc = false;
+    m_stringPayloadBytes = 0;
+    m_utf8Pending.clear();
+    m_utf8Expected = 0;
+    m_counters = Counters{};
 }
 
 bool TerminalParser::isC0(uchar byte)
@@ -22,6 +41,11 @@ bool TerminalParser::isFinal(uchar byte)
     return byte >= 0x40 && byte <= 0x7e;
 }
 
+bool TerminalParser::isEscapeFinal(uchar byte)
+{
+    return byte >= 0x30 && byte <= 0x7e;
+}
+
 void TerminalParser::feed(const QByteArray &bytes)
 {
     for (const char raw : bytes) {
@@ -30,20 +54,9 @@ void TerminalParser::feed(const QByteArray &bytes)
         case State::Ground: processGroundByte(byte); break;
         case State::Escape: processEscapeByte(byte); break;
         case State::EscapeIntermediate:
-            if (byte == 0x18 || byte == 0x1a) {
-                ++m_counters.parserAbort;
-                m_state = State::Ground;
-            } else if (byte == 0x1b) {
-                ++m_counters.parserAbort;
-                m_state = State::Escape;
-            } else if (isC0(byte)) {
-                processC0(byte);
-            } else if (byte == 0x7f) {
-                ++m_counters.ignoredControl;
-            } else if (isFinal(byte)) {
-                m_state = State::Ground;
-            }
+            processEscapeByte(byte);
             break;
+        case State::EscapeDiscard: processEscapeDiscardByte(byte); break;
         case State::Csi: processCsiByte(byte); break;
         case State::String: processStringByte(byte); break;
         }
@@ -56,6 +69,7 @@ void TerminalParser::processGroundByte(uchar byte)
         flushIncompleteUtf8();
         if (byte == 0x1b) {
             m_state = State::Escape;
+            m_escapeLength = 1;
         } else if (byte == 0x18 || byte == 0x1a) {
             ++m_counters.ignoredControl;
         } else if (isC0(byte)) {
@@ -73,40 +87,73 @@ void TerminalParser::processEscapeByte(uchar byte)
     if (byte == 0x18 || byte == 0x1a) {
         ++m_counters.parserAbort;
         m_state = State::Ground;
+        m_escapeLength = 0;
         return;
     }
     if (byte == 0x1b) {
         ++m_counters.parserAbort;
         m_state = State::Escape;
+        m_escapeLength = 1;
         return;
     }
     if (isC0(byte)) {
         processC0(byte);
-        return;
-    }
-    if (byte == 0x7f) {
+    } else if (byte == 0x7f) {
         ++m_counters.ignoredControl;
+    }
+    ++m_escapeLength;
+    if (m_escapeLength > MaxEscapeBytes) {
+        ++m_counters.overlongEscape;
+        m_state = isEscapeFinal(byte) ? State::Ground : State::EscapeDiscard;
+        if (m_state == State::Ground)
+            m_escapeLength = 0;
         return;
     }
-    if (byte == '[') {
+    const bool intermediate = m_state == State::EscapeIntermediate;
+    if (!intermediate && byte == '[') {
         m_state = State::Csi;
         m_csiLength = 2; // ESC [ introducer is part of the 256-byte CSI limit.
+        m_csiParameterCount = 1;
         m_csiDiscard = false;
         m_csiBytes.clear();
+        m_escapeLength = 0;
         return;
     }
-    if (byte == ']') { startString(StringKind::Osc); return; }
-    if (byte == 'P') { startString(StringKind::Dcs); return; }
-    if (byte == 'X') { startString(StringKind::Sos); return; }
-    if (byte == '^') { startString(StringKind::Pm); return; }
-    if (byte == '_') { startString(StringKind::Apc); return; }
+    if (!intermediate && byte == ']') { startString(StringKind::Osc); m_escapeLength = 0; return; }
+    if (!intermediate && byte == 'P') { startString(StringKind::Dcs); m_escapeLength = 0; return; }
+    if (!intermediate && byte == 'X') { startString(StringKind::Sos); m_escapeLength = 0; return; }
+    if (!intermediate && byte == '^') { startString(StringKind::Pm); m_escapeLength = 0; return; }
+    if (!intermediate && byte == '_') { startString(StringKind::Apc); m_escapeLength = 0; return; }
     if (byte >= 0x20 && byte <= 0x2f) {
         m_state = State::EscapeIntermediate;
         return;
     }
-    if (byte >= 0x30 && byte <= 0x7e && m_model)
+    if (isEscapeFinal(byte) && !intermediate && m_model)
         m_model->executeEscape(byte);
-    m_state = State::Ground;
+    if (isEscapeFinal(byte)) {
+        m_state = State::Ground;
+        m_escapeLength = 0;
+    }
+}
+
+void TerminalParser::processEscapeDiscardByte(uchar byte)
+{
+    if (byte == 0x18 || byte == 0x1a) {
+        ++m_counters.parserAbort;
+        m_state = State::Ground;
+        m_escapeLength = 0;
+    } else if (byte == 0x1b) {
+        ++m_counters.parserAbort;
+        m_state = State::Escape;
+        m_escapeLength = 1;
+    } else if (isC0(byte)) {
+        processC0(byte);
+    } else if (byte == 0x7f) {
+        ++m_counters.ignoredControl;
+    } else if (isEscapeFinal(byte)) {
+        m_state = State::Ground;
+        m_escapeLength = 0;
+    }
 }
 
 void TerminalParser::processC0(uchar byte)
@@ -134,6 +181,7 @@ void TerminalParser::processCsiByte(uchar byte)
     if (byte == 0x1b) {
         ++m_counters.parserAbort;
         m_state = State::Escape;
+        m_escapeLength = 1;
         m_csiBytes.clear();
         m_csiDiscard = false;
         return;
@@ -164,11 +212,28 @@ void TerminalParser::processCsiByte(uchar byte)
         return;
     }
 
+    const bool addsParameter = byte == ';';
+    if (addsParameter && m_csiParameterCount >= MaxCsiParameters) {
+        ++m_counters.overlongCsiParameters;
+        m_csiDiscard = true;
+        m_csiBytes.clear();
+    } else if (addsParameter) {
+        ++m_csiParameterCount;
+    }
+
     ++m_csiLength;
     if (m_csiLength > MaxCsiBytes) {
         ++m_counters.overlongCsi;
         m_csiDiscard = true;
         m_csiBytes.clear();
+        if (isFinal(byte)) {
+            m_state = State::Ground;
+            m_csiDiscard = false;
+        }
+        return;
+    }
+
+    if (m_csiDiscard) {
         if (isFinal(byte)) {
             m_state = State::Ground;
             m_csiDiscard = false;
@@ -268,7 +333,16 @@ void TerminalParser::feedUtf8Byte(uchar byte)
         return;
     }
 
-    if ((byte & 0xc0) != 0x80) {
+    const uchar first = static_cast<uchar>(m_utf8Pending.at(0));
+    const bool continuation = (byte & 0xc0) == 0x80;
+    bool validSecond = true;
+    if (m_utf8Pending.size() == 1 && continuation) {
+        if (first == 0xe0) validSecond = byte >= 0xa0;
+        else if (first == 0xed) validSecond = byte <= 0x9f;
+        else if (first == 0xf0) validSecond = byte >= 0x90;
+        else if (first == 0xf4) validSecond = byte <= 0x8f;
+    }
+    if (!continuation || !validSecond) {
         flushIncompleteUtf8();
         feedUtf8Byte(byte);
         return;
@@ -277,22 +351,13 @@ void TerminalParser::feedUtf8Byte(uchar byte)
     if (m_utf8Pending.size() != m_utf8Expected)
         return;
 
-    const uchar first = static_cast<uchar>(m_utf8Pending.at(0));
     uint scalar = first & (m_utf8Expected == 2 ? 0x1f : m_utf8Expected == 3 ? 0x0f : 0x07);
     for (int i = 1; i < m_utf8Pending.size(); ++i)
         scalar = (scalar << 6) | (static_cast<uchar>(m_utf8Pending.at(i)) & 0x3f);
-    const bool invalid = (m_utf8Expected == 3 && first == 0xe0 && static_cast<uchar>(m_utf8Pending.at(1)) < 0xa0)
-        || (m_utf8Expected == 3 && first == 0xed && static_cast<uchar>(m_utf8Pending.at(1)) >= 0xa0)
-        || (m_utf8Expected == 4 && first == 0xf0 && static_cast<uchar>(m_utf8Pending.at(1)) < 0x90)
-        || (m_utf8Expected == 4 && first == 0xf4 && static_cast<uchar>(m_utf8Pending.at(1)) >= 0x90);
     m_utf8Pending.clear();
     m_utf8Expected = 0;
-    if (invalid || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) {
-        ++m_counters.invalidUtf8;
-        if (m_model) m_model->putScalar(0xfffd);
-    } else if (m_model) {
+    if (m_model)
         m_model->putScalar(scalar);
-    }
 }
 
 void TerminalParser::flushIncompleteUtf8()
@@ -334,17 +399,11 @@ void TerminalParser::sendDsr(const QByteArray &body, uchar finalByte)
 
 void TerminalParser::finishCsi()
 {
-    const QByteArray body = m_csiBytes.left(m_csiBytes.size() - 1);
     const uchar finalByte = static_cast<uchar>(m_csiBytes.back());
-    int parameterCount = 1;
-    for (const char byte : body)
-        if (byte == ';')
-            ++parameterCount;
-    if (parameterCount <= 32) {
-        sendDsr(body, finalByte);
-        if (m_model)
-            m_model->executeCsi(m_csiBytes);
-    }
+    const QByteArray body = m_csiBytes.left(m_csiBytes.size() - 1);
+    sendDsr(body, finalByte);
+    if (m_model)
+        m_model->executeCsi(m_csiBytes);
     m_csiBytes.clear();
     m_state = State::Ground;
 }
@@ -356,6 +415,9 @@ void TerminalParser::abortParser()
     m_state = State::Ground;
     m_csiBytes.clear();
     m_csiDiscard = false;
+    m_csiLength = 0;
+    m_csiParameterCount = 1;
+    m_escapeLength = 0;
     m_stringDiscard = false;
     m_pendingStringEsc = false;
     m_stringPayloadBytes = 0;

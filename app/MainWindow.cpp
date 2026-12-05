@@ -359,6 +359,7 @@ void MainWindow::selectTransport(int index)
         m_activeSession = &m_sshSession;
     else
         m_activeSession = &m_session;
+    m_terminal->resetSession();
     m_selectedTransport = selected;
     m_sessionState = m_activeSession->sessionState();
     statusBar()->showMessage(m_sessionState);
@@ -481,6 +482,7 @@ void MainWindow::connectOrDisconnect()
         m_activeSession->disconnectSession();
         return;
     }
+    m_terminal->resetSession();
     if (m_activeSession == &m_tcpSession) {
         m_tcpSession.connectToHost(m_host->text(), static_cast<quint16>(m_tcpPort->value()));
         return;
@@ -553,7 +555,7 @@ void MainWindow::updateCounters()
             .arg(telnet.overlongSubnegotiations).arg(telnet.malformedSubnegotiations)
             .arg(telnet.malformedCr).arg(telnet.nonNvtOctets).arg(telnet.refusedNegotiations);
     }
-    m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · log dropped: %5 B · TX outstanding: %6 / 1048576 B · invalid UTF-8: %7 · ignored controls: %8 · parser aborts: %9 · overlong CSI/strings: %10/%11 · combining marks dropped: %12")
+    m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · log dropped: %5 B · TX outstanding: %6 / 1048576 B · invalid UTF-8: %7 · ignored controls: %8 · parser aborts: %9 · overlong CSI/params/ESC/strings: %10/%11/%12/%13 · combining marks dropped: %14")
         .arg(m_sessionState)
         .arg(m_activeSession->bufferedReceiveBytes())
         .arg(m_activeSession->receivedBytesDropped())
@@ -564,6 +566,8 @@ void MainWindow::updateCounters()
         .arg(parser.ignoredControl)
         .arg(parser.parserAbort)
         .arg(parser.overlongCsi)
+        .arg(parser.overlongCsiParameters)
+        .arg(parser.overlongEscape)
         .arg(parser.overlongString)
         .arg(m_terminal->discardedCombiningMarks()) + transportCounters);
     m_payloadLog->setVisible(m_activeSession == &m_session);

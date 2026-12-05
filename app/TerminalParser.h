@@ -13,6 +13,8 @@ public:
         quint64 ignoredControl = 0;
         quint64 parserAbort = 0;
         quint64 overlongCsi = 0;
+        quint64 overlongCsiParameters = 0;
+        quint64 overlongEscape = 0;
         quint64 overlongString = 0;
     };
 
@@ -23,14 +25,16 @@ public:
     void setSendCallback(SendCallback send) { m_send = std::move(send); }
     void feed(const QByteArray &bytes);
     void finish();
+    void reset();
     const Counters &counters() const { return m_counters; }
 
 private:
-    enum class State { Ground, Escape, EscapeIntermediate, Csi, String };
+    enum class State { Ground, Escape, EscapeIntermediate, EscapeDiscard, Csi, String };
     enum class StringKind { Osc, Dcs, Sos, Pm, Apc };
 
     void processGroundByte(uchar byte);
     void processEscapeByte(uchar byte);
+    void processEscapeDiscardByte(uchar byte);
     void processCsiByte(uchar byte);
     void processStringByte(uchar byte);
     void processC0(uchar byte);
@@ -44,6 +48,7 @@ private:
     void sendDsr(const QByteArray &body, uchar finalByte);
     static bool isC0(uchar byte);
     static bool isFinal(uchar byte);
+    static bool isEscapeFinal(uchar byte);
 
     TerminalModel *m_model = nullptr;
     SendCallback m_send;
@@ -51,7 +56,9 @@ private:
     StringKind m_stringKind = StringKind::Osc;
     bool m_csiDiscard = false;
     int m_csiLength = 0;
+    int m_csiParameterCount = 1;
     QByteArray m_csiBytes;
+    int m_escapeLength = 0;
     bool m_stringDiscard = false;
     bool m_pendingStringEsc = false;
     quint64 m_stringPayloadBytes = 0;

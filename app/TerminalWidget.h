@@ -19,6 +19,7 @@ public:
     QSize sizeHint() const override;
     void feedBytes(const QByteArray &bytes);
     void finishInput();
+    void resetSession();
     void clearScreen();
     void setAutoScrollEnabled(bool enabled);
     int cellColumns() const { return m_columns; }

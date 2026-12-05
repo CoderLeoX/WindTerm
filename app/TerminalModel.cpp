@@ -1,8 +1,8 @@
 #include "TerminalModel.h"
+#include "Unicode13GeneralCategoryMark.h"
 #include "Unicode13EastAsianWidth.h"
 
 #include <QByteArray>
-#include <QChar>
 #include <QtGlobal>
 #include <algorithm>
 
@@ -91,6 +91,7 @@ void TerminalModel::reset()
     m_bracketedPaste = false;
     m_pendingWrap = false;
     m_rendition = TerminalRendition{};
+    m_discardedCombiningMarks = 0;
     m_tabStops.clear();
     for (int column = 8; column < m_columns; column += 8)
         m_tabStops.insert(column);
@@ -219,18 +220,20 @@ void TerminalModel::clear()
     for (int row = 0; row < m_rows; ++row)
         for (int column = 0; column < m_columns; ++column)
             clearCell(column, row);
-    m_main.cursorColumn = 0;
-    m_main.cursorRow = 0;
-    m_alternateScreen.cursorColumn = 0;
-    m_alternateScreen.cursorRow = 0;
+    screen().cursorColumn = 0;
+    screen().cursorRow = 0;
     m_pendingWrap = false;
 }
 
 bool TerminalModel::isCombining(uint scalar)
 {
-    const QChar::Category category = QChar::category(scalar);
-    return category == QChar::Mark_NonSpacing || category == QChar::Mark_SpacingCombining
-        || category == QChar::Mark_Enclosing;
+    const auto begin = Unicode13GeneralCategory::MarkRanges.begin();
+    const auto end = Unicode13GeneralCategory::MarkRanges.end();
+    const auto range = std::lower_bound(begin, end, scalar,
+        [](const Unicode13GeneralCategory::Range &candidate, uint value) {
+            return candidate.last < value;
+        });
+    return range != end && range->first <= scalar;
 }
 
 int TerminalModel::scalarWidth(uint scalar)
@@ -565,23 +568,38 @@ void TerminalModel::setRendition(const QVector<int> &parameters)
             if (i + 1 >= parameters.size()) { ++i; continue; }
             const int selector = p(i + 1);
             int required = selector == 5 ? 1 : selector == 2 ? 3 : 0;
-            if (required == 0) { i += 2; continue; }
-            bool valid = i + 1 + required < parameters.size();
-            for (int component = 0; component < required && valid; ++component)
-                valid = p(i + 2 + component) >= 0;
-            if (valid) {
-                TerminalColor color;
-                if (selector == 5) {
-                    color = indexedColor(qBound(0, p(i + 2), 255));
-                } else {
-                    color.kind = TerminalColor::Rgb;
-                    color.red = qBound(0, p(i + 2), 255);
-                    color.green = qBound(0, p(i + 3), 255);
-                    color.blue = qBound(0, p(i + 4), 255);
-                }
-                if (foreground) m_rendition.foreground = color;
-                else m_rendition.background = color;
+            if (selector < 0) {
+                // Keep an empty selector available to the normal SGR path (0/reset).
+                ++i;
+                continue;
             }
+            if (required == 0) { i += 2; continue; }
+
+            int componentIndex = i + 2;
+            int componentsRead = 0;
+            while (componentsRead < required && componentIndex < parameters.size()
+                   && p(componentIndex) >= 0) {
+                ++componentsRead;
+                ++componentIndex;
+            }
+            if (componentsRead != required) {
+                // Ignore this color group atomically. Reparse an empty/bad field as
+                // an independent SGR parameter so it and later values are retained.
+                i = componentIndex;
+                continue;
+            }
+
+            TerminalColor color;
+            if (selector == 5) {
+                color = indexedColor(qBound(0, p(i + 2), 255));
+            } else {
+                color.kind = TerminalColor::Rgb;
+                color.red = qBound(0, p(i + 2), 255);
+                color.green = qBound(0, p(i + 3), 255);
+                color.blue = qBound(0, p(i + 4), 255);
+            }
+            if (foreground) m_rendition.foreground = color;
+            else m_rendition.background = color;
             i += 2 + required;
             continue;
         }

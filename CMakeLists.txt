@@ -130,6 +130,7 @@ add_executable(serial-session
     app/TerminalParser.h
     app/TerminalWidget.cpp
     app/TerminalWidget.h
+    app/Unicode13GeneralCategoryMark.h
     app/Unicode13EastAsianWidth.h
 )
 
@@ -147,3 +148,18 @@ if(WIN32)
 endif()
 
 install(TARGETS serial-session RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(terminal-core-tests
+        app/tests/TerminalCoreTests.cpp
+        app/TerminalModel.cpp
+        app/TerminalModel.h
+        app/TerminalParser.cpp
+        app/TerminalParser.h
+        app/Unicode13GeneralCategoryMark.h
+        app/Unicode13EastAsianWidth.h
+    )
+    target_link_libraries(terminal-core-tests PRIVATE Qt5::Core)
+    add_test(NAME terminal-core-vectors COMMAND terminal-core-tests)
+endif()
