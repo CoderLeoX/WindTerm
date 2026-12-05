@@ -74,8 +74,12 @@ jobs:
 
             $stage = 'Qt install'
             $qtOutputRoot = Split-Path (Split-Path $env:QT_ROOT -Parent) -Parent
-            & $aqtExe install-qt --outputdir $qtOutputRoot windows desktop 5.15.2 win64_msvc2019_64 --modules qtserialport
-            if ($LASTEXITCODE -ne 0) { throw 'Qt base package install failed.' }
+            $qtArchives = (& $aqtExe list-qt windows desktop --archives 5.15.2 win64_msvc2019_64) -split '\s+'
+            if ($LASTEXITCODE -ne 0) { throw 'Listing Qt archives failed.' }
+            if ($qtArchives -notcontains 'qtserialport') { throw 'The official Qt archive list does not include qtserialport for the pinned MSVC kit.' }
+            "QT_ARCHIVES=$($qtArchives -join ',')"
+            & $aqtExe install-qt --outputdir $qtOutputRoot windows desktop 5.15.2 win64_msvc2019_64 --archives qtbase qtserialport
+            if ($LASTEXITCODE -ne 0) { throw 'Qt base and SerialPort archive installation failed.' }
             $qmake = Join-Path $env:QT_ROOT 'bin\qmake.exe'
             $qtVersion = (& $qmake -query QT_VERSION) -join ''
             if ($LASTEXITCODE -ne 0) { throw 'Could not query the installed Qt version with qmake.' }
