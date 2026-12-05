@@ -52,7 +52,8 @@ bool waitForOutput(LocalShellSession &session, QByteArray &captured,
         std::cerr << "Timed out after " << timeoutMs << "ms waiting for marker "
                   << marker.constData() << "; captured " << captured.size() << " bytes:\n";
         std::cerr.write(captured.constData(), captured.size());
-        std::cerr << '\n';
+        std::cerr << "\nConPTY diagnostics: "
+                  << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
     }
     return found;
 }
@@ -69,6 +70,44 @@ bool waitForState(LocalShellSession &session, const QString &state, int timeoutM
     }
     QCoreApplication::processEvents();
     return session.sessionState() == state;
+}
+
+bool waitForInitialPrompt(LocalShellSession &session, QByteArray &captured,
+                          const char *shell, int timeoutMs)
+{
+    if (waitForOutput(session, captured, ">", timeoutMs))
+        return true;
+    std::cerr << shell << " did not emit a shell prompt before input; session state: "
+              << session.sessionState().toLocal8Bit().constData()
+              << ", pending TX bytes: " << session.pendingWriteBytes()
+              << ", TX accepted by worker: " << session.txBytesAccepted()
+              << ", TX bytes written to ConPTY pipe: " << session.txBytesWritten()
+              << "; " << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
+    return false;
+}
+
+bool waitForInputPipeWrite(LocalShellSession &session, qint64 expectedTotal,
+                           const char *shell, int timeoutMs = 5000)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents();
+        if (session.txBytesAccepted() >= expectedTotal
+            && session.txBytesWritten() >= expectedTotal)
+            return true;
+        if (session.sessionState() != QStringLiteral("Connected"))
+            break;
+        QThread::msleep(5);
+    }
+    std::cerr << shell << " input-pipe write diagnostic: expected cumulative " << expectedTotal
+              << " bytes, worker accepted " << session.txBytesAccepted()
+              << ", WriteFile completed " << session.txBytesWritten() << ", pending "
+              << session.pendingWriteBytes() << ", discarded " << session.txBytesDiscarded()
+              << ", state " << session.sessionState().toLocal8Bit().constData()
+              << "; " << session.windowsDiagnostics().toLocal8Bit().constData() << '\n';
+    return session.txBytesAccepted() >= expectedTotal
+        && session.txBytesWritten() >= expectedTotal;
 }
 
 bool waitForClosedAndDrain(LocalShellSession &session, QByteArray &captured,
@@ -165,12 +204,22 @@ void testPowerShellCore(const QTemporaryDir &cwd)
         session.shutdown();
         return;
     }
+    if (!waitForInitialPrompt(session, output, "pwsh", 10000)) {
+        expect(false, "pwsh emits its initial prompt before commands are sent");
+        session.disconnectSession();
+        waitForClosedAndDrain(session, output, 15000);
+        session.shutdown();
+        return;
+    }
 
     const QByteArray cwdCommand =
         "Write-Output ('__WT_' + 'CWD__=' + (Get-Location).Path); "
         "Write-Output ('__WT_' + 'TERM__=' + $env:TERM); "
         "Write-Output ('__WT_' + 'PID__=' + $PID)\r";
     expect(session.sendBytes(cwdCommand) == cwdCommand.size(), "pwsh input is accepted");
+    const qint64 cwdTotal = cwdCommand.size();
+    expect(waitForInputPipeWrite(session, cwdTotal, "pwsh"),
+           "pwsh command bytes are written to the ConPTY input pipe");
     expect(waitForOutput(session, output, "__WT_PID__=", 5000),
            "pwsh returns cwd, TERM and PID output");
     QByteArray expectedCwd = QDir::toNativeSeparators(cwd.path()).toUtf8();
@@ -183,6 +232,9 @@ void testPowerShellCore(const QTemporaryDir &cwd)
         "Write-Output ('__WT_' + 'SIZE__=' + $Host.UI.RawUI.WindowSize.Width + ',' + "
         "$Host.UI.RawUI.WindowSize.Height)\r";
     expect(session.sendBytes(resizeCommand) == resizeCommand.size(), "pwsh resize probe is accepted");
+    const qint64 resizeTotal = cwdTotal + resizeCommand.size();
+    expect(waitForInputPipeWrite(session, resizeTotal, "pwsh"),
+           "pwsh resize probe bytes are written to the ConPTY input pipe");
     expect(waitForOutput(session, output, "__WT_SIZE__=", 5000),
            "pwsh returns a terminal size after resize");
     expect(output.contains("__WT_SIZE__=97,31"), "ConPTY resize reaches pwsh as 97x31");
@@ -192,6 +244,9 @@ void testPowerShellCore(const QTemporaryDir &cwd)
         "-ArgumentList @('/c','ping -t 127.0.0.1 > nul') -PassThru; "
         "Write-Output ('__WT_CHILD_' + 'PID__=' + $c.Id)\r";
     expect(session.sendBytes(childCommand) == childCommand.size(), "pwsh descendant command is accepted");
+    const qint64 childTotal = resizeTotal + childCommand.size();
+    expect(waitForInputPipeWrite(session, childTotal, "pwsh"),
+           "pwsh descendant command bytes are written to the ConPTY input pipe");
     expect(waitForOutput(session, output, "__WT_CHILD_PID__=", 5000),
            "pwsh reports a child process in its Job tree");
     const quint32 shellPid = parsePid(output, "__WT_PID__=");
@@ -206,6 +261,9 @@ void testPowerShellCore(const QTemporaryDir &cwd)
     const QByteArray tailCommand =
         "Write-Output ('__WT_CLOSE_' + 'TAIL__'); Start-Sleep -Seconds 60\r";
     expect(session.sendBytes(tailCommand) == tailCommand.size(), "pwsh close-tail command is accepted");
+    const qint64 tailTotal = childTotal + tailCommand.size();
+    expect(waitForInputPipeWrite(session, tailTotal, "pwsh"),
+           "pwsh close-tail bytes are written to the ConPTY input pipe");
     expect(waitForOutput(session, output, "__WT_CLOSE_TAIL__", 5000),
            "final output marker reaches the receive queue before close");
     session.disconnectSession();
@@ -229,16 +287,32 @@ void testCmd(const QTemporaryDir &cwd)
     expect(waitForState(session, QStringLiteral("Connected"), 5000),
            "cmd.exe reaches Connected within 5 seconds");
     if (session.isConnected()) {
+        if (!waitForInitialPrompt(session, output, "cmd.exe", 10000)) {
+            expect(false, "cmd.exe emits its initial prompt before commands are sent");
+            session.disconnectSession();
+            waitForClosedAndDrain(session, output, 15000);
+            session.shutdown();
+            return;
+        }
         const QByteArray variables =
             "set \"WTMARK=__WT_CMD_\" & set \"WTCWD=CWD__=\" & "
             "set \"WTTERM=TERM__=\" & set \"WTSETUP=SETUP_DONE\"\r";
         expect(session.sendBytes(variables) == variables.size(), "cmd.exe marker setup is accepted");
+        qint64 expectedWritten = variables.size();
+        expect(waitForInputPipeWrite(session, expectedWritten, "cmd.exe"),
+               "cmd.exe setup bytes are written to the ConPTY input pipe");
         const QByteArray setupProbe = "echo __WT_%WTSETUP%__\r";
         expect(session.sendBytes(setupProbe) == setupProbe.size(), "cmd.exe setup probe is accepted");
+        expectedWritten += setupProbe.size();
+        expect(waitForInputPipeWrite(session, expectedWritten, "cmd.exe"),
+               "cmd.exe setup probe bytes are written to the ConPTY input pipe");
         expect(waitForOutput(session, output, "__WT_SETUP_DONE__", 5000),
                "cmd.exe marker variables are set before cwd/TERM probes");
         const QByteArray command = "echo %WTMARK%%WTCWD%%CD% & echo %WTMARK%%WTTERM%%TERM%\r";
         expect(session.sendBytes(command) == command.size(), "cmd.exe input is accepted");
+        expectedWritten += command.size();
+        expect(waitForInputPipeWrite(session, expectedWritten, "cmd.exe"),
+               "cmd.exe probe bytes are written to the ConPTY input pipe");
         expect(waitForOutput(session, output, "__WT_CMD_TERM__=", 5000),
                "cmd.exe returns cwd and TERM output");
         const QByteArray cwdMarker = QByteArray("__WT_CMD_CWD__=")

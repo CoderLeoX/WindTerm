@@ -9,6 +9,15 @@
 #include <QSerialPort>
 #include <QUuid>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <vector>
+#endif
+
 #include <iostream>
 
 namespace {
@@ -21,6 +30,69 @@ void expect(bool condition, const char *label)
         std::cerr << "FAIL: " << label << '\n';
         ++failures;
     }
+}
+
+bool hasPrivateWindowsAcl(const QString &path, bool directory)
+{
+#ifdef Q_OS_WIN
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    DWORD tokenBytes = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &tokenBytes);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || tokenBytes == 0) {
+        CloseHandle(token);
+        return false;
+    }
+    std::vector<BYTE> tokenBuffer(tokenBytes);
+    const bool tokenRead = GetTokenInformation(token, TokenUser, tokenBuffer.data(),
+                                                tokenBytes, &tokenBytes) != 0;
+    CloseHandle(token);
+    if (!tokenRead)
+        return false;
+    const PSID userSid = reinterpret_cast<TOKEN_USER *>(tokenBuffer.data())->User.Sid;
+    auto *nativePath = const_cast<LPWSTR>(reinterpret_cast<LPCWSTR>(path.utf16()));
+    PSID ownerSid = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(nativePath, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &ownerSid, nullptr, nullptr, nullptr, &descriptor) != ERROR_SUCCESS || !descriptor) {
+        if (descriptor) LocalFree(descriptor);
+        return false;
+    }
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL acl = nullptr;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    bool valid = GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted)
+        && GetSecurityDescriptorControl(descriptor, &control, &revision)
+        && present && acl && !defaulted && revision == SECURITY_DESCRIPTOR_REVISION
+        && (control & SE_DACL_PROTECTED) && ownerSid && EqualSid(ownerSid, userSid)
+        && acl->AceCount == 1;
+    if (valid) {
+        void *acePointer = nullptr;
+        valid = GetAce(acl, 0, &acePointer) != 0;
+        if (valid) {
+            const auto *header = static_cast<ACE_HEADER *>(acePointer);
+            valid = header->AceType == ACCESS_ALLOWED_ACE_TYPE;
+            if (valid) {
+                const auto *allow = static_cast<ACCESS_ALLOWED_ACE *>(acePointer);
+                const PSID aceSid = const_cast<DWORD *>(&allow->SidStart);
+                const BYTE expectedFlags = directory
+                    ? (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) : NO_INHERITANCE;
+                valid = EqualSid(aceSid, userSid) && allow->Mask == FILE_ALL_ACCESS
+                    && header->AceFlags == expectedFlags;
+            }
+        }
+    }
+    LocalFree(descriptor);
+    return valid;
+#else
+    Q_UNUSED(path);
+    Q_UNUSED(directory);
+    return false;
+#endif
 }
 
 SessionProfile serialProfile(const QString &name = QStringLiteral("Serial A"))
@@ -231,7 +303,10 @@ void schemaV1MigrationPreservesBackupAndFailureBytes()
            "write legacy catalog fixture");
     oldFile.close();
     SessionCatalogStore migrated;
-    expect(migrated.open(successfulDirectory.path(), &error), "open migrates v1 catalog to v2");
+    const bool migrationOpened = migrated.open(successfulDirectory.path(), &error);
+    if (!migrationOpened)
+        std::cerr << "Migration open diagnostic: " << error.toLocal8Bit().constData() << '\n';
+    expect(migrationOpened, "open migrates v1 catalog to v2");
     expect(migrated.data().profiles.size() == 1 && migrated.data().profiles.first().id == old.id
                && migrated.data().selectedProfileId == old.id,
            "schema migration preserves profile identity and selected profile");
@@ -255,7 +330,13 @@ void schemaV1MigrationPreservesBackupAndFailureBytes()
            "write mismatched backup to force fail-closed migration");
     badBackup.close();
     SessionCatalogStore rejected;
-    expect(!rejected.open(failedDirectory.path(), &error),
+    const bool rejectedOpened = rejected.open(failedDirectory.path(), &error);
+    if (rejectedOpened)
+        std::cerr << "Unexpected successful fail-closed migration; error: "
+                  << error.toLocal8Bit().constData() << '\n';
+    else
+        std::cout << "Expected migration rejection diagnostic: " << error.toLocal8Bit().constData() << '\n';
+    expect(!rejectedOpened,
            "mismatched migration backup blocks catalog write");
     QFile retained(failedPath);
     expect(retained.open(QIODevice::ReadOnly) && retained.readAll() == v1,
@@ -271,17 +352,26 @@ void atomicStoreAndSingleWriter()
     QString error;
     expect(first.open(directory, &error) && first.isWritable() && !first.hasCatalogFile(),
            "first store opens empty catalog writable");
+#ifdef Q_OS_WIN
+    expect(hasPrivateWindowsAcl(directory, true), "catalog directory ACL grants access only to current user");
+#else
     const auto directoryPermissions = QFileInfo(directory).permissions();
     const auto forbiddenPermissions = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
         | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
     expect(!(directoryPermissions & forbiddenPermissions), "catalog directory has no group/other access");
+#endif
     SessionCatalogData initial;
     const SessionProfile original = serialProfile();
     initial.profiles.append(original);
     initial.selectedProfileId = original.id;
     expect(first.commit(initial, &error), "first atomic catalog commit");
+#ifdef Q_OS_WIN
+    expect(hasPrivateWindowsAcl(QDir(directory).filePath(QStringLiteral("profiles.json")), false),
+           "catalog file ACL grants access only to current user");
+#else
     expect(!(QFileInfo(QDir(directory).filePath(QStringLiteral("profiles.json"))).permissions()
              & forbiddenPermissions), "catalog file has no group/other access");
+#endif
 
     SessionCatalogStore second;
     expect(second.open(directory, &error) && !second.isWritable(), "second store becomes read-only");

@@ -144,6 +144,21 @@ qint64 LocalShellSession::txBytesDiscarded() const
     return m_worker ? m_worker->txBytesDiscarded() : 0;
 }
 
+qint64 LocalShellSession::txBytesWritten() const
+{
+    return m_worker ? m_worker->txBytesWritten() : 0;
+}
+
+qint64 LocalShellSession::txBytesAccepted() const
+{
+    return m_worker ? m_worker->txBytesAccepted() : 0;
+}
+
+QString LocalShellSession::windowsDiagnostics() const
+{
+    return m_worker ? m_worker->windowsDiagnostics() : QStringLiteral("worker unavailable");
+}
+
 qsizetype LocalShellSession::pendingWriteBytes() const
 {
     return m_worker ? m_worker->pendingWriteBytes() : 0;

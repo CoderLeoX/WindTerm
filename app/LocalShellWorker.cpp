@@ -147,6 +147,8 @@ struct LocalShellWorker::WindowsBackend {
     QByteArray tx;
     qint64 rxDropped = 0;
     qint64 txDiscarded = 0;
+    std::atomic<qint64> txAccepted{0};
+    std::atomic<qint64> txWritten{0};
     HANDLE inputWrite = INVALID_HANDLE_VALUE;
     HANDLE outputRead = INVALID_HANDLE_VALUE;
     HANDLE process = nullptr;
@@ -164,10 +166,13 @@ struct LocalShellWorker::WindowsBackend {
     std::atomic<bool> terminateSent{false};
     std::atomic<bool> inputFailed{false};
     std::atomic<bool> outputFailed{false};
+    std::atomic<DWORD> inputWriteError{ERROR_SUCCESS};
+    std::atomic<DWORD> processExitCode{STILL_ACTIVE};
     bool rxSealed = false;
     bool ioErrorReported = false;
     bool failedClose = false;
     bool complete = false;
+    QString closeTrigger;
     qint64 closeElapsedMs = 0;
 };
 #endif
@@ -202,6 +207,7 @@ bool LocalShellWorker::enqueueWrite(quint64 generation, const QByteArray &bytes)
         || bytes.size() > MaxTxBytes - backend->tx.size())
         return false;
     backend->tx.append(bytes);
+    backend->txAccepted.fetch_add(bytes.size(), std::memory_order_relaxed);
     backend->cv.notify_one();
     return true;
 #else
@@ -212,6 +218,48 @@ bool LocalShellWorker::enqueueWrite(quint64 generation, const QByteArray &bytes)
         return false;
     m_tx.append(bytes);
     return true;
+#endif
+}
+
+qint64 LocalShellWorker::txBytesWritten() const
+{
+#ifdef Q_OS_WIN
+    const auto backend = m_windows.load();
+    return backend ? backend->txWritten.load(std::memory_order_relaxed) : 0;
+#else
+    return 0;
+#endif
+}
+
+qint64 LocalShellWorker::txBytesAccepted() const
+{
+#ifdef Q_OS_WIN
+    const auto backend = m_windows.load();
+    return backend ? backend->txAccepted.load(std::memory_order_relaxed) : 0;
+#else
+    return 0;
+#endif
+}
+
+QString LocalShellWorker::windowsDiagnostics() const
+{
+#ifdef Q_OS_WIN
+    const auto backend = m_windows.load();
+    if (!backend)
+        return QStringLiteral("Windows backend unavailable");
+    std::lock_guard<std::mutex> lock(backend->mutex);
+    return QStringLiteral("trigger=%1; accepted=%2; WriteFile-completed=%3; pending=%4; discarded=%5; inputFailed=%6; outputFailed=%7; WriteFile-GetLastError=%8; child-exit-code=%9")
+        .arg(backend->closeTrigger)
+        .arg(backend->txAccepted.load(std::memory_order_relaxed))
+        .arg(backend->txWritten.load(std::memory_order_relaxed))
+        .arg(backend->tx.size())
+        .arg(backend->txDiscarded)
+        .arg(backend->inputFailed.load(std::memory_order_acquire) ? 1 : 0)
+        .arg(backend->outputFailed.load(std::memory_order_acquire) ? 1 : 0)
+        .arg(backend->inputWriteError.load(std::memory_order_acquire))
+        .arg(backend->processExitCode.load(std::memory_order_acquire));
+#else
+    return QStringLiteral("Windows diagnostics unavailable on this platform");
 #endif
 }
 
@@ -613,6 +661,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
             DWORD written = 0;
             if (!WriteFile(backend->inputWrite, batch.constData(),
                            static_cast<DWORD>(batch.size()), &written, nullptr)) {
+                backend->inputWriteError.store(GetLastError(), std::memory_order_release);
                 if (!backend->stopInput.load(std::memory_order_acquire))
                     backend->inputFailed.store(true, std::memory_order_release);
                 std::lock_guard<std::mutex> lock(backend->mutex);
@@ -621,6 +670,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
                 break;
             }
             if (written > 0) {
+                backend->txWritten.fetch_add(written, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(backend->mutex);
                 backend->tx.remove(0, static_cast<int>(written));
             }
@@ -750,10 +800,10 @@ void LocalShellWorker::disconnectSession(quint64 generation)
     Q_ASSERT(QThread::currentThread() == thread());
     if (generation == m_generation && m_state != QStringLiteral("Disconnected")
         && m_state != QStringLiteral("Error") && m_state != QStringLiteral("Cancelled"))
-        beginClose();
+        beginClose(QStringLiteral("explicit session disconnect"));
 }
 
-void LocalShellWorker::beginClose()
+void LocalShellWorker::beginClose(const QString &reason)
 {
     Q_ASSERT(QThread::currentThread() == thread());
     if (m_closing)
@@ -766,6 +816,7 @@ void LocalShellWorker::beginClose()
     if (backend) {
         {
             std::lock_guard<std::mutex> lock(backend->mutex);
+            backend->closeTrigger = reason;
             backend->txDiscarded += backend->tx.size();
             backend->tx.clear();
         }
@@ -785,6 +836,9 @@ void LocalShellWorker::beginClose()
         }
         return;
     }
+#endif
+#ifndef Q_OS_WIN
+    Q_UNUSED(reason);
 #endif
 #ifdef Q_OS_UNIX
     if (m_masterFd >= 0) {
@@ -938,9 +992,14 @@ void LocalShellWorker::processWindowsIo()
         && (backend->inputFailed.load(std::memory_order_acquire)
             || backend->outputFailed.load(std::memory_order_acquire))) {
         backend->ioErrorReported = true;
+        const DWORD writeError = backend->inputWriteError.load(std::memory_order_acquire);
         emit errorOccurred(m_generation,
-            QStringLiteral("Windows ConPTY input/output pipe failed; closing the local shell session."));
-        beginClose();
+            QStringLiteral("Windows ConPTY pipe failure (input WriteFile error %1; accepted %2 bytes, written %3 bytes, queued %4); closing the local shell session.")
+                .arg(writeError)
+                .arg(backend->txAccepted.load(std::memory_order_relaxed))
+                .arg(backend->txWritten.load(std::memory_order_relaxed))
+                .arg(pendingWriteBytes()));
+        beginClose(QStringLiteral("ConPTY input/output pipe failure"));
         return;
     }
     if (m_closing) {
@@ -952,12 +1011,22 @@ void LocalShellWorker::processWindowsIo()
         }
     }
     if (validNativeHandle(backend->process)
-        && WaitForSingleObject(backend->process, 0) == WAIT_OBJECT_0)
+        && WaitForSingleObject(backend->process, 0) == WAIT_OBJECT_0) {
         backend->processExited.store(true, std::memory_order_release);
+        DWORD exitCode = STILL_ACTIVE;
+        if (GetExitCodeProcess(backend->process, &exitCode))
+            backend->processExitCode.store(exitCode, std::memory_order_release);
+    }
 
     if (!m_closing && backend->processExited.load(std::memory_order_acquire)) {
         // Preserve output already in the ConPTY pipe before normal retirement.
-        beginClose();
+        emit errorOccurred(m_generation,
+            QStringLiteral("Windows shell exited before disconnect (exit code %1; input bytes accepted %2, written to ConPTY pipe %3, still queued %4).")
+                .arg(backend->processExitCode.load(std::memory_order_acquire))
+                .arg(backend->txAccepted.load(std::memory_order_relaxed))
+                .arg(backend->txWritten.load(std::memory_order_relaxed))
+                .arg(pendingWriteBytes()));
+        beginClose(QStringLiteral("shell process exited before requested disconnect"));
         return;
     }
 
@@ -1132,7 +1201,7 @@ void LocalShellWorker::shutdown()
             emit shutdownComplete();
             return;
         }
-        beginClose();
+        beginClose(QStringLiteral("worker shutdown"));
         m_shutdown = true;
         return;
     }

@@ -45,6 +45,14 @@ inheritance on the catalog directory. Native permission verification has only
 been exercised on the current Linux host; Windows and macOS still need native
 acceptance.
 
+Schema-v1 migration reads and validates the original bytes, closes the source
+`QFile`, then writes schema v2 through `QSaveFile` to the same path. The exact
+original bytes remain in the verified `.v1.bak` before replacement. The Windows
+catalog vector checks the protected DACL, owner SID, single current-user ACE,
+full access mask, and expected directory inheritance directly; Qt's
+`QFileInfo::permissions()` group/other bits are not used as a Windows ACL proxy.
+Migration failures print the specific open/read, ACL, backup, or commit error.
+
 ## Legacy settings migration
 
 Existing QSettings values are read but never rewritten or removed. On first

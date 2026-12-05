@@ -146,3 +146,10 @@ process-tree cleanup. macOS still requires native configure/build, shell
 discovery, `forkpty`/libutil linkage, resize, signals, close drain, and supported
 shell testing. The Windows administrator-shell/elevation workflow is not in
 v1. No WindTerm sample was run.
+
+The Windows ConPTY integration vector waits for the shell's initial prompt before
+sending command probes. If a probe fails, its log includes app-accepted bytes,
+worker-accepted bytes, bytes completed by `WriteFile`, queued/discarded bytes,
+the input write error code, child exit code, and close trigger. This distinguishes
+startup readiness, pipe delivery, and child exit; it does not substitute for a
+native Windows rerun.

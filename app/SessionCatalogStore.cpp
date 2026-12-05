@@ -159,9 +159,19 @@ bool SessionCatalogStore::open(const QString &directoryPath, QString *error)
         return false;
     }
     const QByteArray bytes = file.read(MaxCatalogBytes + 1);
+    const QFileDevice::FileError readError = file.error();
+    const QString readErrorText = file.errorString();
+    file.close();
     int schemaVersion = 0;
-    if (file.error() != QFileDevice::NoError || bytes.size() > MaxCatalogBytes
-        || !decode(bytes, &m_data, error, &schemaVersion))
+    if (readError != QFileDevice::NoError) {
+        if (error) *error = QStringLiteral("Could not read the profile catalog: %1").arg(readErrorText);
+        return false;
+    }
+    if (bytes.size() > MaxCatalogBytes) {
+        if (error) *error = QStringLiteral("Catalog file exceeds the 1 MiB limit.");
+        return false;
+    }
+    if (!decode(bytes, &m_data, error, &schemaVersion))
         return false;
     m_hasFile = true;
     m_open = true;
@@ -170,9 +180,22 @@ bool SessionCatalogStore::open(const QString &directoryPath, QString *error)
         QFile backup(backupPath);
         if (backup.exists()) {
             const QFileInfo backupInfo(backupPath);
-            if (!backupInfo.isFile() || backupInfo.isSymLink()
-                || !securePath(backupPath, false, error)
-                || !backup.open(QIODevice::ReadOnly) || backup.read(MaxCatalogBytes + 1) != bytes) {
+            if (!backupInfo.isFile() || backupInfo.isSymLink()) {
+                if (error) *error = QStringLiteral("Existing catalog migration backup is not a regular file; migration was stopped.");
+                close();
+                return false;
+            }
+            if (!securePath(backupPath, false, error)) {
+                close();
+                return false;
+            }
+            if (!backup.open(QIODevice::ReadOnly)) {
+                if (error) *error = QStringLiteral("Could not read the existing catalog migration backup: %1")
+                    .arg(backup.errorString());
+                close();
+                return false;
+            }
+            if (backup.read(MaxCatalogBytes + 1) != bytes) {
                 if (error) *error = QStringLiteral("Existing catalog migration backup does not match the original bytes; migration was stopped.");
                 close();
                 return false;

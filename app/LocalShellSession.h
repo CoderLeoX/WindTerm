@@ -25,8 +25,11 @@ public:
     int bufferedReceiveBytes() const override;
     qint64 receivedBytesDropped() const override;
     qint64 txBytesDiscarded() const override;
+    qint64 txBytesAccepted() const;
+    qint64 txBytesWritten() const;
     qint64 logBytesDropped() const override { return 0; }
     qsizetype pendingWriteBytes() const override;
+    QString windowsDiagnostics() const;
     void shutdown();
     void shutdownAsync() override;
     bool rxSealed() const override { return m_rxSealed; }

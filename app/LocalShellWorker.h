@@ -23,7 +23,10 @@ public:
     int bufferedReceiveBytes() const;
     qint64 receivedBytesDropped() const;
     qint64 txBytesDiscarded() const;
+    qint64 txBytesAccepted() const;
+    qint64 txBytesWritten() const;
     qsizetype pendingWriteBytes() const;
+    QString windowsDiagnostics() const;
 
 public slots:
     void initialize();
@@ -45,7 +48,7 @@ private slots:
 
 private:
     void setState(const QString &state);
-    void beginClose();
+    void beginClose(const QString &reason = QStringLiteral("unspecified"));
     void signalCloseTargets(int signalNumber);
     void retire(bool failed, const QString &message = {});
     void appendReceived(const char *data, int size);
