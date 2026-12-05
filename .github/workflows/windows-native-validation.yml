@@ -25,6 +25,10 @@ jobs:
   windows-native:
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      # The source archive expands to about 6.3 MiB; ten minutes leaves ample
+      # room for hosted-runner scanning. Repository variable can tune 300–1800s.
+      LIBSSH_EXTRACT_TIMEOUT_SECONDS: ${{ vars.LIBSSH_EXTRACT_TIMEOUT_SECONDS || '600' }}
 
     steps:
       - name: Checkout source
@@ -41,6 +45,98 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:DEPENDENCY_ROOT, $env:BUILD_ROOT, $env:LOG_ROOT | Out-Null
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Force
           $stage = 'Runner preflight'
+          function Invoke-Tracked7ZipStage {
+            param(
+              [Parameter(Mandatory = $true)][string]$Name,
+              [Parameter(Mandatory = $true)][string]$ExecutablePath,
+              [Parameter(Mandatory = $true)][string[]]$Arguments,
+              [int]$TimeoutSeconds
+            )
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $stdoutPath = Join-Path $env:LOG_ROOT "$Name.stdout.log"
+            $stderrPath = Join-Path $env:LOG_ROOT "$Name.stderr.log"
+            Write-Host "STEP_START=$Name UTC=$([DateTime]::UtcNow.ToString('o')) timeout_s=$TimeoutSeconds"
+
+            $process = [System.Diagnostics.Process]::new()
+            $stdoutTask = $null
+            $stderrTask = $null
+            $stdoutText = ''
+            $stderrText = ''
+            $started = $false
+            $timedOut = $false
+            $exitCode = 'not-started'
+            $primaryFailure = $null
+            $cleanupNotes = [System.Collections.Generic.List[string]]::new()
+            try {
+              $process.StartInfo.FileName = $ExecutablePath
+              $process.StartInfo.UseShellExecute = $false
+              $process.StartInfo.CreateNoWindow = $true
+              $process.StartInfo.RedirectStandardOutput = $true
+              $process.StartInfo.RedirectStandardError = $true
+              foreach ($argument in $Arguments) { [void]$process.StartInfo.ArgumentList.Add($argument) }
+              $started = $process.Start()
+              if (-not $started) { throw "Could not start 7-Zip stage '$Name'." }
+              $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+              $stderrTask = $process.StandardError.ReadToEndAsync()
+              while (-not $process.WaitForExit(15000)) {
+                $elapsedSeconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+                Write-Host "STEP_HEARTBEAT=$Name elapsed_s=$elapsedSeconds UTC=$([DateTime]::UtcNow.ToString('o'))"
+                if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds -and -not $process.HasExited) {
+                  $timedOut = $true
+                  try { $process.Kill($true) }
+                  catch { $cleanupNotes.Add("Initial timeout kill failed: $($_.Exception.Message)") }
+                  if ($process.WaitForExit(5000)) { $exitCode = $process.ExitCode }
+                  else {
+                    $exitCode = 'still-running'
+                    $cleanupNotes.Add('Process did not exit within five seconds after timeout kill.')
+                  }
+                  break
+                }
+              }
+              if (-not $timedOut) { $exitCode = $process.ExitCode }
+              if ($timedOut) { $primaryFailure = "7-Zip stage '$Name' exceeded $TimeoutSeconds seconds." }
+              elseif ($exitCode -ne 0) { $primaryFailure = "7-Zip stage '$Name' failed with exit code=$exitCode." }
+            }
+            catch { $primaryFailure = $_.Exception.Message }
+            finally {
+              if ($started) {
+                try {
+                  if (-not $process.HasExited) {
+                    try { $process.Kill($true) }
+                    catch { $cleanupNotes.Add("Cleanup kill failed: $($_.Exception.Message)") }
+                    if (-not $process.WaitForExit(2000)) { $cleanupNotes.Add('Process remained active at the end of bounded cleanup.') }
+                  }
+                  if ($process.HasExited) { $exitCode = $process.ExitCode }
+                } catch { $cleanupNotes.Add("Process-state cleanup failed: $($_.Exception.Message)") }
+              }
+              if ($null -ne $stdoutTask) {
+                try {
+                  if ($stdoutTask.Wait(1000)) { $stdoutText = $stdoutTask.GetAwaiter().GetResult() }
+                  else { $stdoutText = '[stdout capture still pending at cleanup deadline]' }
+                } catch { $stdoutText = "[stdout capture failed: $($_.Exception.Message)]" }
+              }
+              if ($null -ne $stderrTask) {
+                try {
+                  if ($stderrTask.Wait(1000)) { $stderrText = $stderrTask.GetAwaiter().GetResult() }
+                  else { $stderrText = '[stderr capture still pending at cleanup deadline]' }
+                } catch { $stderrText = "[stderr capture failed: $($_.Exception.Message)]" }
+              }
+              try { [IO.File]::WriteAllText($stdoutPath, $stdoutText) }
+              catch { $cleanupNotes.Add("Could not persist stdout log: $($_.Exception.Message)") }
+              try { [IO.File]::WriteAllText($stderrPath, $stderrText) }
+              catch { $cleanupNotes.Add("Could not persist stderr log: $($_.Exception.Message)") }
+              try { $process.Dispose() }
+              catch { $cleanupNotes.Add("Process handle cleanup failed: $($_.Exception.Message)") }
+            }
+            $watch.Stop()
+            Write-Host "STEP_DONE=$Name exit_code=$exitCode elapsed_ms=$($watch.ElapsedMilliseconds) timed_out=$timedOut UTC=$([DateTime]::UtcNow.ToString('o'))"
+            Write-Host "STEP_LOGS=$stdoutPath,$stderrPath"
+            foreach ($note in $cleanupNotes) { Write-Host "STEP_CLEANUP_NOTE=$Name $note" }
+            if ($primaryFailure) {
+              if ($cleanupNotes.Count -gt 0) { $primaryFailure += " Cleanup notes: $($cleanupNotes -join ' | ')" }
+              throw "$primaryFailure Process exit code=$exitCode. See STEP_LOGS artifacts."
+            }
+          }
           try {
             Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
             Get-CimInstance Win32_Processor | Select-Object -First 1 Name, Architecture
@@ -139,24 +235,38 @@ jobs:
             if ($libsshHash -ne '49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f') {
               throw 'libssh archive hash differs from the recorded upstream 0.12.2 archive hash.'
             }
+            $sevenZipCommand = Get-Command '7z.exe' -ErrorAction Stop
+            $sevenZipPath = $sevenZipCommand.Source
+            $sevenZipInfo = @(& $sevenZipPath i 2>&1)
+            $sevenZipInfoExitCode = $LASTEXITCODE
+            if ($sevenZipInfoExitCode -ne 0) { throw "Could not query 7-Zip at '$sevenZipPath' (exit $sevenZipInfoExitCode)." }
+            $sevenZipVersion = $sevenZipInfo | Where-Object { $_.ToString() -match '^7-Zip\s' } | Select-Object -First 1
+            if (-not $sevenZipVersion) { throw "Could not parse the 7-Zip version from '$sevenZipPath'." }
+            "SEVENZIP_PATH=$sevenZipPath"
+            "SEVENZIP_FILE_VERSION=$sevenZipVersion"
+            $libsshExtractTimeoutSeconds = 0
+            if (-not [int]::TryParse($env:LIBSSH_EXTRACT_TIMEOUT_SECONDS, [ref]$libsshExtractTimeoutSeconds) -or
+                $libsshExtractTimeoutSeconds -lt 300 -or $libsshExtractTimeoutSeconds -gt 1800) {
+              throw 'LIBSSH_EXTRACT_TIMEOUT_SECONDS must be an integer from 300 to 1800 seconds.'
+            }
+            "LIBSSH_EXTRACT_TIMEOUT_SECONDS=$libsshExtractTimeoutSeconds"
             $libsshSourceRoot = Join-Path $env:DEPENDENCY_ROOT 'libssh-src'
-            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
-            "STEP_START=libssh-source-directory-create UTC=$([DateTime]::UtcNow.ToString('o'))"
+            $libsshXzRoot = Join-Path $env:DEPENDENCY_ROOT 'libssh-xz'
+            Remove-Item -LiteralPath $libsshSourceRoot, $libsshXzRoot -Recurse -Force -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force -Path $libsshSourceRoot | Out-Null
-            $stepTimer.Stop()
-            "STEP_DONE=libssh-source-directory-create elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
-
-            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
-            "STEP_START=libssh-source-extract UTC=$([DateTime]::UtcNow.ToString('o'))"
-            tar -xf $libsshArchive -C $libsshSourceRoot
-            $tarExitCode = $LASTEXITCODE
-            $stepTimer.Stop()
-            "STEP_DONE=libssh-source-extract exit_code=$tarExitCode elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
-            if ($tarExitCode -ne 0) { throw 'Extracting the libssh source archive failed.' }
+            New-Item -ItemType Directory -Force -Path $libsshXzRoot | Out-Null
+            Invoke-Tracked7ZipStage -Name 'libssh-xz-decompress' -ExecutablePath $sevenZipPath `
+              -Arguments @('x', $libsshArchive, "-o$libsshXzRoot", '-y', '-bb1', '-bsp0') `
+              -TimeoutSeconds $libsshExtractTimeoutSeconds
+            $libsshTar = Join-Path $libsshXzRoot "libssh-$libsshVersion.tar"
+            if (-not (Test-Path -LiteralPath $libsshTar -PathType Leaf)) {
+              throw "7-Zip completed XZ decompression but did not create the expected tar archive: $libsshTar"
+            }
+            Invoke-Tracked7ZipStage -Name 'libssh-tar-extract' -ExecutablePath $sevenZipPath `
+              -Arguments @('x', $libsshTar, "-o$libsshSourceRoot", '-y', '-bb1', '-bsp0') `
+              -TimeoutSeconds $libsshExtractTimeoutSeconds
             $libsshSource = Join-Path $libsshSourceRoot "libssh-$libsshVersion"
 
-            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
-            "STEP_START=libssh-source-layout-check UTC=$([DateTime]::UtcNow.ToString('o'))"
             $libsshCmakeFile = Join-Path $libsshSource 'CMakeLists.txt'
             if (-not (Test-Path -LiteralPath $libsshCmakeFile -PathType Leaf)) {
               throw "Extracted libssh source is missing CMakeLists.txt: $libsshCmakeFile"
@@ -167,8 +277,6 @@ jobs:
                 $workspaceRoot.StartsWith($libsshSourcePath, [StringComparison]::OrdinalIgnoreCase)) {
               throw 'Refusing to apply the patch because the libssh source and WindTerm workspace are not separate trees.'
             }
-            $stepTimer.Stop()
-            "STEP_DONE=libssh-source-layout-check elapsed_ms=$($stepTimer.ElapsedMilliseconds) UTC=$([DateTime]::UtcNow.ToString('o'))"
 
             $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
             "STEP_START=fork-src-status-before UTC=$([DateTime]::UtcNow.ToString('o'))"
