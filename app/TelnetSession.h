@@ -24,6 +24,9 @@ public:
     qint64 txBytesDiscarded() const override;
     qint64 logBytesDropped() const override { return 0; }
     qsizetype pendingWriteBytes() const override;
+    bool rxSealed() const override;
+    bool incompleteRx() const override;
+    void shutdownAsync() override;
 
     bool setWindowSize(int columns, int rows);
     const TelnetCodec::Counters &telnetCounters() const { return m_codec.counters(); }
@@ -43,6 +46,9 @@ private:
     bool m_streamEnded = false;
     bool m_streamFinalized = true;
     bool m_protocolFailed = false;
+    bool m_shutdownRequested = false;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
     static constexpr qsizetype MaxTxBytes = 1024 * 1024;
     static constexpr qsizetype ControlReserveBytes = 4 * 1024;
 };

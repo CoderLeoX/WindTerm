@@ -40,6 +40,7 @@ public slots:
 signals:
     void stateChanged(quint64 requestId, const QString &state);
     void errorOccurred(quint64 requestId, const QString &message);
+    void rxSealed(quint64 requestId, bool incomplete);
 
 private slots:
     void readAvailable();
@@ -48,6 +49,7 @@ private slots:
 
 private:
     void closeWithState(quint64 requestId, const QString &state);
+    void sealReceive(quint64 requestId, bool incomplete = false);
     void beginTxGeneration(quint64 requestId);
     bool enableTxGeneration(quint64 requestId);
     void invalidateTxGeneration(quint64 requestId);
@@ -70,6 +72,8 @@ private:
     std::atomic<qint64> m_logBytesDropped{0};
     bool m_logging = false;
     bool m_shuttingDown = false;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
     bool m_opening = false;
     quint64 m_activeRequestId = 0;
     static constexpr int MaxRxBufferBytes = 1024 * 1024;

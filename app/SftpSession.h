@@ -42,6 +42,7 @@ public:
     void cancelOpening();
     void disconnectSession();
     void shutdown();
+    void shutdownAsync();
 
     quint64 requestId() const { return m_requestId; }
     QString sessionState() const { return m_state; }
@@ -67,9 +68,11 @@ signals:
     void transferFinished(quint64 requestId, quint64 operationId, bool success,
                           const QString &message, bool remoteTemporaryMayRemain);
     void errorOccurred(quint64 requestId, const QString &message);
+    void shutdownFinished();
 
 private:
     void setState(const QString &state);
+    bool ensureWorker();
 
     QThread m_ioThread;
     SftpWorker *m_worker = nullptr;
@@ -79,4 +82,5 @@ private:
     // Operation IDs are never reused across reconnects, so a stale atomic
     // cancellation marker cannot match the first listing of a new request.
     quint64 m_nextOperationId = 0;
+    bool m_shutdownRequested = false;
 };

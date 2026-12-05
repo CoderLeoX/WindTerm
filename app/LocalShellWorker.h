@@ -36,6 +36,8 @@ public slots:
 signals:
     void stateChanged(quint64 generation, const QString &state);
     void errorOccurred(quint64 generation, const QString &message);
+    void rxSealed(quint64 generation, bool incomplete);
+    void shutdownComplete();
 
 private slots:
     void processIo();
@@ -47,6 +49,7 @@ private:
     void signalCloseTargets(int signalNumber);
     void retire(bool failed, const QString &message = {});
     void appendReceived(const char *data, int size);
+    void sealReceive(bool incomplete);
 #ifdef Q_OS_WIN
     void processWindowsIo();
     struct WindowsBackend;
@@ -69,7 +72,7 @@ private:
     qint64 m_shellSessionId = -1;
     qint64 m_initialProcessGroup = -1;
     qint64 m_foregroundProcessGroup = -1;
-    qint64 m_rxDropped = 0;
+    std::atomic<qint64> m_rxDroppedTotal{0};
     qint64 m_txDiscarded = 0;
     qint64 m_closeElapsedMs = 0;
     bool m_execConfirmed = false;
@@ -77,6 +80,8 @@ private:
     bool m_ptyEof = false;
     bool m_closing = false;
     bool m_shutdown = false;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
     bool m_failurePending = false;
     QString m_failureMessage;
     static constexpr qsizetype MaxRxBytes = 1024 * 1024;

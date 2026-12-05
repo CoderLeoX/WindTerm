@@ -36,6 +36,9 @@ public:
     qint64 txBytesDiscarded() const override;
     qint64 logBytesDropped() const override { return 0; }
     qsizetype pendingWriteBytes() const override;
+    bool rxSealed() const override { return m_rxSealed; }
+    bool incompleteRx() const override { return m_incompleteRx; }
+    void shutdownAsync() override;
 
 signals:
     void progressChanged(const QString &phase);
@@ -45,6 +48,7 @@ signals:
 
 private:
     void setState(const QString &state);
+    bool ensureWorker();
 
     QThread m_ioThread;
     SshWorker *m_worker = nullptr;
@@ -52,4 +56,7 @@ private:
     quint64 m_requestId = 0;
     int m_columns = 80;
     int m_rows = 24;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
+    bool m_shutdownRequested = false;
 };

@@ -7,7 +7,7 @@
 #include <QTimer>
 
 SerialPortWorker::SerialPortWorker(PayloadLogWorker *logWorker)
-    : m_logWorker(logWorker)
+    : QObject(nullptr), m_logWorker(logWorker)
 {}
 
 void SerialPortWorker::initialize()
@@ -89,11 +89,22 @@ void SerialPortWorker::openPort(const QString &name, qint32 baud, QSerialPort::D
         return;
     m_activeRequestId = requestId;
     beginTxGeneration(requestId);
+    {
+        QMutexLocker lock(&m_bufferMutex);
+        if (!m_rxSealed || !m_rxBuffer.isEmpty()) {
+            emit stateChanged(requestId, QStringLiteral("Error"));
+            emit errorOccurred(requestId, QStringLiteral("Drain the previous serial receive generation before reconnecting."));
+            return;
+        }
+        m_rxSealed = false;
+        m_incompleteRx = false;
+    }
     m_opening = true;
     if (m_port->isOpen())
         m_port->close();
     if (cancelToken->load()) {
         m_opening = false;
+        sealReceive(requestId, false);
         emit stateChanged(requestId, QStringLiteral("Cancelled"));
         return;
     }
@@ -108,6 +119,7 @@ void SerialPortWorker::openPort(const QString &name, qint32 baud, QSerialPort::D
         m_port->close();
         m_opening = false;
         const bool cancelled = cancelToken->load();
+        sealReceive(requestId, false);
         emit stateChanged(requestId, cancelled ? QStringLiteral("Cancelled") : QStringLiteral("Error"));
         if (!cancelled)
             emit errorOccurred(requestId, openErrorMessage(error, detail));
@@ -116,6 +128,7 @@ void SerialPortWorker::openPort(const QString &name, qint32 baud, QSerialPort::D
     if (cancelToken->load()) {
         m_port->close();
         m_opening = false;
+        sealReceive(requestId, false);
         emit stateChanged(requestId, QStringLiteral("Cancelled"));
         return;
     }
@@ -127,12 +140,14 @@ void SerialPortWorker::openPort(const QString &name, qint32 baud, QSerialPort::D
     if (cancelToken->load()) {
         if (m_port->isOpen())
             m_port->close();
+        sealReceive(requestId, false);
         emit stateChanged(requestId, QStringLiteral("Cancelled"));
         return;
     }
     if (!opened) {
         m_port->close();
         invalidateTxGeneration(requestId);
+        sealReceive(requestId, false);
         emit stateChanged(requestId, QStringLiteral("Error"));
         emit errorOccurred(requestId, openErrorMessage(openError, detail));
         return;
@@ -140,6 +155,7 @@ void SerialPortWorker::openPort(const QString &name, qint32 baud, QSerialPort::D
     if (!enableTxGeneration(requestId)) {
         m_port->close();
         invalidateTxGeneration(requestId);
+        sealReceive(requestId, false);
         emit stateChanged(requestId, QStringLiteral("Cancelled"));
         return;
     }
@@ -151,8 +167,10 @@ void SerialPortWorker::cancelOrClose(quint64 requestId)
     if (requestId != m_activeRequestId)
         return;
     invalidateTxGeneration(requestId);
+    readAvailable();
     if (m_port && m_port->isOpen())
         m_port->close();
+    sealReceive(requestId, false);
     emit stateChanged(requestId, QStringLiteral("Cancelled"));
 }
 
@@ -188,11 +206,18 @@ void SerialPortWorker::readAvailable()
     logPayload("RX", bytes);
     {
         QMutexLocker lock(&m_bufferMutex);
+        if (m_rxSealed) {
+            m_rxDroppedBytes += bytes.size();
+            m_incompleteRx = true;
+            return;
+        }
         const int room = MaxRxBufferBytes - m_rxBuffer.size();
         const int retained = qBound(0, room, bytes.size());
         if (retained > 0)
             m_rxBuffer.append(bytes.constData(), retained);
         m_rxDroppedBytes += bytes.size() - retained;
+        if (retained < bytes.size())
+            m_incompleteRx = true;
     }
 }
 
@@ -282,9 +307,35 @@ void SerialPortWorker::handlePortError(QSerialPort::SerialPortError error)
 void SerialPortWorker::closeWithState(quint64 requestId, const QString &state)
 {
     invalidateTxGeneration(requestId);
+    // Consume every byte Qt has already made available before sealing this
+    // generation. No readyRead callback may append after closeWithState returns.
+    readAvailable();
     if (m_port && m_port->isOpen())
         m_port->close();
+    sealReceive(requestId, false);
     emit stateChanged(requestId, state);
+}
+
+void SerialPortWorker::sealReceive(quint64 requestId, bool incomplete)
+{
+    bool changed = false;
+    bool finalIncomplete = false;
+    {
+        QMutexLocker lock(&m_bufferMutex);
+        if (requestId != m_activeRequestId)
+            return;
+        if (!m_rxSealed) {
+            m_rxSealed = true;
+            changed = true;
+        }
+        if (incomplete && !m_incompleteRx) {
+            m_incompleteRx = true;
+            changed = true;
+        }
+        finalIncomplete = m_incompleteRx;
+    }
+    if (changed)
+        emit rxSealed(requestId, finalIncomplete);
 }
 
 void SerialPortWorker::beginTxGeneration(quint64 requestId)

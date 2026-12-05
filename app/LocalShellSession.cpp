@@ -27,6 +27,20 @@ LocalShellSession::LocalShellSession(QObject *parent) : ByteSession(parent)
         if (generation == m_activeGeneration)
             emit errorOccurred(message);
     });
+    connect(m_worker, &LocalShellWorker::rxSealed, this,
+            [this](quint64 generation, bool incomplete) {
+        if (generation != m_activeGeneration)
+            return;
+        m_rxSealed = true;
+        m_incompleteRx = m_incompleteRx || incomplete;
+        emit rxSealedChanged(m_incompleteRx);
+    });
+    connect(m_worker, &LocalShellWorker::shutdownComplete, &m_ioThread, &QThread::quit);
+    connect(&m_ioThread, &QThread::finished, this, [this] {
+        m_worker = nullptr;
+        m_shutdownRequested = false;
+        emit shutdownFinished();
+    });
     m_ioThread.start();
 }
 
@@ -38,11 +52,14 @@ LocalShellSession::~LocalShellSession()
 bool LocalShellSession::start(const QString &shell, const QString &workingDirectory,
                               int columns, int rows)
 {
-    if (!m_worker || isOpening() || isConnected() || m_state == QStringLiteral("Closing")
-        || bufferedReceiveBytes() > 0)
+    if (m_shutdownRequested || !ensureWorker()
+        || !m_rxSealed || isOpening() || isConnected()
+        || m_state == QStringLiteral("Closing") || bufferedReceiveBytes() > 0)
         return false;
     const quint64 generation = ++m_generation;
     m_activeGeneration = generation;
+    m_rxSealed = false;
+    m_incompleteRx = false;
     m_columns = qBound(1, columns, 500);
     m_rows = qBound(1, rows, 200);
     m_state = QStringLiteral("Opening");
@@ -53,6 +70,9 @@ bool LocalShellSession::start(const QString &shell, const QString &workingDirect
             worker->startSession(generation, shell, workingDirectory, columns, rows);
         }, Qt::QueuedConnection);
     if (!queued) {
+        m_rxSealed = true;
+        m_incompleteRx = true;
+        emit rxSealedChanged(true);
         m_state = QStringLiteral("Error");
         emit stateChanged(m_state);
         emit errorOccurred(QStringLiteral("Could not queue local shell startup."));
@@ -138,4 +158,62 @@ void LocalShellSession::shutdown()
     m_ioThread.quit();
     m_ioThread.wait();
     m_worker = nullptr;
+}
+
+void LocalShellSession::shutdownAsync()
+{
+    if (m_shutdownRequested)
+        return;
+    if (!m_worker || !m_ioThread.isRunning()) {
+        emit shutdownFinished();
+        return;
+    }
+    m_shutdownRequested = true;
+    m_worker->markCancelled(m_activeGeneration);
+    LocalShellWorker *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [worker] {
+        worker->shutdown();
+    }, Qt::QueuedConnection);
+}
+
+bool LocalShellSession::ensureWorker()
+{
+    if (m_worker)
+        return m_ioThread.isRunning();
+    if (m_ioThread.isRunning())
+        return false;
+    m_worker = new LocalShellWorker;
+    m_worker->moveToThread(&m_ioThread);
+    connect(&m_ioThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(&m_ioThread, &QThread::started, m_worker, &LocalShellWorker::initialize);
+    connect(m_worker, &LocalShellWorker::stateChanged, this,
+            [this](quint64 generation, const QString &state) {
+        if (generation != m_activeGeneration)
+            return;
+        if (m_state == QStringLiteral("Closing")
+            && state != QStringLiteral("Closing")
+            && state != QStringLiteral("Disconnected")
+            && state != QStringLiteral("Error")
+            && state != QStringLiteral("Cancelled"))
+            return;
+        m_state = state;
+        emit stateChanged(state);
+    });
+    connect(m_worker, &LocalShellWorker::errorOccurred, this,
+            [this](quint64 generation, const QString &message) {
+        if (generation == m_activeGeneration)
+            emit errorOccurred(message);
+    });
+    connect(m_worker, &LocalShellWorker::rxSealed, this,
+            [this](quint64 generation, bool incomplete) {
+        if (generation != m_activeGeneration)
+            return;
+        m_rxSealed = true;
+        m_incompleteRx = m_incompleteRx || incomplete;
+        emit rxSealedChanged(m_incompleteRx);
+    });
+    connect(m_worker, &LocalShellWorker::shutdownComplete, &m_ioThread, &QThread::quit);
+    m_shutdownRequested = false;
+    m_ioThread.start();
+    return true;
 }

@@ -201,16 +201,22 @@ void SshWorker::connectToHost(quint64 requestId, const QString &host, quint16 po
     Q_ASSERT(QThread::currentThread() == thread());
     if (m_shuttingDown || requestId < m_activeRequestId)
         return;
+    {
+        QMutexLocker lock(&m_bufferMutex);
+        if (!m_rxSealed || !m_rx.isEmpty()) {
+            emit stateChanged(requestId, QStringLiteral("Error"));
+            emit errorOccurred(requestId, QStringLiteral("Drain the previous SSH receive generation before reconnecting."));
+            return;
+        }
+    }
     closeHandles(false);
     m_activeRequestId = requestId;
     {
         QMutexLocker lock(&m_bufferMutex);
         m_generation = requestId;
         m_acceptWrites = false;
-        if (!m_rx.isEmpty()) {
-            m_rxDropped += m_rx.size();
-            m_rx.clear();
-        }
+        m_rxSealed = false;
+        m_incompleteRx = false;
         m_tx.clear();
         m_txAcceptedInLibssh = 0;
     }
@@ -336,6 +342,7 @@ void SshWorker::disconnectSession(quint64 requestId)
     }
     closeHandles(true);
     m_phase = Phase::Idle;
+    sealReceive(m_cleanupUnreadBytesUnknown);
     setState(QStringLiteral("Disconnected"));
 }
 
@@ -347,6 +354,7 @@ void SshWorker::shutdown()
         m_timer->stop();
     closeHandles(true);
     m_phase = Phase::Idle;
+    sealReceive(m_cleanupUnreadBytesUnknown);
     if (m_initialized) {
         ssh_finalize();
         m_initialized = false;
@@ -658,6 +666,8 @@ void SshWorker::drainReceiveQueue()
                     if (keep > 0)
                         m_rx.append(buffer, static_cast<int>(keep));
                     m_rxDropped += count - keep;
+                    if (keep < count)
+                        m_incompleteRx = true;
                 }
                 totalRead += count;
                 m_readStderrNext = stream == 0;
@@ -799,6 +809,7 @@ void SshWorker::finishRemoteClose()
         return;
     closeHandles(false);
     m_phase = Phase::Idle;
+    sealReceive(false);
     setState(QStringLiteral("Disconnected"));
 }
 
@@ -807,6 +818,7 @@ void SshWorker::fail(const QString &message)
     const quint64 failedRequestId = m_activeRequestId;
     closeHandles(true);
     m_phase = Phase::Idle;
+    sealReceive(m_cleanupUnreadBytesUnknown);
     setState(QStringLiteral("Error"));
     QString finalMessage = message;
     if (m_cleanupUnreadBytesUnknown
@@ -820,6 +832,7 @@ void SshWorker::cancelCurrent()
 {
     closeHandles(true);
     m_phase = Phase::Idle;
+    sealReceive(m_cleanupUnreadBytesUnknown);
     setState(QStringLiteral("Cancelled"));
 }
 
@@ -843,6 +856,7 @@ void SshWorker::closeHandles(bool countUnreadRx)
                 if (freeBytes <= 0) {
                     QMutexLocker lock(&m_bufferMutex);
                     m_rxDropped += pending;
+                    m_incompleteRx = true;
                     break;
                 }
                 const uint32_t capacity = static_cast<uint32_t>(qMin<qsizetype>(
@@ -864,6 +878,7 @@ void SshWorker::closeHandles(bool countUnreadRx)
                         if (pending > 0) {
                             QMutexLocker lock(&m_bufferMutex);
                             m_rxDropped += pending;
+                            m_incompleteRx = true;
                         }
                         m_cleanupUnreadBytesUnknown = true;
                         break;
@@ -871,6 +886,7 @@ void SshWorker::closeHandles(bool countUnreadRx)
                     if (pending > 0) {
                         QMutexLocker lock(&m_bufferMutex);
                         m_rxDropped += pending;
+                        m_incompleteRx = true;
                         m_cleanupUnreadBytesUnknown = true;
                     }
                     break;
@@ -879,6 +895,7 @@ void SshWorker::closeHandles(bool countUnreadRx)
                     if (pending > 0) {
                         QMutexLocker lock(&m_bufferMutex);
                         m_rxDropped += pending;
+                        m_incompleteRx = true;
                         m_cleanupUnreadBytesUnknown = true;
                     }
                     break;
@@ -886,6 +903,7 @@ void SshWorker::closeHandles(bool countUnreadRx)
                 {
                     QMutexLocker lock(&m_bufferMutex);
                     m_rxDropped += pending;
+                    m_incompleteRx = true;
                 }
                 m_cleanupUnreadBytesUnknown = true;
                 break;
@@ -914,6 +932,27 @@ void SshWorker::closeHandles(bool countUnreadRx)
         ssh_free(m_session);
         m_session = nullptr;
     }
+}
+
+void SshWorker::sealReceive(bool incomplete)
+{
+    bool notify = false;
+    bool finalIncomplete = false;
+    quint64 requestId = 0;
+    {
+        QMutexLocker lock(&m_bufferMutex);
+        m_rxSealed = true;
+        if (incomplete && !m_incompleteRx)
+            m_incompleteRx = true;
+        finalIncomplete = m_incompleteRx;
+        requestId = m_activeRequestId;
+        // A close request gets a new request ID even when an earlier timer
+        // already sealed the cancelled opening ID. Notify once per ID so the
+        // facade cannot remain unsealed after that handoff.
+        notify = m_sealNotifier.shouldNotify(requestId, finalIncomplete);
+    }
+    if (notify)
+        emit rxSealed(requestId, finalIncomplete);
 }
 
 void SshWorker::wipeSecret()

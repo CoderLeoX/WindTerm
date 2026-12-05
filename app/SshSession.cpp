@@ -38,6 +38,19 @@ SshSession::SshSession(QObject *parent)
         if (id == m_requestId)
             emit errorOccurred(message);
     });
+    connect(m_worker, &SshWorker::rxSealed, this,
+            [this](quint64 id, bool incomplete) {
+        if (id != m_requestId)
+            return;
+        m_rxSealed = true;
+        m_incompleteRx = m_incompleteRx || incomplete;
+        emit rxSealedChanged(m_incompleteRx);
+    });
+    connect(&m_ioThread, &QThread::finished, this, [this] {
+        m_worker = nullptr;
+        m_shutdownRequested = false;
+        emit shutdownFinished();
+    });
     m_ioThread.start();
 }
 
@@ -55,9 +68,11 @@ bool SshSession::connectToHost(const QString &host, quint16 port, const QString 
                                bool usePrivateKey, const QString &privateKeyPath,
                                int columns, int rows, int timeoutMs)
 {
+    if (m_shutdownRequested || !ensureWorker())
+        return false;
     if (isOpening() || isConnected() || m_state == QStringLiteral("Closing"))
         return false;
-    if (bufferedReceiveBytes() > 0) {
+    if (!m_rxSealed || bufferedReceiveBytes() > 0) {
         emit errorOccurred(QStringLiteral("Drain the previous SSH terminal output before reconnecting."));
         return false;
     }
@@ -81,6 +96,8 @@ bool SshSession::connectToHost(const QString &host, quint16 port, const QString 
     }
     const QString knownHostsPath = QDir(configDirectory).filePath(QStringLiteral("ssh/known_hosts"));
     const quint64 id = ++m_requestId;
+    m_rxSealed = false;
+    m_incompleteRx = false;
     m_columns = qBound(1, columns, 500);
     m_rows = qBound(1, rows, 200);
 
@@ -92,6 +109,9 @@ bool SshSession::connectToHost(const QString &host, quint16 port, const QString 
                                   normalizedKeyPath, knownHostsPath, columns, rows, timeoutMs);
         }, Qt::QueuedConnection);
     if (!queued) {
+        m_rxSealed = true;
+        m_incompleteRx = true;
+        emit rxSealedChanged(true);
         setState(QStringLiteral("Error"));
         emit errorOccurred(QStringLiteral("Could not schedule the SSH worker. Check application resources and retry."));
         return false;
@@ -150,6 +170,7 @@ void SshSession::disconnectSession()
         return;
     const quint64 oldRequestId = m_requestId;
     const quint64 closeRequestId = ++m_requestId;
+    m_rxSealed = false;
     m_worker->markCancelled(oldRequestId);
     setState(QStringLiteral("Closing"));
     QMetaObject::invokeMethod(m_worker,
@@ -200,10 +221,71 @@ qsizetype SshSession::pendingWriteBytes() const
     return m_worker ? m_worker->pendingWriteBytes() : 0;
 }
 
+void SshSession::shutdownAsync()
+{
+    if (m_shutdownRequested)
+        return;
+    if (!m_worker || !m_ioThread.isRunning()) {
+        emit shutdownFinished();
+        return;
+    }
+    m_shutdownRequested = true;
+    SshWorker *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [this, worker] {
+        worker->shutdown();
+        m_ioThread.quit();
+    }, Qt::QueuedConnection);
+}
+
 void SshSession::setState(const QString &state)
 {
     if (m_state == state)
         return;
     m_state = state;
     emit stateChanged(state);
+}
+
+bool SshSession::ensureWorker()
+{
+    if (m_worker)
+        return m_ioThread.isRunning();
+    if (m_ioThread.isRunning())
+        return false;
+    m_worker = new SshWorker;
+    m_worker->moveToThread(&m_ioThread);
+    connect(&m_ioThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(&m_ioThread, &QThread::started, m_worker, &SshWorker::initialize);
+    connect(m_worker, &SshWorker::stateChanged, this, [this](quint64 id, const QString &state) {
+        if (id == m_requestId)
+            setState(state);
+    });
+    connect(m_worker, &SshWorker::progressChanged, this, [this](quint64 id, const QString &phase) {
+        if (id == m_requestId)
+            emit progressChanged(phase);
+    });
+    connect(m_worker, &SshWorker::hostKeyVerificationRequested, this,
+            [this](quint64 id, const QString &host, quint16 port,
+                   const QString &keyType, const QString &fingerprint) {
+        if (id == m_requestId && isOpening())
+            emit hostKeyVerificationRequested(id, host, port, keyType, fingerprint);
+    });
+    connect(m_worker, &SshWorker::credentialsRequested, this,
+            [this](quint64 id, bool privateKey) {
+        if (id == m_requestId && isOpening())
+            emit credentialsRequested(id, privateKey);
+    });
+    connect(m_worker, &SshWorker::errorOccurred, this, [this](quint64 id, const QString &message) {
+        if (id == m_requestId)
+            emit errorOccurred(message);
+    });
+    connect(m_worker, &SshWorker::rxSealed, this, [this](quint64 id, bool incomplete) {
+        if (id != m_requestId)
+            return;
+        m_rxSealed = true;
+        m_incompleteRx = m_incompleteRx || incomplete;
+        emit rxSealedChanged(m_incompleteRx);
+    });
+    m_shutdownRequested = false;
+    m_ioThread.start();
+    return true;
 }

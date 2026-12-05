@@ -40,10 +40,15 @@ public:
     qint64 txBytesDiscarded() const override;
     qint64 logBytesDropped() const override;
     qsizetype pendingWriteBytes() const override;
+    bool rxSealed() const override { return m_rxSealed; }
+    bool incompleteRx() const override { return m_incompleteRx; }
+    bool ioWorkerAffinityValid() const;
+    void shutdownAsync() override;
 
 private:
     void setState(const QString &state);
     void logPayload(const char *direction, const QByteArray &bytes);
+    bool ensureWorker();
 
     QThread m_ioThread;
     SerialPortWorker *m_worker = nullptr;
@@ -54,4 +59,9 @@ private:
     qint64 m_logBytesDropped = 0;
     qint64 m_txBytesDiscarded = 0;
     bool m_loggingRequested = false;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
+    bool m_shutdownRequested = false;
+    bool m_ioStopped = false;
+    bool m_logStopped = false;
 };

@@ -160,6 +160,7 @@ struct LocalShellWorker::WindowsBackend {
     std::atomic<bool> terminateSent{false};
     std::atomic<bool> inputFailed{false};
     std::atomic<bool> outputFailed{false};
+    bool rxSealed = false;
     bool ioErrorReported = false;
     bool failedClose = false;
     bool complete = false;
@@ -245,15 +246,7 @@ int LocalShellWorker::bufferedReceiveBytes() const
 
 qint64 LocalShellWorker::receivedBytesDropped() const
 {
-#ifdef Q_OS_WIN
-    const auto backend = m_windows.load();
-    if (!backend) return 0;
-    std::lock_guard<std::mutex> lock(backend->mutex);
-    return backend->rxDropped;
-#else
-    QMutexLocker lock(&m_bufferMutex);
-    return m_rxDropped;
-#endif
+    return m_rxDroppedTotal.load(std::memory_order_relaxed);
 }
 
 qint64 LocalShellWorker::txBytesDiscarded() const
@@ -292,6 +285,16 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
         return;
     if (m_masterFd >= 0 || m_shellPid > 0)
         return;
+    {
+        QMutexLocker lock(&m_bufferMutex);
+        if (!m_rxSealed || !m_rx.isEmpty()) {
+            emit stateChanged(generation, QStringLiteral("Error"));
+            emit errorOccurred(generation, QStringLiteral("Drain the previous local shell output before starting another generation."));
+            return;
+        }
+        m_rxSealed = false;
+        m_incompleteRx = false;
+    }
 #ifdef Q_OS_WIN
     const auto previousBackend = m_windows.load();
     if (previousBackend) {
@@ -318,7 +321,6 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     m_closeElapsedMs = 0;
     m_failurePending = false;
     m_failureMessage.clear();
-    m_rxDropped = 0;
 #ifdef Q_OS_WIN
     auto backend = std::make_shared<WindowsBackend>();
     backend->generation = generation;
@@ -334,6 +336,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     }
     setState(QStringLiteral("Opening"));
     if (m_cancelledGeneration.load(std::memory_order_acquire) == generation) {
+        sealReceive(false);
         setState(QStringLiteral("Cancelled"));
         return;
     }
@@ -629,9 +632,16 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
                 break;
             }
             std::lock_guard<std::mutex> lock(backend->mutex);
+            if (backend->rxSealed) {
+                backend->rxDropped += count;
+                m_rxDroppedTotal.fetch_add(count, std::memory_order_relaxed);
+                continue;
+            }
             const qsizetype keep = qMin<qsizetype>(count, MaxRxBytes - backend->rx.size());
             if (keep > 0) backend->rx.append(buffer, static_cast<int>(keep));
             backend->rxDropped += count - keep;
+            if (keep < count)
+                m_rxDroppedTotal.fetch_add(count - keep, std::memory_order_relaxed);
         }
         closeNativeHandle(backend->outputRead);
         backend->outputEof.store(true, std::memory_order_release);
@@ -805,8 +815,16 @@ void LocalShellWorker::signalCloseTargets(int signalNumber)
 
 void LocalShellWorker::processIo()
 {
-    if (m_shutdown)
+    if (m_shutdown) {
+#ifdef Q_OS_WIN
+        processWindowsIo();
+#else
+        if (m_timer)
+            m_timer->stop();
+        emit shutdownComplete();
+#endif
         return;
+    }
 #ifdef Q_OS_WIN
     processWindowsIo();
 #elif defined(Q_OS_UNIX)
@@ -945,7 +963,20 @@ void LocalShellWorker::processWindowsIo()
         closeNativeHandle(backend->job);
         backend->complete = true;
         m_closing = false;
+        sealReceive(backend->rxDropped > 0);
         setState(QStringLiteral("Disconnected"));
+        if (m_shutdown) {
+            if (m_timer)
+                m_timer->stop();
+            emit shutdownComplete();
+        }
+    } else if (m_closing && !m_rxSealed && backend->closeElapsedMs >= 5000) {
+        // Preserve responsiveness if this platform's pseudo-console close or
+        // output pipe cannot reach EOF. The backend remains owned by its pumps
+        // and reaper, but no bytes can enter this sealed facade generation.
+        sealReceive(true);
+        emit errorOccurred(m_generation,
+            QStringLiteral("Windows ConPTY output did not reach EOF within 5 seconds; final terminal output may be incomplete. Background cleanup continues without force-killing a thread."));
     }
 }
 #endif
@@ -953,10 +984,18 @@ void LocalShellWorker::processWindowsIo()
 void LocalShellWorker::appendReceived(const char *data, int size)
 {
     QMutexLocker lock(&m_bufferMutex);
+    if (m_rxSealed) {
+        m_rxDroppedTotal.fetch_add(size, std::memory_order_relaxed);
+        m_incompleteRx = true;
+        return;
+    }
     const qsizetype keep = qMin<qsizetype>(size, MaxRxBytes - m_rx.size());
     if (keep > 0)
         m_rx.append(data, static_cast<int>(keep));
-    m_rxDropped += size - keep;
+    if (keep < size) {
+        m_rxDroppedTotal.fetch_add(size - keep, std::memory_order_relaxed);
+        m_incompleteRx = true;
+    }
 }
 
 void LocalShellWorker::setState(const QString &state)
@@ -980,6 +1019,12 @@ void LocalShellWorker::retire(bool failed, const QString &message)
         if (backend->generation != m_generation)
             backend.reset();
         if (backend) {
+            {
+                std::lock_guard<std::mutex> lock(backend->mutex);
+                backend->rxSealed = true;
+                if (!backend->outputEof.load(std::memory_order_acquire))
+                    m_incompleteRx = true;
+            }
             backend->stopInput.store(true, std::memory_order_release);
             backend->cv.notify_all();
             if (validNativeHandle(backend->job))
@@ -1031,43 +1076,59 @@ void LocalShellWorker::retire(bool failed, const QString &message)
     m_closing = false;
     m_failurePending = false;
     m_failureMessage.clear();
+    sealReceive(failed && (m_state == QStringLiteral("Closing") || m_incompleteRx));
     const QString finalState = failed ? QStringLiteral("Error") : QStringLiteral("Disconnected");
     setState(finalState);
     if (!message.isEmpty())
         emit errorOccurred(m_generation, message);
 }
 
+void LocalShellWorker::sealReceive(bool incomplete)
+{
+    bool changed = false;
+    bool finalIncomplete = false;
+    {
+        QMutexLocker lock(&m_bufferMutex);
+        if (!m_rxSealed) {
+            m_rxSealed = true;
+            changed = true;
+        }
+        if (incomplete && !m_incompleteRx) {
+            m_incompleteRx = true;
+            changed = true;
+        }
+        finalIncomplete = m_incompleteRx;
+    }
+#ifdef Q_OS_WIN
+    if (auto backend = m_windows.load()) {
+        std::lock_guard<std::mutex> lock(backend->mutex);
+        backend->rxSealed = true;
+        if (backend->rxDropped > 0)
+            finalIncomplete = true;
+    }
+#endif
+    if (changed)
+        emit rxSealed(m_generation, finalIncomplete);
+}
+
 void LocalShellWorker::shutdown()
 {
     Q_ASSERT(QThread::currentThread() == thread());
-    m_shutdown = true;
 #ifdef Q_OS_WIN
     if (auto backend = m_windows.load()) {
-        if (backend->complete)
+        if (backend->complete) {
+            m_shutdown = true;
+            if (m_timer)
+                m_timer->stop();
+            emit shutdownComplete();
             return;
+        }
         beginClose();
-        if (backend->inputPump.joinable()) backend->inputPump.detach();
-        if (backend->outputPump.joinable()) backend->outputPump.detach();
-        // Keep native state alive off the UI/worker thread. Older Windows can
-        // leave ClosePseudoConsole blocked indefinitely; a delayed Job kill
-        // helps normal closes, while this reaper waits without blocking exit.
-        std::thread([backend] {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            if (validNativeHandle(backend->job))
-                TerminateJobObject(backend->job, 1);
-            while (!backend->closeReturned.load(std::memory_order_acquire)
-                   || !backend->outputEof.load(std::memory_order_acquire)
-                   || !backend->inputDone.load(std::memory_order_acquire))
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            if (validNativeHandle(backend->process))
-                WaitForSingleObject(backend->process, 5000);
-            closeNativeHandle(backend->thread);
-            closeNativeHandle(backend->process);
-            closeNativeHandle(backend->job);
-        }).detach();
+        m_shutdown = true;
         return;
     }
 #endif
+    m_shutdown = true;
 #ifdef Q_OS_UNIX
     if (m_shellPid > 0) {
         beginClose();
@@ -1085,4 +1146,7 @@ void LocalShellWorker::shutdown()
     }
 #endif
     retire(false);
+    if (m_timer)
+        m_timer->stop();
+    emit shutdownComplete();
 }

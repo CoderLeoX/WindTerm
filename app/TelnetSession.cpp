@@ -11,6 +11,8 @@ TelnetSession::TelnetSession(QObject *parent)
             m_streamEnded = false;
             m_streamFinalized = false;
             m_protocolFailed = false;
+            m_rxSealed = false;
+            m_incompleteRx = false;
             m_lastProtocolError.clear();
             m_codec.resetConnection();
             QString error;
@@ -42,6 +44,20 @@ TelnetSession::TelnetSession(QObject *parent)
         emit errorOccurred(message);
     });
     connect(&m_tcpSession, &ByteSession::countersChanged, this, &ByteSession::countersChanged);
+    connect(&m_tcpSession, &ByteSession::rxSealedChanged, this,
+            [this](bool incomplete) {
+        m_incompleteRx = m_incompleteRx || incomplete;
+        if (m_tcpSession.bufferedReceiveBytes() == 0) {
+            if (m_protocolFailed) {
+                m_rxSealed = true;
+                emit rxSealedChanged(true);
+            }
+        }
+    });
+    connect(&m_tcpSession, &ByteSession::shutdownFinished, this, [this] {
+        m_shutdownRequested = false;
+        emit shutdownFinished();
+    });
 }
 
 bool TelnetSession::connectToHost(const QString &host, quint16 port, int timeoutMs)
@@ -58,6 +74,8 @@ bool TelnetSession::connectToHost(const QString &host, quint16 port, int timeout
     m_codec.resetConnection();
     m_streamEnded = false;
     m_streamFinalized = false;
+    m_rxSealed = false;
+    m_incompleteRx = false;
     m_protocolFailed = false;
     m_lastProtocolError.clear();
     const bool accepted = m_tcpSession.connectToHost(host, port, timeoutMs);
@@ -79,6 +97,24 @@ void TelnetSession::disconnectSession()
         return;
     setState(QStringLiteral("Closing"));
     m_tcpSession.disconnectSession();
+}
+
+bool TelnetSession::rxSealed() const
+{
+    return m_rxSealed;
+}
+
+bool TelnetSession::incompleteRx() const
+{
+    return m_incompleteRx || m_tcpSession.incompleteRx();
+}
+
+void TelnetSession::shutdownAsync()
+{
+    if (m_shutdownRequested)
+        return;
+    m_shutdownRequested = true;
+    m_tcpSession.shutdownAsync();
 }
 
 qint64 TelnetSession::sendBytes(const QByteArray &bytes)
@@ -115,6 +151,11 @@ QByteArray TelnetSession::takeReceivedBytes(int maxBytes)
     if (m_protocolFailed) {
         constexpr int DrainChunkBytes = 64 * 1024;
         m_tcpSession.takeReceivedBytes(qMin(qMax(0, maxBytes), DrainChunkBytes));
+        if (m_tcpSession.rxSealed() && m_tcpSession.bufferedReceiveBytes() == 0 && !m_rxSealed) {
+            m_rxSealed = true;
+            m_incompleteRx = true;
+            emit rxSealedChanged(true);
+        }
         return {};
     }
     QByteArray applicationBytes;
@@ -188,5 +229,9 @@ void TelnetSession::finishStreamIfNeeded(QByteArray *applicationBytes)
         return;
     m_codec.finish(applicationBytes);
     m_streamFinalized = true;
+    if (m_tcpSession.rxSealed()) {
+        m_rxSealed = true;
+        emit rxSealedChanged(incompleteRx());
+    }
     emit countersChanged();
 }

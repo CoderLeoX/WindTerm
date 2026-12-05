@@ -28,8 +28,12 @@ public:
     qint64 logBytesDropped() const override { return 0; }
     qsizetype pendingWriteBytes() const override;
     void shutdown();
+    void shutdownAsync() override;
+    bool rxSealed() const override { return m_rxSealed; }
+    bool incompleteRx() const override { return m_incompleteRx; }
 
 private:
+    bool ensureWorker();
     LocalShellWorker *m_worker = nullptr;
     QThread m_ioThread;
     std::atomic<quint64> m_generation{0};
@@ -37,4 +41,7 @@ private:
     QString m_state = QStringLiteral("Disconnected");
     int m_columns = 80;
     int m_rows = 24;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
+    bool m_shutdownRequested = false;
 };

@@ -18,6 +18,7 @@ public:
     bool openLog(const QString &path);
     bool appendRecord(const QByteArray &row);
     void closeLog();
+    void stopAsync();
 
 signals:
     void logStateChanged(bool open, const QString &message);

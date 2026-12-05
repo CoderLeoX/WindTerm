@@ -26,6 +26,7 @@
 #include <QWidget>
 #include <QStandardPaths>
 #include <QDir>
+#include <QCloseEvent>
 #include <QUuid>
 
 #include <utility>
@@ -353,7 +354,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_clear, &QPushButton::clicked, m_terminal, &TerminalWidget::clearScreen);
     connect(m_autoScroll, &QCheckBox::toggled, m_terminal, &TerminalWidget::setAutoScrollEnabled);
     connect(m_terminal, &TerminalWidget::sendRequested, this, [this](const QByteArray &bytes) {
-        if (m_activeSession)
+        if (!m_closeRequested && !m_closeShutdownStarted && m_activeSession)
             m_activeSession->sendBytes(bytes);
     });
     connect(m_terminal, &TerminalWidget::parserCountersChanged, this, &MainWindow::updateCounters);
@@ -398,13 +399,22 @@ MainWindow::MainWindow(QWidget *parent)
         handleSessionState(&m_localShellSession, state);
     });
     connect(&m_session, &ByteSession::errorOccurred, this, [this](const QString &message) {
-        QMessageBox::warning(this, QStringLiteral("Serial session"), message);
+        if (m_closeRequested)
+            statusBar()->showMessage(QStringLiteral("Serial close: %1").arg(message), 15000);
+        else
+            QMessageBox::warning(this, QStringLiteral("Serial session"), message);
     });
     connect(&m_tcpSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
-        QMessageBox::warning(this, QStringLiteral("Raw TCP session"), message);
+        if (m_closeRequested)
+            statusBar()->showMessage(QStringLiteral("TCP close: %1").arg(message), 15000);
+        else
+            QMessageBox::warning(this, QStringLiteral("Raw TCP session"), message);
     });
     connect(&m_telnetSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
-        QMessageBox::warning(this, QStringLiteral("Telnet session"), message);
+        if (m_closeRequested)
+            statusBar()->showMessage(QStringLiteral("Telnet close: %1").arg(message), 15000);
+        else
+            QMessageBox::warning(this, QStringLiteral("Telnet session"), message);
     });
     connect(&m_sshSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
         statusBar()->showMessage(QStringLiteral("SSH: %1").arg(message), 12000);
@@ -444,6 +454,28 @@ MainWindow::MainWindow(QWidget *parent)
                                          || state == QStringLiteral("Cancelled")
                                          || state == QStringLiteral("Connected")));
     });
+    connect(&m_session, &ByteSession::shutdownFinished, this,
+            [this] { handleAsyncShutdownFinished(&m_session); });
+    connect(&m_tcpSession, &ByteSession::shutdownFinished, this,
+            [this] { handleAsyncShutdownFinished(&m_tcpSession); });
+    connect(&m_telnetSession, &ByteSession::shutdownFinished, this,
+            [this] { handleAsyncShutdownFinished(&m_telnetSession); });
+    connect(&m_sshSession, &ByteSession::shutdownFinished, this,
+            [this] { handleAsyncShutdownFinished(&m_sshSession); });
+    connect(&m_localShellSession, &ByteSession::shutdownFinished, this,
+            [this] { handleAsyncShutdownFinished(&m_localShellSession); });
+    connect(&m_sftpSession, &SftpSession::shutdownFinished, this,
+            [this] { handleAsyncShutdownFinished(&m_sftpSession); });
+    connect(&m_session, &ByteSession::rxSealedChanged, this,
+            [this](bool incomplete) { noteRxSealed(&m_session, incomplete); });
+    connect(&m_tcpSession, &ByteSession::rxSealedChanged, this,
+            [this](bool incomplete) { noteRxSealed(&m_tcpSession, incomplete); });
+    connect(&m_telnetSession, &ByteSession::rxSealedChanged, this,
+            [this](bool incomplete) { noteRxSealed(&m_telnetSession, incomplete); });
+    connect(&m_sshSession, &ByteSession::rxSealedChanged, this,
+            [this](bool incomplete) { noteRxSealed(&m_sshSession, incomplete); });
+    connect(&m_localShellSession, &ByteSession::rxSealedChanged, this,
+            [this](bool incomplete) { noteRxSealed(&m_localShellSession, incomplete); });
 
     initializeCatalog();
     refreshPorts();
@@ -460,14 +492,155 @@ MainWindow::~MainWindow()
     closeSftpPrompt();
     if (m_sftpDialog)
         m_sftpDialog->close();
-    m_sftpSession.shutdown();
-    m_session.disconnectPort();
-    m_tcpSession.disconnectSession();
-    m_telnetSession.disconnectSession();
-    m_sshSession.disconnectSession();
-    m_localShellSession.shutdown();
+    // closeEvent coordinates all worker shutdown asynchronously before the
+    // window can be destroyed. These are only safe for an already stopped or
+    // idle fallback path; never initiate blocking queued shutdown from UI close.
     closeSshPrompt();
-    m_session.stopPayloadLog();
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (m_closeCommitted) {
+        event->accept();
+        return;
+    }
+    event->ignore();
+    if (!m_closeRequested)
+        beginAsyncClose();
+}
+
+void MainWindow::beginAsyncClose()
+{
+    m_closeRequested = true;
+    if (!m_closeProgress) {
+        auto *dialog = new QDialog(this);
+        dialog->setWindowTitle(QStringLiteral("Closing sessions"));
+        dialog->setModal(false);
+        dialog->setAttribute(Qt::WA_DeleteOnClose, false);
+        dialog->setWindowFlag(Qt::WindowCloseButtonHint, false);
+        auto *layout = new QVBoxLayout(dialog);
+        m_closeProgressText = new QLabel(dialog);
+        m_closeProgressText->setWordWrap(true);
+        m_closeProgressText->setText(QStringLiteral("Stopping the active session and draining received output…"));
+        layout->addWidget(m_closeProgressText);
+        auto *stay = new QPushButton(QStringLiteral("Stay in app"), dialog);
+        layout->addWidget(stay, 0, Qt::AlignRight);
+        connect(stay, &QPushButton::clicked, this, [this] {
+            m_closeRequested = false;
+            if (m_closeProgressText)
+                m_closeProgressText->setText(QStringLiteral("The application will stay open after current session shutdown finishes."));
+        });
+        m_closeProgress = dialog;
+    }
+    if (m_closeProgressText)
+        m_closeProgressText->setText(QStringLiteral("Stopping the active session and draining received output…"));
+    m_closeProgress->show();
+    m_closeProgress->raise();
+    m_closeProgress->activateWindow();
+    m_connect->setEnabled(false);
+    m_cancel->setEnabled(false);
+    m_transport->setEnabled(false);
+    m_profiles->setEnabled(false);
+    m_manageProfiles->setEnabled(false);
+    m_saveProfile->setEnabled(false);
+    m_terminal->setEnabled(false);
+    closeSshPrompt();
+    closeSftpPrompt();
+    if (m_sftpDialog)
+        m_sftpDialog->close();
+    if (m_activeSession) {
+        m_finishTerminalInputPending = m_activeProfileSnapshot.has_value();
+        if (!m_activeSession->rxSealed()
+            || m_activeSession->sessionState() == QStringLiteral("Connected")
+            || m_activeSession->isOpening()
+            || m_activeSession->sessionState() == QStringLiteral("Closing"))
+            m_activeSession->disconnectSession();
+    } else {
+        m_closePrimarySealed = true;
+    }
+    if (m_sftpSession.sessionState() != QStringLiteral("Disconnected")
+        && m_sftpSession.sessionState() != QStringLiteral("Error")
+        && m_sftpSession.sessionState() != QStringLiteral("Cancelled"))
+        m_sftpSession.disconnectSession();
+    drainReceivedBytes();
+    maybeAdvanceAsyncClose();
+}
+
+void MainWindow::maybeAdvanceAsyncClose()
+{
+    if (!m_closeProgress)
+        return;
+    if (!m_closePrimarySealed) {
+        if (!m_activeSession || (m_activeSession->rxSealed()
+            && m_activeSession->bufferedReceiveBytes() == 0)) {
+            if (m_finishTerminalInputPending && m_activeSession) {
+                if (!m_receiveDrainGate.finish(m_terminalGeneration,
+                                               m_activeSession->bufferedReceiveBytes()))
+                    return;
+                m_terminal->finishInput();
+                m_finishTerminalInputPending = false;
+            }
+            m_closePrimarySealed = true;
+        }
+    }
+    if (!m_closePrimarySealed)
+        return;
+    if (!m_closeShutdownStarted) {
+        m_closeShutdownStarted = true;
+        if (m_closeProgressText) {
+            const QString tailNote = m_closeRxIncomplete
+                ? QStringLiteral(" RX ended incomplete; retained output was drained and known losses are counted.")
+                : QString();
+            m_closeProgressText->setText(QStringLiteral("Receive queues are sealed and drained. Waiting for transport and file workers to stop safely.%1 DNS lookup, serial drivers, SFTP I/O, or older Windows ConPTY close may take an unknown time; threads will not be force-killed.").arg(tailNote));
+        }
+        m_pendingShutdowns = {&m_session, &m_tcpSession, &m_telnetSession,
+                              &m_sshSession, &m_localShellSession, &m_sftpSession};
+        m_session.shutdownAsync();
+        m_tcpSession.shutdownAsync();
+        m_telnetSession.shutdownAsync();
+        m_sshSession.shutdownAsync();
+        m_localShellSession.shutdownAsync();
+        m_sftpSession.shutdownAsync();
+    }
+    if (m_pendingShutdowns.isEmpty()) {
+        if (m_closeProgress)
+            m_closeProgress->hide();
+        if (m_closeRequested) {
+            m_closeCommitted = true;
+            QTimer::singleShot(0, this, &QWidget::close);
+        } else {
+            statusBar()->showMessage(QStringLiteral("Sessions have closed safely. The application stayed open; start a new connection when ready."), 15000);
+            m_profiles->setEnabled(true);
+            m_manageProfiles->setEnabled(m_catalogReady);
+            m_saveProfile->setEnabled(m_catalogReady);
+            m_transport->setEnabled(!hasBusySession());
+            m_connect->setEnabled(m_activeSession && !m_activeSession->isOpening());
+            m_cancel->setEnabled(false);
+            m_terminal->setEnabled(true);
+            m_closeShutdownStarted = false;
+            m_pendingShutdowns.clear();
+        }
+    }
+}
+
+void MainWindow::handleAsyncShutdownFinished(QObject *owner)
+{
+    if (!m_closeShutdownStarted)
+        return;
+    m_pendingShutdowns.remove(owner);
+    maybeAdvanceAsyncClose();
+}
+
+void MainWindow::noteRxSealed(ByteSession *session, bool incomplete)
+{
+    if (session == m_activeSession && m_terminalGeneration != 0) {
+        m_receiveDrainGate.seal(m_terminalGeneration, incomplete);
+        m_closeRxIncomplete = m_closeRxIncomplete || incomplete;
+        if (incomplete && m_closeProgressText)
+            m_closeProgressText->setText(QStringLiteral("Receive was sealed with known loss or an unmeasurable tail. The final screen will show retained bytes before input finalization; known dropped bytes: %1.")
+                .arg(session->receivedBytesDropped()));
+    }
+    drainReceivedBytes();
 }
 
 void MainWindow::refreshPorts()
@@ -1015,6 +1188,10 @@ void MainWindow::connectOrDisconnect()
         return;
     }
     m_sessionState = m_activeSession->sessionState();
+    m_closePrimarySealed = false;
+    m_closeShutdownStarted = false;
+    m_closeRxIncomplete = false;
+    m_receiveDrainGate.begin(++m_terminalGeneration);
     m_terminal->resetSession();
     bool started = false;
     if (snapshot.transport == SessionTransport::RawTcp) {
@@ -1075,13 +1252,17 @@ void MainWindow::drainReceivedBytes()
     const QByteArray bytes = m_activeSession->takeReceivedBytes(64 * 1024);
     if (!bytes.isEmpty())
         m_terminal->feedBytes(bytes);
-    if (m_finishTerminalInputPending && m_activeSession->bufferedReceiveBytes() == 0) {
+    if (m_finishTerminalInputPending && m_activeSession->rxSealed()
+        && m_receiveDrainGate.finish(m_terminalGeneration,
+                                     m_activeSession->bufferedReceiveBytes())) {
         m_terminal->finishInput();
         m_finishTerminalInputPending = false;
         m_activeProfileSnapshot.reset();
         m_activeProfileId.clear();
-        applySelectedProfile();
+        if (!m_closeRequested)
+            applySelectedProfile();
     }
+    maybeAdvanceAsyncClose();
 }
 
 void MainWindow::updateCounters()
@@ -1100,7 +1281,8 @@ void MainWindow::updateCounters()
             .arg(telnet.overlongSubnegotiations).arg(telnet.malformedSubnegotiations)
             .arg(telnet.malformedCr).arg(telnet.nonNvtOctets).arg(telnet.refusedNegotiations);
     }
-    m_counters->setText(QStringLiteral("%1 · RX: %2 / 1048576 B · RX dropped newest: %3 B · TX abandoned/unconfirmed: %4 B · log dropped: %5 B · TX outstanding: %6 / 1048576 B · invalid UTF-8: %7 · ignored controls: %8 · parser aborts: %9 · overlong CSI/params/ESC/strings: %10/%11/%12/%13 · combining marks dropped: %14")
+    m_counters->setText(QStringLiteral("%1%2 · RX: %3 / 1048576 B · RX dropped newest: %4 B · TX abandoned/unconfirmed: %5 B · log dropped: %6 B · TX outstanding: %7 / 1048576 B · invalid UTF-8: %8 · ignored controls: %9 · parser aborts: %10 · overlong CSI/params/ESC/strings: %11/%12/%13/%14 · combining marks dropped: %15")
+        .arg(m_activeSession->incompleteRx() ? QStringLiteral("RX incomplete · ") : QString())
         .arg(m_sessionState)
         .arg(m_activeSession->bufferedReceiveBytes())
         .arg(m_activeSession->receivedBytesDropped())

@@ -20,6 +20,19 @@ RawTcpSession::RawTcpSession(QObject *parent)
         if (id == m_requestId)
             emit errorOccurred(message);
     });
+    connect(m_worker, &RawTcpWorker::receiveSealed, this,
+            [this](quint64 id, bool incomplete) {
+        if (id != m_requestId)
+            return;
+        m_rxSealed = true;
+        m_incompleteRx = m_incompleteRx || incomplete;
+        emit rxSealedChanged(m_incompleteRx);
+    });
+    connect(&m_ioThread, &QThread::finished, this, [this] {
+        m_worker = nullptr;
+        m_shutdownRequested = false;
+        emit shutdownFinished();
+    });
     m_ioThread.start();
 }
 
@@ -35,16 +48,29 @@ RawTcpSession::~RawTcpSession()
 
 bool RawTcpSession::connectToHost(const QString &host, quint16 port, int timeoutMs)
 {
+    if (m_shutdownRequested)
+        return false;
+    if (!m_worker && !ensureWorker())
+        return false;
     if (m_state == QStringLiteral("Opening") || m_state == QStringLiteral("Connected")
         || m_state == QStringLiteral("Closing"))
         return false;
+    if (!rxSealed() || bufferedReceiveBytes() > 0) {
+        emit errorOccurred(QStringLiteral("Drain the previous TCP receive generation before reconnecting."));
+        return false;
+    }
     const quint64 id = ++m_requestId;
+    m_rxSealed = false;
+    m_incompleteRx = false;
     setState(QStringLiteral("Opening"));
     const bool queued = QMetaObject::invokeMethod(m_worker,
         [worker = m_worker, host, port, timeoutMs, id] {
             worker->connectToHost(host, port, timeoutMs, id);
         }, Qt::QueuedConnection);
     if (!queued) {
+        m_rxSealed = true;
+        m_incompleteRx = true;
+        emit rxSealedChanged(true);
         setState(QStringLiteral("Error"));
         emit errorOccurred(QStringLiteral("Could not schedule the TCP connection. Check application resources and retry."));
     }
@@ -89,11 +115,72 @@ bool RawTcpSession::trySendControlBytes(const QByteArray &bytes)
         && m_worker->enqueueWrite(bytes, m_requestId);
 }
 
-QByteArray RawTcpSession::takeReceivedBytes(int maxBytes) { return m_worker->takeReceivedBytes(maxBytes); }
-int RawTcpSession::bufferedReceiveBytes() const { return m_worker->bufferedReceiveBytes(); }
-qint64 RawTcpSession::receivedBytesDropped() const { return m_worker->receivedBytesDropped(); }
-qint64 RawTcpSession::txBytesDiscarded() const { return m_worker->txBytesDiscarded(); }
-qsizetype RawTcpSession::pendingWriteBytes() const { return m_worker->pendingWriteBytes(); }
+QByteArray RawTcpSession::takeReceivedBytes(int maxBytes)
+{
+    return m_worker ? m_worker->takeReceivedBytes(maxBytes) : QByteArray{};
+}
+int RawTcpSession::bufferedReceiveBytes() const
+{
+    return m_worker ? m_worker->bufferedReceiveBytes() : 0;
+}
+qint64 RawTcpSession::receivedBytesDropped() const
+{
+    return m_worker ? m_worker->receivedBytesDropped() : 0;
+}
+qint64 RawTcpSession::txBytesDiscarded() const
+{
+    return m_worker ? m_worker->txBytesDiscarded() : 0;
+}
+qsizetype RawTcpSession::pendingWriteBytes() const
+{
+    return m_worker ? m_worker->pendingWriteBytes() : 0;
+}
+
+void RawTcpSession::shutdownAsync()
+{
+    if (m_shutdownRequested)
+        return;
+    if (!m_worker || !m_ioThread.isRunning()) {
+        emit shutdownFinished();
+        return;
+    }
+    m_shutdownRequested = true;
+    RawTcpWorker *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [this, worker] {
+        worker->shutdown();
+        m_ioThread.quit();
+    }, Qt::QueuedConnection);
+}
+
+bool RawTcpSession::ensureWorker()
+{
+    if (m_worker)
+        return m_ioThread.isRunning();
+    m_worker = new RawTcpWorker;
+    m_worker->moveToThread(&m_ioThread);
+    connect(&m_ioThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(&m_ioThread, &QThread::started, m_worker, &RawTcpWorker::initialize);
+    connect(m_worker, &RawTcpWorker::stateChanged, this,
+            [this](quint64 id, const QString &state) {
+        if (id == m_requestId)
+            setState(state);
+    });
+    connect(m_worker, &RawTcpWorker::errorOccurred, this,
+            [this](quint64 id, const QString &message) {
+        if (id == m_requestId)
+            emit errorOccurred(message);
+    });
+    connect(m_worker, &RawTcpWorker::receiveSealed, this,
+            [this](quint64 id, bool incomplete) {
+        if (id != m_requestId)
+            return;
+        m_rxSealed = true;
+        m_incompleteRx = m_incompleteRx || incomplete;
+        emit rxSealedChanged(m_incompleteRx);
+    });
+    m_ioThread.start();
+    return true;
+}
 
 void RawTcpSession::setState(const QString &state)
 {

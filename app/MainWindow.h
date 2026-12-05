@@ -8,9 +8,11 @@
 #include "LocalShellSession.h"
 #include "SessionCatalogStore.h"
 #include "TerminalWidget.h"
+#include "ReceiveDrainGate.h"
 
 #include <QMap>
 #include <QMainWindow>
+#include <QSet>
 #include <QPointer>
 #include <memory>
 #include <optional>
@@ -24,6 +26,7 @@ class QLineEdit;
 class QSpinBox;
 class QGroupBox;
 class QDialog;
+class QCloseEvent;
 class SftpBrowserDialog;
 class SessionCatalogDialog;
 
@@ -34,6 +37,9 @@ class MainWindow final : public QMainWindow
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
 
 private:
     void refreshPorts();
@@ -68,6 +74,10 @@ private:
                                const QString &keyType, const QString &fingerprint);
     void showSftpCredentialsPrompt(quint64 requestId, bool privateKey);
     void closeSftpPrompt();
+    void beginAsyncClose();
+    void maybeAdvanceAsyncClose();
+    void handleAsyncShutdownFinished(QObject *owner);
+    void noteRxSealed(ByteSession *session, bool incomplete);
 
     SerialSession m_session;
     RawTcpSession m_tcpSession;
@@ -126,4 +136,14 @@ private:
     bool m_legacyNetworkAvailable = false;
     QString m_legacySerialFallbackNotice;
     QString m_sessionState = QStringLiteral("Disconnected");
+    QPointer<QDialog> m_closeProgress;
+    QLabel *m_closeProgressText = nullptr;
+    QSet<QObject *> m_pendingShutdowns;
+    bool m_closeRequested = false;
+    bool m_closeCommitted = false;
+    bool m_closePrimarySealed = false;
+    bool m_closeShutdownStarted = false;
+    bool m_closeRxIncomplete = false;
+    quint64 m_terminalGeneration = 0;
+    ReceiveDrainGate m_receiveDrainGate;
 };

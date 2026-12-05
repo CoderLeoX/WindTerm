@@ -111,10 +111,11 @@ publishing the new backend; writes during Opening remain rejected.
 On Windows versions before 11 24H2, `ClosePseudoConsole` may wait indefinitely.
 The worker timer and UI do not wait on that call; the session remains visibly
 `Closing`, and shared backend state/handles are retained while detached threads
-are alive. At application exit, cleanup waits off the UI thread and may remain
-pending until the OS call and output pump finish. The app does not terminate a
-thread that still uses a PTY or free its live handles. This is an observable
-platform limitation, not a bounded close-time guarantee.
+are alive. The main-window close coordinator keeps its non-modal progress window
+and event loop active until all workers report safe completion; it does not
+pretend that wrapping the blocking OS call makes shutdown bounded. The app does
+not terminate a thread that still uses a PTY or free its live handles. This is
+an observable platform limitation, not a bounded close-time guarantee.
 
 ## Verification
 

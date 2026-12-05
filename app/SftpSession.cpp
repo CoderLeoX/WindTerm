@@ -69,6 +69,11 @@ SftpSession::SftpSession(QObject *parent)
         if (id == m_requestId)
             emit errorOccurred(id, message);
     });
+    connect(&m_ioThread, &QThread::finished, this, [this] {
+        m_worker = nullptr;
+        m_shutdownRequested = false;
+        emit shutdownFinished();
+    });
     m_ioThread.start();
 }
 
@@ -86,7 +91,8 @@ bool SftpSession::connectToHost(const QString &host, quint16 port, const QString
                                 bool usePrivateKey, const QString &privateKeyPath,
                                 const QString &knownHostsPath)
 {
-    if (isOpening() || isConnected() || m_state == QStringLiteral("Closing"))
+    if (m_shutdownRequested || !ensureWorker()
+        || isOpening() || isConnected() || m_state == QStringLiteral("Closing"))
         return false;
     const QString normalizedHost = host.trimmed();
     const QString normalizedUser = username.trimmed();
@@ -270,6 +276,28 @@ void SftpSession::shutdown()
     QMetaObject::invokeMethod(m_worker, "shutdown", Qt::BlockingQueuedConnection);
 }
 
+void SftpSession::shutdownAsync()
+{
+    if (m_shutdownRequested)
+        return;
+    if (!m_worker || !m_ioThread.isRunning()) {
+        emit shutdownFinished();
+        return;
+    }
+    m_shutdownRequested = true;
+    if (m_state != QStringLiteral("Closing")
+        && m_state != QStringLiteral("Disconnected")
+        && m_state != QStringLiteral("Error")
+        && m_state != QStringLiteral("Cancelled")) {
+        m_worker->markCancelled(m_requestId, m_operationId);
+    }
+    SftpWorker *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [this, worker] {
+        worker->shutdown();
+        m_ioThread.quit();
+    }, Qt::QueuedConnection);
+}
+
 bool SftpSession::isOpening() const
 {
     return m_state == QStringLiteral("Opening") || m_state == QStringLiteral("Cancelling");
@@ -281,4 +309,75 @@ void SftpSession::setState(const QString &state)
         return;
     m_state = state;
     emit stateChanged(m_requestId, state);
+}
+
+bool SftpSession::ensureWorker()
+{
+    if (m_worker)
+        return m_ioThread.isRunning();
+    if (m_ioThread.isRunning())
+        return false;
+    m_worker = new SftpWorker;
+    m_worker->moveToThread(&m_ioThread);
+    connect(&m_ioThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(&m_ioThread, &QThread::started, m_worker, &SftpWorker::initialize);
+    connect(m_worker, &SftpWorker::stateChanged, this,
+            [this](quint64 id, const QString &state) {
+        if (id == m_requestId)
+            setState(state);
+    });
+    connect(m_worker, &SftpWorker::progressChanged, this,
+            [this](quint64 id, const QString &phase) {
+        if (id == m_requestId)
+            emit progressChanged(id, phase);
+    });
+    connect(m_worker, &SftpWorker::hostKeyVerificationRequested, this,
+            [this](quint64 id, const QString &host, quint16 port,
+                   const QString &type, const QString &fingerprint) {
+        if (id == m_requestId && isOpening())
+            emit hostKeyVerificationRequested(id, host, port, type, fingerprint);
+    });
+    connect(m_worker, &SftpWorker::credentialsRequested, this,
+            [this](quint64 id, bool privateKey) {
+        if (id == m_requestId && isOpening())
+            emit credentialsRequested(id, privateKey);
+    });
+    connect(m_worker, &SftpWorker::directoryPageReceived, this,
+            [this](quint64 id, quint64 op, const QByteArray &path,
+                   const QVector<SftpEntry> &entries, bool more, bool truncated) {
+        if (id == m_requestId && op == m_operationId)
+            emit directoryPageReceived(id, op, path, entries, more, truncated);
+    });
+    connect(m_worker, &SftpWorker::operationFinished, this,
+            [this](quint64 id, quint64 op, bool success, const QString &message) {
+        if (id == m_requestId && op == m_operationId) {
+            emit operationFinished(id, op, success, message);
+            m_operationId = 0;
+        }
+    });
+    connect(m_worker, &SftpWorker::overwriteConfirmationRequested, this,
+            [this](quint64 id, quint64 op, const QString &path) {
+        if (id == m_requestId && op == m_operationId)
+            emit overwriteConfirmationRequested(id, op, path);
+    });
+    connect(m_worker, &SftpWorker::transferProgress, this,
+            [this](quint64 id, quint64 op, quint64 completed, quint64 total) {
+        if (id == m_requestId && op == m_operationId)
+            emit transferProgress(id, op, completed, total);
+    });
+    connect(m_worker, &SftpWorker::transferFinished, this,
+            [this](quint64 id, quint64 op, bool success, const QString &message, bool mayRemain) {
+        if (id == m_requestId && op == m_operationId) {
+            emit transferFinished(id, op, success, message, mayRemain);
+            m_operationId = 0;
+        }
+    });
+    connect(m_worker, &SftpWorker::errorOccurred, this,
+            [this](quint64 id, const QString &message) {
+        if (id == m_requestId)
+            emit errorOccurred(id, message);
+    });
+    m_shutdownRequested = false;
+    m_ioThread.start();
+    return true;
 }

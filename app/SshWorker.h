@@ -7,6 +7,8 @@
 #include <QString>
 #include <atomic>
 
+#include "GenerationSealNotifier.h"
+
 #include <libssh/libssh.h>
 
 class QTimer;
@@ -43,6 +45,7 @@ signals:
                                       const QString &keyType, const QString &fingerprint);
     void credentialsRequested(quint64 requestId, bool privateKey);
     void errorOccurred(quint64 requestId, const QString &message);
+    void rxSealed(quint64 requestId, bool incomplete);
 
 private slots:
     void processPending();
@@ -79,6 +82,7 @@ private:
     void fail(const QString &message);
     void cancelCurrent();
     void closeHandles(bool countUnreadRx);
+    void sealReceive(bool incomplete);
     void wipeSecret();
     bool requestStillActive(quint64 requestId) const;
 
@@ -98,6 +102,9 @@ private:
     bool m_acceptWrites = false;
     bool m_initialized = false;
     bool m_shuttingDown = false;
+    bool m_rxSealed = true;
+    bool m_incompleteRx = false;
+    GenerationSealNotifier m_sealNotifier;
     bool m_resizePending = false;
     bool m_readStderrNext = false;
     bool m_cleanupUnreadBytesUnknown = false;

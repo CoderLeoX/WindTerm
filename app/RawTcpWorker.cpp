@@ -34,21 +34,28 @@ void RawTcpWorker::initialize()
 
     m_connectTimer = new QTimer(this);
     m_connectTimer->setSingleShot(true);
-    connect(m_connectTimer, &QTimer::timeout, this, [this] {
-        const quint64 id = m_activeRequestId;
-        if (m_socket->state() == QAbstractSocket::HostLookupState
-            || m_socket->state() == QAbstractSocket::ConnectingState) {
-            m_explicitClose = true;
-            clearGeneration(id);
-            m_socket->abort();
-            emit stateChanged(id, QStringLiteral("Error"));
-            emit errorOccurred(id, QStringLiteral("TCP connection timed out. Check the host, port, network route, and firewall, then retry."));
-        }
-    });
+    connect(m_connectTimer, &QTimer::timeout, this, &RawTcpWorker::handleConnectTimeout);
     m_writeTimer = new QTimer(this);
     m_writeTimer->setInterval(5);
     connect(m_writeTimer, &QTimer::timeout, this, &RawTcpWorker::drainWrites);
     m_writeTimer->start();
+}
+
+void RawTcpWorker::handleConnectTimeout()
+{
+    if (!m_socket)
+        return;
+    const quint64 id = m_activeRequestId;
+    if (m_socket->state() != QAbstractSocket::HostLookupState
+        && m_socket->state() != QAbstractSocket::ConnectingState)
+        return;
+    m_explicitClose = true;
+    readAvailable();
+    clearGeneration(id);
+    m_socket->abort();
+    sealReceive(id, false);
+    emit stateChanged(id, QStringLiteral("Error"));
+    emit errorOccurred(id, QStringLiteral("TCP connection timed out. Check the host, port, network route, and firewall, then retry."));
 }
 
 bool RawTcpWorker::enqueueWrite(const QByteArray &bytes, quint64 requestId)
@@ -71,6 +78,8 @@ QByteArray RawTcpWorker::takeReceivedBytes(int maxBytes)
 }
 
 int RawTcpWorker::bufferedReceiveBytes() const { QMutexLocker lock(&m_mutex); return m_rx.size(); }
+bool RawTcpWorker::rxSealed() const { QMutexLocker lock(&m_mutex); return m_rxSealed; }
+bool RawTcpWorker::incompleteRx() const { QMutexLocker lock(&m_mutex); return m_incompleteRx; }
 qint64 RawTcpWorker::receivedBytesDropped() const { QMutexLocker lock(&m_mutex); return m_rxDropped; }
 qint64 RawTcpWorker::txBytesDiscarded() const { QMutexLocker lock(&m_mutex); return m_txDiscarded; }
 qsizetype RawTcpWorker::pendingWriteBytes() const { QMutexLocker lock(&m_mutex); return m_tx.size() + m_outstanding + m_writeInProgress; }
@@ -80,13 +89,27 @@ void RawTcpWorker::connectToHost(const QString &host, quint16 port, int timeoutM
     Q_ASSERT(QThread::currentThread() == thread());
     if (m_shuttingDown || !m_socket || requestId < m_activeRequestId)
         return;
+    if (!rxSealed() || bufferedReceiveBytes() != 0) {
+        emit stateChanged(requestId, QStringLiteral("Error"));
+        emit errorOccurred(requestId, QStringLiteral("Previous TCP receive data must be drained before reconnecting."));
+        return;
+    }
     m_activeRequestId = requestId;
     m_explicitClose = true;
-    startGeneration(requestId);
+    if (!startGeneration(requestId)) {
+        emit stateChanged(requestId, QStringLiteral("Error"));
+        emit errorOccurred(requestId, QStringLiteral("Previous TCP receive generation has not been sealed and drained."));
+        return;
+    }
     if (m_socket->state() != QAbstractSocket::UnconnectedState)
         m_socket->abort();
-    // Drop bytes that may still have been buffered by the previous socket generation.
-    m_socket->readAll();
+    // The previous generation must have consumed both the facade RX queue and
+    // Qt's socket buffer. Refuse a new generation if any old bytes remain.
+    if (m_socket->bytesAvailable() > 0) {
+        finishConnection(requestId, QStringLiteral("Error"),
+                         QStringLiteral("The previous TCP socket still has unread bytes; drain the prior generation and retry."));
+        return;
+    }
     m_explicitClose = false;
     if (host.trimmed().isEmpty() || port == 0) {
         finishConnection(requestId, QStringLiteral("Error"),
@@ -105,9 +128,11 @@ void RawTcpWorker::disconnectSession(quint64 requestId)
     m_explicitClose = true;
     if (m_connectTimer)
         m_connectTimer->stop();
+    readAvailable();
     clearGeneration(requestId);
     if (m_socket && m_socket->state() != QAbstractSocket::UnconnectedState)
         m_socket->abort();
+    sealReceive(requestId, false);
     emit stateChanged(requestId, QStringLiteral("Disconnected"));
 }
 
@@ -119,21 +144,75 @@ void RawTcpWorker::shutdown()
     if (m_writeTimer)
         m_writeTimer->stop();
     m_explicitClose = true;
+    readAvailable();
     clearGeneration(m_activeRequestId);
     if (m_socket)
         m_socket->abort();
+    sealReceive(m_activeRequestId, false);
 }
 
 void RawTcpWorker::readAvailable()
 {
+    if (!m_socket)
+        return;
     const QByteArray bytes = m_socket->readAll();
+    if (!bytes.isEmpty()) {
+        appendReceivedBytes(bytes);
+        return;
+    }
+    if (!m_socket->isOpen()) {
+        const qint64 knownPending = m_socket->bytesAvailable();
+        if (knownPending > 0)
+            recordReceiveDrop(knownPending);
+        return;
+    }
+}
+
+void RawTcpWorker::appendReceivedBytes(const QByteArray &bytes)
+{
     if (bytes.isEmpty())
         return;
+    bool notifyIncomplete = false;
+    quint64 requestId = 0;
     QMutexLocker lock(&m_mutex);
-    const int keep = qBound(0, MaxRxBytes - m_rx.size(), bytes.size());
-    if (keep > 0)
-        m_rx.append(bytes.constData(), keep);
-    m_rxDropped += bytes.size() - keep;
+    if (m_rxSealed) {
+        m_rxDropped += bytes.size();
+        if (!m_incompleteRx) {
+            m_incompleteRx = true;
+            notifyIncomplete = true;
+            requestId = m_generation;
+        }
+    } else {
+        const int keep = qBound(0, MaxRxBytes - m_rx.size(), bytes.size());
+        if (keep > 0)
+            m_rx.append(bytes.constData(), keep);
+        m_rxDropped += bytes.size() - keep;
+        if (keep < bytes.size())
+            m_incompleteRx = true;
+    }
+    const bool incomplete = m_incompleteRx;
+    lock.unlock();
+    if (notifyIncomplete)
+        emit receiveSealed(requestId, incomplete);
+}
+
+void RawTcpWorker::recordReceiveDrop(qint64 count)
+{
+    if (count <= 0)
+        return;
+    bool notifyIncomplete = false;
+    quint64 requestId = 0;
+    {
+        QMutexLocker lock(&m_mutex);
+        m_rxDropped += count;
+        if (!m_incompleteRx) {
+            m_incompleteRx = true;
+            notifyIncomplete = m_rxSealed;
+            requestId = m_generation;
+        }
+    }
+    if (notifyIncomplete)
+        emit receiveSealed(requestId, true);
 }
 
 void RawTcpWorker::drainWrites()
@@ -196,8 +275,10 @@ void RawTcpWorker::handleSocketError()
     m_explicitClose = true;
     if (m_connectTimer)
         m_connectTimer->stop();
+    readAvailable();
     clearGeneration(id);
     m_socket->abort();
+    sealReceive(id, true);
     emit stateChanged(id, QStringLiteral("Error"));
     emit errorOccurred(id, QStringLiteral("TCP connection failed: %1. Check host name/address, port, route, firewall, and server availability, then reconnect. No encryption is used by this transport." ).arg(detail));
 }
@@ -215,6 +296,7 @@ void RawTcpWorker::handleDisconnected()
             m_connectTimer->stop();
         readAvailable();
         clearGeneration(closedId);
+        sealReceive(closedId, false);
         emit stateChanged(closedId, QStringLiteral("Disconnected"));
         return;
     }
@@ -225,26 +307,33 @@ void RawTcpWorker::handleDisconnected()
     const quint64 id = m_activeRequestId;
     readAvailable();
     clearGeneration(id);
+    sealReceive(id, false);
     emit stateChanged(id, QStringLiteral("Disconnected"));
 }
 
 void RawTcpWorker::finishConnection(quint64 requestId, const QString &state, const QString &message)
 {
     clearGeneration(requestId);
+    sealReceive(requestId, false);
     emit stateChanged(requestId, state);
     if (!message.isEmpty())
         emit errorOccurred(requestId, message);
 }
 
-void RawTcpWorker::startGeneration(quint64 requestId)
+bool RawTcpWorker::startGeneration(quint64 requestId)
 {
     QMutexLocker lock(&m_mutex);
+    if (!m_rxSealed || !m_rx.isEmpty())
+        return false;
     m_generation = requestId;
     m_acceptWrites = false;
     m_txDiscarded += m_tx.size() + m_outstanding;
     m_tx.clear();
     m_outstanding = 0;
     m_rx.clear();
+    m_rxSealed = false;
+    m_incompleteRx = false;
+    return true;
 }
 
 void RawTcpWorker::clearGeneration(quint64 requestId)
@@ -255,4 +344,24 @@ void RawTcpWorker::clearGeneration(quint64 requestId)
     m_txDiscarded += m_tx.size() + m_outstanding;
     m_tx.clear();
     m_outstanding = 0;
+}
+
+void RawTcpWorker::sealReceive(quint64 requestId, bool incomplete)
+{
+    bool emitSeal = false;
+    {
+        QMutexLocker lock(&m_mutex);
+        if (requestId != m_generation)
+            return;
+        if (!m_rxSealed) {
+            m_rxSealed = true;
+            m_incompleteRx = m_incompleteRx || incomplete;
+            emitSeal = true;
+        } else if (incomplete && !m_incompleteRx) {
+            m_incompleteRx = true;
+            emitSeal = true;
+        }
+    }
+    if (emitSeal)
+        emit receiveSealed(requestId, incompleteRx());
 }

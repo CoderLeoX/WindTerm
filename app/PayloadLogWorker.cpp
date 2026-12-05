@@ -42,6 +42,13 @@ bool PayloadLogWorker::enqueue(const Item &item, qsizetype byteCost)
 
 bool PayloadLogWorker::openLog(const QString &path)
 {
+    if (!isRunning()) {
+        {
+            QMutexLocker lock(&m_mutex);
+            m_stopping = false;
+        }
+        start();
+    }
     Item item;
     item.kind = Item::Kind::Open;
     item.path = path;
@@ -68,6 +75,13 @@ void PayloadLogWorker::closeLog()
     // Control items have a reserved path and do not consume the bounded record budget.
     m_queue.enqueue(item);
     m_ready.wakeOne();
+}
+
+void PayloadLogWorker::stopAsync()
+{
+    QMutexLocker lock(&m_mutex);
+    m_stopping = true;
+    m_ready.wakeAll();
 }
 
 void PayloadLogWorker::run()

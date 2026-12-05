@@ -143,6 +143,7 @@ add_executable(serial-session
     app/SessionProfileEditorDialog.cpp
     app/SessionProfileEditorDialog.h
     app/ByteSession.h
+    app/GenerationSealNotifier.h
     app/LocalShellSession.cpp
     app/LocalShellSession.h
     app/LocalShellWorker.cpp
@@ -251,6 +252,26 @@ if(BUILD_TESTING)
     )
     target_link_libraries(native-handle-transfer-tests PRIVATE Threads::Threads)
     add_test(NAME native-handle-transfer-vectors COMMAND native-handle-transfer-tests)
+
+    add_executable(session-lifecycle-tests
+        app/tests/SessionLifecycleTests.cpp
+        app/ByteSession.h
+        app/GenerationSealNotifier.h
+        app/PayloadLogWorker.cpp
+        app/PayloadLogWorker.h
+        app/RawTcpSession.cpp
+        app/RawTcpSession.h
+        app/RawTcpWorker.cpp
+        app/RawTcpWorker.h
+        app/ReceiveDrainGate.h
+        app/SerialPortWorker.cpp
+        app/SerialPortWorker.h
+        app/SerialSession.cpp
+        app/SerialSession.h
+    )
+    target_link_libraries(session-lifecycle-tests PRIVATE Qt5::Core Qt5::Network Qt5::SerialPort)
+    add_test(NAME session-lifecycle-vectors COMMAND session-lifecycle-tests)
+    set_tests_properties(session-lifecycle-vectors PROPERTIES TIMEOUT 15)
 
     if(UNIX AND LOCAL_SHELL_HAS_FORKPTY)
         add_executable(local-shell-integration-tests
