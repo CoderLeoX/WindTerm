@@ -159,11 +159,51 @@ bool SessionCatalogStore::open(const QString &directoryPath, QString *error)
         return false;
     }
     const QByteArray bytes = file.read(MaxCatalogBytes + 1);
+    int schemaVersion = 0;
     if (file.error() != QFileDevice::NoError || bytes.size() > MaxCatalogBytes
-        || !decode(bytes, &m_data, error))
+        || !decode(bytes, &m_data, error, &schemaVersion))
         return false;
     m_hasFile = true;
     m_open = true;
+    if (schemaVersion == 1) {
+        const QString backupPath = m_catalogPath + QStringLiteral(".v1.bak");
+        QFile backup(backupPath);
+        if (backup.exists()) {
+            const QFileInfo backupInfo(backupPath);
+            if (!backupInfo.isFile() || backupInfo.isSymLink()
+                || !securePath(backupPath, false, error)
+                || !backup.open(QIODevice::ReadOnly) || backup.read(MaxCatalogBytes + 1) != bytes) {
+                if (error) *error = QStringLiteral("Existing catalog migration backup does not match the original bytes; migration was stopped.");
+                close();
+                return false;
+            }
+        } else {
+            QSaveFile backupFile(backupPath);
+            backupFile.setDirectWriteFallback(false);
+            if (!backupFile.open(QIODevice::WriteOnly)
+#ifndef Q_OS_WIN
+                || !backupFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+#endif
+                || backupFile.write(bytes) != bytes.size() || !backupFile.commit()
+                || !securePath(backupPath, false, error)) {
+                if (error && error->isEmpty())
+                    *error = QStringLiteral("Could not create and verify the byte-preserving catalog migration backup.");
+                close();
+                return false;
+            }
+            QFile verify(backupPath);
+            if (!verify.open(QIODevice::ReadOnly) || verify.read(MaxCatalogBytes + 1) != bytes) {
+                if (error) *error = QStringLiteral("Catalog migration backup verification failed; original catalog was retained.");
+                close();
+                return false;
+            }
+        }
+        const SessionCatalogData original = m_data;
+        if (!commit(original, error)) {
+            close();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -225,7 +265,7 @@ QByteArray SessionCatalogStore::encode(const SessionCatalogData &catalog, QStrin
     QJsonArray imported;
     for (const QString &transport : catalog.legacyImportedTransports)
         imported.append(transport);
-    QJsonObject root{{QStringLiteral("schemaVersion"), 1},
+    QJsonObject root{{QStringLiteral("schemaVersion"), 2},
                      {QStringLiteral("selectedProfileId"), catalog.selectedProfileId.isEmpty()
                           ? QJsonValue(QJsonValue::Null) : QJsonValue(catalog.selectedProfileId)},
                      {QStringLiteral("legacyNetworkImportPending"), catalog.legacyNetworkImportPending},
@@ -237,7 +277,8 @@ QByteArray SessionCatalogStore::encode(const SessionCatalogData &catalog, QStrin
     return bytes.size() <= MaxCatalogBytes ? bytes : QByteArray();
 }
 
-bool SessionCatalogStore::decode(const QByteArray &bytes, SessionCatalogData *catalog, QString *error)
+bool SessionCatalogStore::decode(const QByteArray &bytes, SessionCatalogData *catalog, QString *error,
+                                 int *schemaVersion)
 {
     if (bytes.isEmpty() || bytes.size() > MaxCatalogBytes) {
         if (error) *error = QStringLiteral("Catalog must contain 1–1048576 bytes.");
@@ -254,7 +295,8 @@ bool SessionCatalogStore::decode(const QByteArray &bytes, SessionCatalogData *ca
                              QStringLiteral("legacyNetworkImportPending"),
                              QStringLiteral("legacyImportedTransports"), QStringLiteral("profiles")}, error))
         return false;
-    if (root.value(QStringLiteral("schemaVersion")).toInt(-1) != 1) {
+    const int version = root.value(QStringLiteral("schemaVersion")).toInt(-1);
+    if (version != 1 && version != 2) {
         if (error) *error = QStringLiteral("Catalog schema is unsupported; the original file was retained.");
         return false;
     }
@@ -291,6 +333,10 @@ bool SessionCatalogStore::decode(const QByteArray &bytes, SessionCatalogData *ca
         SessionProfile profile;
         if (!sessionProfileFromJson(value.toObject(), &profile, error))
             return false;
+        if (version == 1 && profile.transport == SessionTransport::LocalShell) {
+            if (error) *error = QStringLiteral("Schema v1 cannot contain Local Shell profiles.");
+            return false;
+        }
         decoded.profiles.append(profile);
     }
     QSet<QString> ids;
@@ -301,6 +347,8 @@ bool SessionCatalogStore::decode(const QByteArray &bytes, SessionCatalogData *ca
     if (!validateSessionCatalog(decoded, error))
         return false;
     *catalog = decoded;
+    if (schemaVersion)
+        *schemaVersion = version;
     return true;
 }
 

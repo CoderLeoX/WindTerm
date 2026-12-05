@@ -57,21 +57,31 @@ void roundTripAndSecretAllowlist()
     ssh.authMode = QStringLiteral("privateKey");
     ssh.privateKeyPath = QStringLiteral("/home/operator/.ssh/id_ed25519");
     catalog.profiles.append(ssh);
+    SessionProfile localShell;
+    localShell.id = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
+    localShell.name = QStringLiteral("Local Shell A");
+    localShell.transport = SessionTransport::LocalShell;
+    localShell.localShell = QStringLiteral("bash");
+    localShell.workingDirectory = QStringLiteral("/tmp");
+    catalog.profiles.append(localShell);
     catalog.selectedProfileId = ssh.id;
     catalog.legacyNetworkImportPending = true;
     catalog.legacyImportedTransports.append(QStringLiteral("rawTcp"));
 
     QString error;
     const QByteArray bytes = SessionCatalogStore::encode(catalog, &error);
-    expect(!bytes.isEmpty(), "encode four transport profiles");
+    expect(!bytes.isEmpty(), "encode five transport profiles");
     expect(!bytes.contains("secret-value") && !bytes.contains("private-passphrase")
                && !bytes.contains("bearer-token"), "serialized catalog contains no secret values");
     SessionCatalogData decoded;
     expect(SessionCatalogStore::decode(bytes, &decoded, &error), "decode catalog");
-    expect(decoded.profiles.size() == 4 && decoded.selectedProfileId == ssh.id,
+    expect(decoded.profiles.size() == 5 && decoded.selectedProfileId == ssh.id,
            "round-trip profile count and selection");
     expect(decoded.profiles.at(3).privateKeyPath == ssh.privateKeyPath,
            "SSH key path round-trips as non-secret metadata");
+    expect(decoded.profiles.at(4).localShell == QStringLiteral("bash")
+               && decoded.profiles.at(4).workingDirectory == QStringLiteral("/tmp"),
+           "Local Shell profile round-trips only shell and working directory");
     expect(decoded.legacyNetworkImportPending
                && decoded.legacyImportedTransports == QStringList{QStringLiteral("rawTcp")},
            "legacy import checkpoint round-trips for idempotent retry");
@@ -159,7 +169,7 @@ void strictParsingAndBounds()
     expect(!SessionCatalogStore::decode(unknown, &catalog, &error), "reject unknown secret field");
 
     QByteArray future = bytes;
-    future.replace("\"schemaVersion\":1", "\"schemaVersion\":99");
+    future.replace("\"schemaVersion\":2", "\"schemaVersion\":99");
     expect(!SessionCatalogStore::decode(future, &catalog, &error), "reject future schema");
 
     const QString duplicateId = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
@@ -201,6 +211,55 @@ void strictParsingAndBounds()
     incomplete.transport = SessionTransport::RawTcp;
     expect(validateSessionProfile(incomplete, &error, false), "allow incomplete network draft profile");
     expect(!validateSessionProfile(incomplete, &error, true), "reject incomplete draft at connect time");
+}
+
+void schemaV1MigrationPreservesBackupAndFailureBytes()
+{
+    SessionCatalogData catalog;
+    SessionProfile old = serialProfile(QStringLiteral("Old serial"));
+    catalog.profiles.append(old);
+    catalog.selectedProfileId = old.id;
+    QString error;
+    QByteArray v1 = SessionCatalogStore::encode(catalog, &error);
+    v1.replace("\"schemaVersion\":2", "\"schemaVersion\":1");
+    expect(!v1.isEmpty() && v1.contains("\"schemaVersion\":1"), "prepare legacy schema v1 fixture");
+
+    QTemporaryDir successfulDirectory;
+    const QString catalogPath = QDir(successfulDirectory.path()).filePath(QStringLiteral("profiles.json"));
+    QFile oldFile(catalogPath);
+    expect(oldFile.open(QIODevice::WriteOnly) && oldFile.write(v1) == v1.size(),
+           "write legacy catalog fixture");
+    oldFile.close();
+    SessionCatalogStore migrated;
+    expect(migrated.open(successfulDirectory.path(), &error), "open migrates v1 catalog to v2");
+    expect(migrated.data().profiles.size() == 1 && migrated.data().profiles.first().id == old.id
+               && migrated.data().selectedProfileId == old.id,
+           "schema migration preserves profile identity and selected profile");
+    QFile backup(QDir(successfulDirectory.path()).filePath(QStringLiteral("profiles.json.v1.bak")));
+    expect(backup.open(QIODevice::ReadOnly) && backup.readAll() == v1,
+           "schema migration keeps exact byte-for-byte v1 backup");
+    migrated.close();
+    QFile migratedFile(catalogPath);
+    expect(migratedFile.open(QIODevice::ReadOnly)
+               && migratedFile.readAll().contains("\"schemaVersion\":2"),
+           "successful migration commits schema v2 atomically");
+
+    QTemporaryDir failedDirectory;
+    const QString failedPath = QDir(failedDirectory.path()).filePath(QStringLiteral("profiles.json"));
+    QFile failedOld(failedPath);
+    expect(failedOld.open(QIODevice::WriteOnly) && failedOld.write(v1) == v1.size(),
+           "write second legacy fixture");
+    failedOld.close();
+    QFile badBackup(failedPath + QStringLiteral(".v1.bak"));
+    expect(badBackup.open(QIODevice::WriteOnly) && badBackup.write("not the original") > 0,
+           "write mismatched backup to force fail-closed migration");
+    badBackup.close();
+    SessionCatalogStore rejected;
+    expect(!rejected.open(failedDirectory.path(), &error),
+           "mismatched migration backup blocks catalog write");
+    QFile retained(failedPath);
+    expect(retained.open(QIODevice::ReadOnly) && retained.readAll() == v1,
+           "migration failure retains old catalog bytes for retry or older reader");
 }
 
 void atomicStoreAndSingleWriter()
@@ -271,6 +330,7 @@ int main(int argc, char **argv)
     roundTripAndSecretAllowlist();
     legacySerialMigrationVectors();
     strictParsingAndBounds();
+    schemaV1MigrationPreservesBackupAndFailureBytes();
     atomicStoreAndSingleWriter();
     corruptFileIsNotOverwritten();
     if (failures != 0)

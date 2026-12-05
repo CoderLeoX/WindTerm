@@ -32,4 +32,6 @@ private:
     QComboBox *m_flowControl = nullptr;
     QComboBox *m_authMode = nullptr;
     QSpinBox *m_port = nullptr;
+    QComboBox *m_localShell = nullptr;
+    QLineEdit *m_workingDirectory = nullptr;
 };

@@ -6,11 +6,38 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
+find_package(Threads REQUIRED)
 
 find_package(Qt5 5.15 REQUIRED COMPONENTS Core Gui Widgets SerialPort Network)
 find_package(libssh 0.12.2 REQUIRED CONFIG)
 
 include(CheckCXXSourceCompiles)
+
+if(UNIX AND NOT WIN32)
+    if(APPLE)
+        set(LOCAL_SHELL_PTY_HEADER "util.h")
+    else()
+        set(LOCAL_SHELL_PTY_HEADER "pty.h")
+    endif()
+    find_library(LOCAL_SHELL_UTIL_LIBRARY util REQUIRED)
+    set(CMAKE_REQUIRED_LIBRARIES ${LOCAL_SHELL_UTIL_LIBRARY})
+    check_cxx_source_compiles("#include <${LOCAL_SHELL_PTY_HEADER}>\nint main() { int master = -1; return forkpty(&master, nullptr, nullptr, nullptr); }"
+        LOCAL_SHELL_HAS_FORKPTY)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(NOT LOCAL_SHELL_HAS_FORKPTY)
+        message(FATAL_ERROR "Local Shell requires a platform forkpty implementation and its development headers.")
+    endif()
+endif()
+
+if(WIN32)
+    set(CMAKE_REQUIRED_DEFINITIONS -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00)
+    check_cxx_source_compiles("#include <windows.h>\n#include <processthreadsapi.h>\n#include <consoleapi3.h>\nint main() { HPCON console = nullptr; COORD size{80,24}; HANDLE in = nullptr, out = nullptr; return FAILED(CreatePseudoConsole(size, in, out, 0, &console)) ? 1 : (ResizePseudoConsole(console, size), ClosePseudoConsole(console), 0); }"
+        LOCAL_SHELL_HAS_CONPTY)
+    unset(CMAKE_REQUIRED_DEFINITIONS)
+    if(NOT LOCAL_SHELL_HAS_CONPTY)
+        message(FATAL_ERROR "Local Shell requires Windows SDK ConPTY APIs (Windows 10 1809 or newer SDK headers).")
+    endif()
+endif()
 
 if(NOT TARGET ssh)
     message(FATAL_ERROR "libssh 0.12.2 or newer must provide the shared CMake target 'ssh'.")
@@ -116,6 +143,13 @@ add_executable(serial-session
     app/SessionProfileEditorDialog.cpp
     app/SessionProfileEditorDialog.h
     app/ByteSession.h
+    app/LocalShellSession.cpp
+    app/LocalShellSession.h
+    app/LocalShellWorker.cpp
+    app/LocalShellWorker.h
+    app/AtomicSharedState.h
+    app/WriteGenerationGate.h
+    app/NativeHandleTransfer.h
     app/PayloadLogWorker.cpp
     app/PayloadLogWorker.h
     app/SerialPortWorker.cpp
@@ -159,10 +193,16 @@ target_link_libraries(serial-session PRIVATE
     Qt5::SerialPort
     Qt5::Network
     ssh
+    Threads::Threads
 )
+
+if(UNIX AND LOCAL_SHELL_UTIL_LIBRARY)
+    target_link_libraries(serial-session PRIVATE ${LOCAL_SHELL_UTIL_LIBRARY})
+endif()
 
 if(WIN32)
     target_link_libraries(serial-session PRIVATE Advapi32)
+    target_compile_definitions(serial-session PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 endif()
 
 install(TARGETS serial-session RUNTIME DESTINATION bin)
@@ -203,4 +243,29 @@ if(BUILD_TESTING)
     )
     target_link_libraries(sftp-transfer-api-tests PRIVATE Qt5::Core ssh)
     add_test(NAME sftp-transfer-api-vectors COMMAND sftp-transfer-api-tests)
+
+    add_executable(native-handle-transfer-tests
+        app/tests/NativeHandleTransferTests.cpp
+        app/AtomicSharedState.h
+        app/WriteGenerationGate.h
+    )
+    target_link_libraries(native-handle-transfer-tests PRIVATE Threads::Threads)
+    add_test(NAME native-handle-transfer-vectors COMMAND native-handle-transfer-tests)
+
+    if(UNIX AND LOCAL_SHELL_HAS_FORKPTY)
+        add_executable(local-shell-integration-tests
+            app/tests/LocalShellIntegrationTests.cpp
+            app/ByteSession.h
+            app/LocalShellSession.cpp
+            app/LocalShellSession.h
+            app/LocalShellWorker.cpp
+            app/LocalShellWorker.h
+        )
+        target_link_libraries(local-shell-integration-tests PRIVATE Qt5::Core Threads::Threads)
+        if(LOCAL_SHELL_UTIL_LIBRARY)
+            target_link_libraries(local-shell-integration-tests PRIVATE ${LOCAL_SHELL_UTIL_LIBRARY})
+        endif()
+        add_test(NAME local-shell-pty-integration COMMAND local-shell-integration-tests)
+        set_tests_properties(local-shell-pty-integration PROPERTIES TIMEOUT 45)
+    endif()
 endif()

@@ -1,17 +1,29 @@
-# Session Catalog v1
+# Session Catalog v1 and v2
 
-Session Catalog v1 stores named, single-window connection profiles for Serial,
-Raw TCP, Telnet, and SSH. It selects one profile for the next connection; it does
-not create concurrent tabs or sessions.
+Schema v1 stored named Serial, Raw TCP, Telnet, and SSH profiles. Schema v2 adds
+Local Shell metadata (`localShell` and `workingDirectory`) while preserving
+profile UUIDs and the selected profile ID. Both schemas select one profile for
+the next connection; neither creates concurrent tabs or sessions.
 
 ## Storage and validation
 
 The catalog is `profiles.json` under
-`QStandardPaths::AppConfigLocation/session-catalog/`. Schema version 1 uses
+`QStandardPaths::AppConfigLocation/session-catalog/`. Schema version 2 uses
 stable lowercase UUID profile IDs and an explicit nullable selected profile ID.
 The JSON parser accepts only documented fields for each transport. A profile
 cannot contain a password, passphrase, token, or other credential field. SSH
-username, auth choice, and private-key path are non-secret metadata.
+username, auth choice, and private-key path are non-secret metadata. Local Shell
+stores only a fixed shell identifier and working directory; inherited
+environment values and terminal payload are not stored.
+
+When a valid v1 catalog opens, the app first creates `profiles.json.v1.bak`
+through `QSaveFile` with direct-write fallback disabled, applies the platform
+private-file policy, and byte-compares the backup with the source. An existing
+backup must be a regular non-symlink private file and match byte-for-byte.
+Only then does a second atomic `QSaveFile` replace the catalog with schema v2.
+If backup verification or replacement fails, startup fails closed and the v1
+catalog remains readable. Unknown, malformed, or future schemas are never
+migrated or overwritten. Migration preserves every profile ID and selection.
 
 The file is limited to 1 MiB and 100 profiles. Profile names are limited to 128
 UTF-8 bytes; serial port names to 256; hosts to 255; SSH usernames to 256; and
@@ -86,7 +98,9 @@ secret-field exclusion, strict parsing, unknown/future schema rejection,
 duplicate IDs/names, explicit empty selection, bounds, legacy import markers,
 duplicate-copy isolation, owner-only Linux permissions, atomic replacement,
 corrupt-file preservation, and a competing second store that cannot overwrite
-the first writer.
+the first writer. Schema migration vectors verify byte-exact backup, preserved
+IDs/selection, atomic schema-v2 upgrade, and fail-closed behavior when an
+existing backup does not match the original file.
 
 The Linux CMake build and CTest vectors are the automated evidence for this
 milestone. Manual UI acceptance still needs to verify CRUD, explicit legacy

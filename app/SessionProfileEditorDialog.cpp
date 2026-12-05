@@ -12,6 +12,8 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <QDir>
+#include <QFileDialog>
 
 SessionProfileEditorDialog::SessionProfileEditorDialog(const SessionProfile &profile, QWidget *parent)
     : QDialog(parent), m_profile(profile)
@@ -59,6 +61,43 @@ SessionProfileEditorDialog::SessionProfileEditorDialog(const SessionProfile &pro
         form->addRow(QStringLiteral("Parity"), m_parity);
         form->addRow(QStringLiteral("Stop bits"), m_stopBits);
         form->addRow(QStringLiteral("Flow control"), m_flowControl);
+    } else if (profile.transport == SessionTransport::LocalShell) {
+        m_localShell = new QComboBox(this);
+#ifdef Q_OS_WIN
+        m_localShell->addItem(QStringLiteral("Command Prompt"), QStringLiteral("cmd"));
+        m_localShell->addItem(QStringLiteral("PowerShell"), QStringLiteral("powershell"));
+        m_localShell->addItem(QStringLiteral("PowerShell Core"), QStringLiteral("pwsh"));
+#else
+        m_localShell->addItem(QStringLiteral("Bash"), QStringLiteral("bash"));
+        m_localShell->addItem(QStringLiteral("Zsh"), QStringLiteral("zsh"));
+        m_localShell->addItem(QStringLiteral("PowerShell Core"), QStringLiteral("pwsh"));
+#endif
+        int shellIndex = m_localShell->findData(profile.localShell);
+        if (shellIndex < 0)
+            shellIndex = m_localShell->findData(
+#ifdef Q_OS_WIN
+                QStringLiteral("powershell")
+#else
+                QStringLiteral("bash")
+#endif
+            );
+        m_localShell->setCurrentIndex(shellIndex);
+        m_workingDirectory = new QLineEdit(profile.workingDirectory, this);
+        auto *browse = new QPushButton(QStringLiteral("Browse…"), this);
+        auto *row = new QHBoxLayout;
+        row->addWidget(m_workingDirectory, 1);
+        row->addWidget(browse);
+        connect(browse, &QPushButton::clicked, this, [this] {
+            const QString directory = QFileDialog::getExistingDirectory(this,
+                QStringLiteral("Choose working directory"), m_workingDirectory->text());
+            if (!directory.isEmpty()) m_workingDirectory->setText(directory);
+        });
+        form->addRow(QStringLiteral("Shell"), m_localShell);
+        form->addRow(QStringLiteral("Working directory"), row);
+        auto *notice = new QLabel(QStringLiteral(
+            "Runs with the application's current user identity and inherited environment; TERM is set to dumb. No administrator shell is provided."), this);
+        notice->setWordWrap(true);
+        form->addRow(notice);
     } else {
         m_host = new QLineEdit(profile.host, this);
         m_host->setObjectName(QStringLiteral("profileHost"));
@@ -118,6 +157,9 @@ SessionProfile SessionProfileEditorDialog::profile() const
         result.parity = m_parity->currentData().toString();
         result.stopBits = m_stopBits->currentData().toString();
         result.flowControl = m_flowControl->currentData().toString();
+    } else if (result.transport == SessionTransport::LocalShell) {
+        result.localShell = m_localShell->currentData().toString();
+        result.workingDirectory = m_workingDirectory->text().trimmed();
     } else {
         result.host = m_host->text();
         result.port = m_port->value();

@@ -5,6 +5,7 @@
 #include "TelnetSession.h"
 #include "SshSession.h"
 #include "SftpSession.h"
+#include "LocalShellSession.h"
 #include "SessionCatalogStore.h"
 #include "TerminalWidget.h"
 
@@ -73,12 +74,16 @@ private:
     TelnetSession m_telnetSession;
     SshSession m_sshSession;
     SftpSession m_sftpSession;
+    LocalShellSession m_localShellSession;
     ByteSession *m_activeSession = nullptr;
     QComboBox *m_transport = nullptr;
     QComboBox *m_profiles = nullptr;
     QGroupBox *m_serialConfig = nullptr;
     QGroupBox *m_tcpConfig = nullptr;
     QGroupBox *m_sshConfig = nullptr;
+    QGroupBox *m_localShellConfig = nullptr;
+    QComboBox *m_localShell = nullptr;
+    QLineEdit *m_localWorkingDirectory = nullptr;
     QLineEdit *m_host = nullptr;
     QSpinBox *m_tcpPort = nullptr;
     QLineEdit *m_sshUsername = nullptr;

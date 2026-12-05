@@ -78,6 +78,7 @@ QString sessionTransportId(SessionTransport transport)
     case SessionTransport::RawTcp: return QStringLiteral("rawTcp");
     case SessionTransport::Telnet: return QStringLiteral("telnet");
     case SessionTransport::Ssh: return QStringLiteral("ssh");
+    case SessionTransport::LocalShell: return QStringLiteral("localShell");
     }
     return {};
 }
@@ -89,6 +90,7 @@ QString sessionTransportLabel(SessionTransport transport)
     case SessionTransport::RawTcp: return QStringLiteral("Raw TCP");
     case SessionTransport::Telnet: return QStringLiteral("Telnet");
     case SessionTransport::Ssh: return QStringLiteral("SSH");
+    case SessionTransport::LocalShell: return QStringLiteral("Local Shell");
     }
     return QStringLiteral("Unknown");
 }
@@ -99,6 +101,7 @@ bool parseSessionTransport(const QString &id, SessionTransport *transport)
     else if (id == QStringLiteral("rawTcp")) *transport = SessionTransport::RawTcp;
     else if (id == QStringLiteral("telnet")) *transport = SessionTransport::Telnet;
     else if (id == QStringLiteral("ssh")) *transport = SessionTransport::Ssh;
+    else if (id == QStringLiteral("localShell")) *transport = SessionTransport::LocalShell;
     else return false;
     return true;
 }
@@ -140,6 +143,15 @@ bool validateSessionProfile(const SessionProfile &profile, QString *error, bool 
         }
         if (requireConnectable && profile.portName.isEmpty()) {
             if (error) *error = QStringLiteral("Select a serial port before connecting.");
+            return false;
+        }
+    } else if (profile.transport == SessionTransport::LocalShell) {
+        static const QSet<QString> shells{QStringLiteral("bash"), QStringLiteral("zsh"),
+                                          QStringLiteral("pwsh"), QStringLiteral("cmd"),
+                                          QStringLiteral("powershell")};
+        if (!shells.contains(profile.localShell) || !boundedUtf8(profile.workingDirectory, 4096)
+            || hasControl(profile.workingDirectory)) {
+            if (error) *error = QStringLiteral("Local Shell profile has an unsupported shell or invalid working directory.");
             return false;
         }
     } else {
@@ -207,6 +219,7 @@ bool validateSessionCatalog(const SessionCatalogData &catalog, QString *error)
     for (const QString &transport : catalog.legacyImportedTransports) {
         SessionTransport parsed;
         if (!parseSessionTransport(transport, &parsed) || parsed == SessionTransport::Serial
+            || parsed == SessionTransport::LocalShell
             || imported.contains(transport)) {
             if (error) *error = QStringLiteral("Legacy-import state contains an invalid transport.");
             return false;
@@ -228,6 +241,9 @@ QJsonObject sessionProfileToJson(const SessionProfile &profile)
         object.insert(QStringLiteral("parity"), profile.parity);
         object.insert(QStringLiteral("stopBits"), profile.stopBits);
         object.insert(QStringLiteral("flowControl"), profile.flowControl);
+    } else if (profile.transport == SessionTransport::LocalShell) {
+        object.insert(QStringLiteral("localShell"), profile.localShell);
+        object.insert(QStringLiteral("workingDirectory"), profile.workingDirectory);
     } else {
         object.insert(QStringLiteral("host"), profile.host);
         object.insert(QStringLiteral("port"), profile.port);
@@ -262,6 +278,12 @@ bool sessionProfileFromJson(const QJsonObject &object, SessionProfile *profile, 
             || !stringField(object, QStringLiteral("parity"), &profile->parity, true, error)
             || !stringField(object, QStringLiteral("stopBits"), &profile->stopBits, true, error)
             || !stringField(object, QStringLiteral("flowControl"), &profile->flowControl, true, error))
+            return false;
+    } else if (profile->transport == SessionTransport::LocalShell) {
+        keys.unite({QStringLiteral("localShell"), QStringLiteral("workingDirectory")});
+        if (!exactKeys(object, keys, error)
+            || !stringField(object, QStringLiteral("localShell"), &profile->localShell, true, error)
+            || !stringField(object, QStringLiteral("workingDirectory"), &profile->workingDirectory, true, error))
             return false;
     } else {
         keys.unite({QStringLiteral("host"), QStringLiteral("port")});

@@ -2,6 +2,7 @@
 #include "SessionProfileEditorDialog.h"
 
 #include <QInputDialog>
+#include <QDir>
 #include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
@@ -102,7 +103,8 @@ void SessionCatalogDialog::createProfile()
 {
     if (!m_store || !m_store->isWritable() || m_store->data().profiles.size() >= SessionCatalogStore::MaxProfiles)
         return;
-    const QStringList labels{QStringLiteral("Serial"), QStringLiteral("Raw TCP"), QStringLiteral("Telnet"), QStringLiteral("SSH")};
+    const QStringList labels{QStringLiteral("Serial"), QStringLiteral("Raw TCP"), QStringLiteral("Telnet"),
+                             QStringLiteral("SSH"), QStringLiteral("Local Shell")};
     bool ok = false;
     const QString label = QInputDialog::getItem(this, QStringLiteral("New profile"), QStringLiteral("Transport"), labels, 0, false, &ok);
     if (!ok) return;
@@ -112,6 +114,15 @@ void SessionCatalogDialog::createProfile()
     if (label == QStringLiteral("Raw TCP")) profile.transport = SessionTransport::RawTcp;
     else if (label == QStringLiteral("Telnet")) profile.transport = SessionTransport::Telnet;
     else if (label == QStringLiteral("SSH")) profile.transport = SessionTransport::Ssh;
+    else if (label == QStringLiteral("Local Shell")) {
+        profile.transport = SessionTransport::LocalShell;
+#ifdef Q_OS_WIN
+        profile.localShell = QStringLiteral("powershell");
+#else
+        profile.localShell = QStringLiteral("bash");
+#endif
+        profile.workingDirectory = QDir::homePath();
+    }
     SessionProfileEditorDialog editor(profile, this);
     if (editor.exec() != QDialog::Accepted) return;
     profile = editor.profile();

@@ -28,7 +28,8 @@ public:
     QString directoryPath() const { return m_directoryPath; }
 
     static QByteArray encode(const SessionCatalogData &catalog, QString *error);
-    static bool decode(const QByteArray &bytes, SessionCatalogData *catalog, QString *error);
+    static bool decode(const QByteArray &bytes, SessionCatalogData *catalog, QString *error,
+                       int *schemaVersion = nullptr);
 
 private:
     bool securePath(const QString &path, bool directory, QString *error) const;

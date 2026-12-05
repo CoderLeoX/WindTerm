@@ -1,0 +1,40 @@
+#pragma once
+
+#include "ByteSession.h"
+
+#include <QThread>
+#include <atomic>
+
+class LocalShellWorker;
+
+class LocalShellSession final : public ByteSession
+{
+    Q_OBJECT
+public:
+    explicit LocalShellSession(QObject *parent = nullptr);
+    ~LocalShellSession() override;
+
+    bool start(const QString &shell, const QString &workingDirectory, int columns, int rows);
+    bool resize(int columns, int rows);
+    void disconnectSession() override;
+    QString sessionState() const override { return m_state; }
+    bool isConnected() const override;
+    bool isOpening() const override;
+    qint64 sendBytes(const QByteArray &bytes) override;
+    QByteArray takeReceivedBytes(int maxBytes) override;
+    int bufferedReceiveBytes() const override;
+    qint64 receivedBytesDropped() const override;
+    qint64 txBytesDiscarded() const override;
+    qint64 logBytesDropped() const override { return 0; }
+    qsizetype pendingWriteBytes() const override;
+    void shutdown();
+
+private:
+    LocalShellWorker *m_worker = nullptr;
+    QThread m_ioThread;
+    std::atomic<quint64> m_generation{0};
+    quint64 m_activeGeneration = 0;
+    QString m_state = QStringLiteral("Disconnected");
+    int m_columns = 80;
+    int m_rows = 24;
+};

@@ -31,6 +31,13 @@
 #include <utility>
 #include <algorithm>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 bool setComboData(QComboBox *combo, const QVariant &value)
@@ -52,6 +59,28 @@ QString parityName(int value)
     case QSerialPort::MarkParity: return QStringLiteral("mark");
     }
     return {};
+}
+
+bool processIsElevated(bool *known = nullptr)
+{
+#ifdef Q_OS_WIN
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        if (known) *known = false;
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD bytes = 0;
+    const bool queried = GetTokenInformation(token, TokenElevation, &elevation,
+                                              sizeof(elevation), &bytes) != 0;
+    const bool elevated = queried && elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    if (known) *known = queried && bytes == sizeof(elevation);
+    return elevated;
+#else
+    if (known) *known = true;
+    return false;
+#endif
 }
 
 QString stopBitsName(int value)
@@ -113,6 +142,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_transport->addItem(QStringLiteral("Raw TCP (unencrypted)"), QStringLiteral("TCP"));
     m_transport->addItem(QStringLiteral("Telnet (unencrypted)"), QStringLiteral("Telnet"));
     m_transport->addItem(QStringLiteral("SSH (encrypted; TERM=dumb)"), QStringLiteral("SSH"));
+    m_transport->addItem(QStringLiteral("Local Shell (TERM=dumb)"), QStringLiteral("Local Shell"));
     m_transport->setEnabled(false);
     layout->addWidget(m_transport);
 
@@ -210,6 +240,41 @@ MainWindow::MainWindow(QWidget *parent)
     m_sshConfig->hide();
     layout->addWidget(m_sshConfig);
 
+    m_localShellConfig = new QGroupBox(QStringLiteral("Local Shell · TERM=dumb · current user"), central);
+    auto *localForm = new QFormLayout(m_localShellConfig);
+    m_localShell = new QComboBox(m_localShellConfig);
+#ifdef Q_OS_WIN
+    m_localShell->addItem(QStringLiteral("Command Prompt"), QStringLiteral("cmd"));
+    m_localShell->addItem(QStringLiteral("PowerShell"), QStringLiteral("powershell"));
+    m_localShell->addItem(QStringLiteral("PowerShell Core"), QStringLiteral("pwsh"));
+#else
+    m_localShell->addItem(QStringLiteral("Bash"), QStringLiteral("bash"));
+    m_localShell->addItem(QStringLiteral("Zsh"), QStringLiteral("zsh"));
+    m_localShell->addItem(QStringLiteral("PowerShell Core"), QStringLiteral("pwsh"));
+#endif
+    m_localWorkingDirectory = new QLineEdit(m_localShellConfig);
+    auto *browseWorkingDirectory = new QPushButton(QStringLiteral("Browse…"), m_localShellConfig);
+    auto *workingDirectoryRow = new QHBoxLayout;
+    workingDirectoryRow->addWidget(m_localWorkingDirectory, 1);
+    workingDirectoryRow->addWidget(browseWorkingDirectory);
+    localForm->addRow(QStringLiteral("Shell"), m_localShell);
+    localForm->addRow(QStringLiteral("Working directory"), workingDirectoryRow);
+    auto *identityNote = new QLabel(QStringLiteral(
+        "Runs as the application's current user. If the application is elevated, the shell inherits that identity. No administrator-shell mode is provided."), m_localShellConfig);
+    identityNote->setWordWrap(true);
+    localForm->addRow(identityNote);
+    connect(browseWorkingDirectory, &QPushButton::clicked, this, [this] {
+        const QString directory = QFileDialog::getExistingDirectory(this,
+            QStringLiteral("Choose working directory"), m_localWorkingDirectory->text());
+        if (!directory.isEmpty()) m_localWorkingDirectory->setText(directory);
+    });
+    connect(m_localShell, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this] { markProfileDirty(); });
+    connect(m_localWorkingDirectory, &QLineEdit::textChanged, this,
+            [this] { markProfileDirty(); });
+    m_localShellConfig->hide();
+    layout->addWidget(m_localShellConfig);
+
     m_connectionSummary = new QLabel(central);
     m_connectionSummary->setWordWrap(true);
     layout->addWidget(m_connectionSummary);
@@ -276,6 +341,8 @@ MainWindow::MainWindow(QWidget *parent)
             m_tcpSession.disconnectSession();
         else if (m_activeSession == &m_telnetSession)
             m_telnetSession.disconnectSession();
+        else if (m_activeSession == &m_localShellSession)
+            m_localShellSession.disconnectSession();
         else if (m_sshSession.isOpening()) {
             m_sshSession.cancelOpening();
             closeSshPrompt();
@@ -294,6 +361,7 @@ MainWindow::MainWindow(QWidget *parent)
             [this](int columns, int rows) {
         m_telnetSession.setWindowSize(columns, rows);
         m_sshSession.setWindowSize(columns, rows);
+        m_localShellSession.resize(columns, rows);
     });
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
     const auto updateSummary = [this] { markProfileDirty(); };
@@ -311,6 +379,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_tcpSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_telnetSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_sshSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
+    connect(&m_localShellSession, &ByteSession::countersChanged, this, &MainWindow::updateCounters);
     connect(&m_session, &ByteSession::stateChanged, this, [this](const QString &state) {
         handleSessionState(&m_session, state);
     });
@@ -325,6 +394,9 @@ MainWindow::MainWindow(QWidget *parent)
         if (state != QStringLiteral("Opening") && state != QStringLiteral("Cancelling"))
             closeSshPrompt();
     });
+    connect(&m_localShellSession, &ByteSession::stateChanged, this, [this](const QString &state) {
+        handleSessionState(&m_localShellSession, state);
+    });
     connect(&m_session, &ByteSession::errorOccurred, this, [this](const QString &message) {
         QMessageBox::warning(this, QStringLiteral("Serial session"), message);
     });
@@ -336,6 +408,9 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(&m_sshSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
         statusBar()->showMessage(QStringLiteral("SSH: %1").arg(message), 12000);
+    });
+    connect(&m_localShellSession, &ByteSession::errorOccurred, this, [this](const QString &message) {
+        statusBar()->showMessage(QStringLiteral("Local Shell: %1").arg(message), 15000);
     });
     connect(&m_sshSession, &SshSession::progressChanged, this, [this](const QString &phase) {
         if (m_activeSession == &m_sshSession)
@@ -390,6 +465,7 @@ MainWindow::~MainWindow()
     m_tcpSession.disconnectSession();
     m_telnetSession.disconnectSession();
     m_sshSession.disconnectSession();
+    m_localShellSession.shutdown();
     closeSshPrompt();
     m_session.stopPayloadLog();
 }
@@ -545,6 +621,7 @@ ByteSession *MainWindow::sessionForTransport(SessionTransport transport)
     case SessionTransport::RawTcp: return &m_tcpSession;
     case SessionTransport::Telnet: return &m_telnetSession;
     case SessionTransport::Ssh: return &m_sshSession;
+    case SessionTransport::LocalShell: return &m_localShellSession;
     }
     return nullptr;
 }
@@ -597,7 +674,8 @@ void MainWindow::applyProfileToForm(const SessionProfile &profile)
     m_loadingProfile = true;
     const QString transportKey = profile.transport == SessionTransport::Serial ? QStringLiteral("Serial")
         : profile.transport == SessionTransport::RawTcp ? QStringLiteral("TCP")
-        : profile.transport == SessionTransport::Telnet ? QStringLiteral("Telnet") : QStringLiteral("SSH");
+        : profile.transport == SessionTransport::Telnet ? QStringLiteral("Telnet")
+        : profile.transport == SessionTransport::Ssh ? QStringLiteral("SSH") : QStringLiteral("Local Shell");
     setComboData(m_transport, transportKey);
     if (profile.transport == SessionTransport::Serial) {
         if (!profile.portName.isEmpty() && m_port->findData(profile.portName) < 0)
@@ -608,6 +686,9 @@ void MainWindow::applyProfileToForm(const SessionProfile &profile)
         setComboData(m_parity, parityValue(profile.parity));
         setComboData(m_stopBits, stopBitsValue(profile.stopBits));
         setComboData(m_flowControl, flowControlValue(profile.flowControl));
+    } else if (profile.transport == SessionTransport::LocalShell) {
+        setComboData(m_localShell, profile.localShell);
+        m_localWorkingDirectory->setText(profile.workingDirectory);
     } else {
         m_host->setText(profile.host);
         m_tcpPort->setValue(profile.port);
@@ -621,8 +702,11 @@ void MainWindow::applyProfileToForm(const SessionProfile &profile)
         }
     }
     m_serialConfig->setVisible(profile.transport == SessionTransport::Serial);
-    m_tcpConfig->setVisible(profile.transport != SessionTransport::Serial);
     m_sshConfig->setVisible(profile.transport == SessionTransport::Ssh);
+    m_tcpConfig->setVisible(profile.transport == SessionTransport::RawTcp
+                             || profile.transport == SessionTransport::Telnet
+                             || profile.transport == SessionTransport::Ssh);
+    m_localShellConfig->setVisible(profile.transport == SessionTransport::LocalShell);
     const bool activeSsh = hasBusySession() && m_activeProfileSnapshot
         && m_activeProfileSnapshot->transport == SessionTransport::Ssh;
     m_sftpButton->setVisible(profile.transport == SessionTransport::Ssh || activeSsh);
@@ -664,6 +748,9 @@ SessionProfile MainWindow::profileFromForm() const
         profile.parity = parityName(m_parity->currentData().toInt());
         profile.stopBits = stopBitsName(m_stopBits->currentData().toInt());
         profile.flowControl = flowControlName(m_flowControl->currentData().toInt());
+    } else if (profile.transport == SessionTransport::LocalShell) {
+        profile.localShell = m_localShell->currentData().toString();
+        profile.workingDirectory = m_localWorkingDirectory->text().trimmed();
     } else {
         profile.host = m_host->text();
         profile.port = m_tcpPort->value();
@@ -737,6 +824,10 @@ QString MainWindow::describeProfile(const SessionProfile &profile) const
     if (profile.transport == SessionTransport::Ssh)
         return QStringLiteral("SSH %1:%2 · %3 · user %4 · TERM=dumb")
             .arg(profile.host).arg(profile.port).arg(profile.authMode, profile.username);
+    if (profile.transport == SessionTransport::LocalShell)
+        return QStringLiteral("Local Shell · %1 · %2 · TERM=dumb · current user")
+            .arg(profile.localShell, profile.workingDirectory.isEmpty()
+                 ? QDir::homePath() : profile.workingDirectory);
     return QStringLiteral("%1 %2:%3 · %4")
         .arg(sessionTransportLabel(profile.transport), profile.host).arg(profile.port)
         .arg(profile.transport == SessionTransport::Telnet ? QStringLiteral("unencrypted") : QStringLiteral("unencrypted byte stream"));
@@ -897,6 +988,24 @@ void MainWindow::connectOrDisconnect()
         QMessageBox::information(this, QStringLiteral("Profile needs attention"), validationError);
         return;
     }
+#ifdef Q_OS_WIN
+    if (snapshot.transport == SessionTransport::LocalShell) {
+        bool elevationKnown = false;
+        const bool elevated = processIsElevated(&elevationKnown);
+        if (!elevationKnown) {
+            QMessageBox::critical(this, QStringLiteral("Could not verify application identity"),
+                QStringLiteral("Windows could not confirm whether this application is elevated. Local Shell was not started."));
+            return;
+        }
+        if (elevated) {
+            const auto choice = QMessageBox::warning(this, QStringLiteral("Elevated Local Shell"),
+                QStringLiteral("This application is running elevated. The Local Shell will inherit that elevated identity. Continue?"),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+            if (choice != QMessageBox::Yes)
+                return;
+        }
+    }
+#endif
     m_activeProfileSnapshot = snapshot;
     m_activeProfileId = snapshot.id;
     m_activeSession = sessionForTransport(snapshot.transport);
@@ -919,12 +1028,17 @@ void MainWindow::connectOrDisconnect()
         started = m_sshSession.connectToHost(snapshot.host, static_cast<quint16>(snapshot.port),
             snapshot.username, usePrivateKey, snapshot.privateKeyPath,
             m_terminal->cellColumns(), m_terminal->cellRows());
-    } else {
+    } else if (snapshot.transport == SessionTransport::LocalShell) {
+        started = m_localShellSession.start(snapshot.localShell, snapshot.workingDirectory,
+            m_terminal->cellColumns(), m_terminal->cellRows());
+    } else if (snapshot.transport == SessionTransport::Serial) {
         started = m_session.connectPort(snapshot.portName, snapshot.baudRate,
             static_cast<QSerialPort::DataBits>(snapshot.dataBits),
             static_cast<QSerialPort::Parity>(parityValue(snapshot.parity)),
             static_cast<QSerialPort::StopBits>(stopBitsValue(snapshot.stopBits)),
             static_cast<QSerialPort::FlowControl>(flowControlValue(snapshot.flowControl)));
+    } else {
+        statusBar()->showMessage(QStringLiteral("Unsupported profile transport; no connection was started."));
     }
     if (!started) {
         m_activeProfileSnapshot.reset();

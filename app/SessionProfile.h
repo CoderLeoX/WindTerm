@@ -9,7 +9,8 @@ enum class SessionTransport {
     Serial,
     RawTcp,
     Telnet,
-    Ssh
+    Ssh,
+    LocalShell
 };
 
 struct SessionProfile
@@ -30,6 +31,9 @@ struct SessionProfile
     QString username;
     QString authMode = QStringLiteral("password");
     QString privateKeyPath;
+
+    QString localShell;
+    QString workingDirectory;
 };
 
 struct SessionCatalogData

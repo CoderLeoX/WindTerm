@@ -1,0 +1,142 @@
+# Local Shell / PTY v1
+
+This is an app-owned local terminal session implementation. It does not reuse
+the public WindTerm PTY components or claim to match WindTerm behavior.
+
+## Scope and user contract
+
+The app has one active Local Shell session. The user selects one fixed shell ID
+and a working directory in the session profile:
+
+- Linux/macOS: `bash`, `zsh`, or `pwsh`.
+- Windows: `cmd`, `powershell`, or `pwsh`.
+
+The executable must be installed and discoverable. A missing shell or invalid
+working directory produces an error; the app never silently starts a different
+shell. The child inherits the application's environment, with `TERM=dumb`
+overridden. No environment values, terminal input/output payloads, passwords,
+or passphrases are stored or logged. The PTY merges stdout and stderr. The
+limited terminal profile does not promise xterm or full-screen TUI behavior.
+
+Local Shell is saved in Session Catalog schema v2 using only shell ID and
+working directory. A valid v1 catalog is byte-backed up and atomically upgraded
+without changing profile UUIDs or the selected profile; see
+[`session-catalog-v1.md`](session-catalog-v1.md). Active sessions use the
+captured profile snapshot. Editing or switching a profile cannot retarget the
+running shell.
+
+The child runs as the application identity. Windows has no separate
+administrator-shell UI; if the app token is elevated, the app asks before
+launching a shell with that same elevated identity. Windows administrator Shell
+parity remains a separate future task.
+
+## Ownership and queues
+
+`LocalShellSession` implements `ByteSession`. `MainWindow` owns the facade and
+keeps `TerminalParser`, `TerminalModel`, and `TerminalWidget` on the UI thread.
+One `LocalShellWorker` on its I/O thread owns platform process and PTY
+operations. `sendBytes()` is called only by the UI thread. Each open gets a
+monotonic generation; the worker-side atomic generation/open gate rejects
+stale or post-close writes while holding the TX queue lock, so a close cannot
+clear the queue and then accept an old-generation append.
+
+The RX queue is capped at 1 MiB and drops newest bytes on overflow, counting
+known dropped bytes. The UI's existing 16 ms timer is the only consumer and
+takes at most 64 KiB per tick. The application TX queue is capped at 1 MiB;
+excess input is rejected with a status error. OS PTY/pipe buffers are separate
+kernel buffers and are not included in the application queue count. A closing
+generation remains active until the worker has drained output and the UI has
+consumed the RX queue; then `finishInput()` runs once and the generation can be
+retired. A new connection resets parser and both terminal screens before RX.
+
+## POSIX backend
+
+Linux uses `forkpty()` from `libutil` and `<pty.h>`; macOS uses the native
+`forkpty()` declaration from `<util.h>` and its `libutil`. argv, environment,
+absolute working directory, and the close-on-exec startup error pipe are built
+before `forkpty()`. In the child, the implementation only closes the unused
+error-pipe end, calls `chdir()`, `execve()`, writes an errno value to the pipe
+on failure, then calls `_exit()`. The PTY library establishes the controlling
+terminal and standard descriptors. No Qt call, allocation, lock, or application
+logging occurs in the child path.
+
+The parent uses a nonblocking PTY master. It drains at most 64 KiB per 10 ms
+worker tick, writes bounded queued input, polls child exit, and applies resize
+through `TIOCSWINSZ`. Closing signals the shell PID, its initial process group,
+and the foreground process group obtained from the PTY, after confirming the
+PTY session identity. It sends SIGHUP, then SIGTERM after 1 second, then SIGKILL
+after 2 seconds; after 5 seconds it reports incomplete output/possible detached
+or untracked descendants and closes its PTY. There is no portable signal to an
+entire session, and v1 does not enumerate arbitrary background descendants.
+The implementation never signals the application's own process group or the
+special `kill(-1, ...)` target.
+
+## Windows ConPTY backend
+
+Windows creates the process with `CREATE_SUSPENDED`, assigns it to a private
+Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and only then calls
+`ResumeThread`. Assignment or resume failure terminates and waits for the
+suspended child; it does not start outside the Job. If the parent application's
+Job restrictions prevent safe assignment, startup fails closed.
+The app resolves ConPTY entry points at runtime and reports an unavailable API
+instead of failing to load on Windows releases without ConPTY.
+
+The ConPTY input pump owns the app-to-pseudoconsole pipe write endpoint. The
+output pump owns the pseudoconsole-to-app read endpoint. The opposite endpoints
+passed to `CreatePseudoConsole` are closed in the parent after process startup.
+The control path is separate from both pumps and resize calls. On close, new TX
+stops, queued TX is counted as discarded, the input pump closes its endpoint,
+and a detached control thread calls `ClosePseudoConsole` while the output pump
+continues reading. The worker clears its HPCON owner slot and captures the
+handle before starting that control thread; queued resize calls are serialized
+on the worker and return once the session leaves Connected. The close thread
+never reads or writes the worker's HPCON slot. A delayed Job termination
+requests child cleanup. Only after `ClosePseudoConsole` returns, output reaches
+pipe EOF, the input pump finishes,
+and the process exits does the worker report `Disconnected`. The UI continues
+to consume the same closing generation's RX bytes; the receive queue is not
+cleared when state becomes disconnected.
+
+Each Windows session generation publishes a fresh backend object through an
+atomic `shared_ptr` snapshot slot. UI queue accessors and worker operations
+hold a local snapshot; pumps, detached close calls, and shutdown reapers retain
+only the backend they captured. A retry never resets or reuses the prior
+generation's completion flags or queues, so a late `ClosePseudoConsole`
+completion cannot mark a newer session closed.
+The TX enqueue path checks the captured backend's immutable generation while
+holding its queue mutex, then checks the shared generation/open gate before
+appending. Generation handoff closes that gate under the old queue mutex before
+publishing the new backend; writes during Opening remain rejected.
+
+On Windows versions before 11 24H2, `ClosePseudoConsole` may wait indefinitely.
+The worker timer and UI do not wait on that call; the session remains visibly
+`Closing`, and shared backend state/handles are retained while detached threads
+are alive. At application exit, cleanup waits off the UI thread and may remain
+pending until the OS call and output pump finish. The app does not terminate a
+thread that still uses a PTY or free its live handles. This is an observable
+platform limitation, not a bounded close-time guarantee.
+
+## Verification
+
+The Linux-only project integration vector uses the app's own `LocalShellSession`
+and a temporary Bash PTY. It checks selected cwd, `TERM=dumb`, resize dimensions,
+Ctrl-C recovery, 1 MiB RX overflow accounting, final output before close, queue
+drain, cancel-before-open generation handling, unknown-shell rejection without
+fallback, and foreground-process cleanup. The catalog vector checks v1 byte backup,
+ID/selection preservation, v2 rewrite, and fail-closed backup mismatch.
+
+Run from a configured Linux build directory:
+
+```sh
+cmake --build /tmp/serial-session-build --parallel 2
+ctest --test-dir /tmp/serial-session-build --output-on-failure
+```
+
+Linux source build and project vectors are the only platform evidence currently
+available. Windows still requires native SDK compilation and runtime acceptance
+for suspended creation, Job assignment failure, ConPTY pipes, resize, closing
+generation tail drain, old/new Windows close behavior, elevation warning, and
+process-tree cleanup. macOS still requires native configure/build, shell
+discovery, `forkpty`/libutil linkage, resize, signals, close drain, and supported
+shell testing. The Windows administrator-shell/elevation workflow is not in
+v1. No WindTerm sample was run.
