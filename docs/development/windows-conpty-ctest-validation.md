@@ -80,8 +80,8 @@ to remain null. The parent `STARTUPINFOEX` supplied to `CreateProcessW` did have
 reported fields were non-null. The control's stdout and `CONOUT$` markers were
 captured, the bounded stdin probe completed with the expected token, and the
 child standard handles did not alias the valid parent standard handles. The
-next diagnostic candidate asserts the parent startup structure configuration;
-the child's reported startup flag and `hStd*` values are observations only. It
+current candidate asserts the parent startup structure configuration; the
+child's reported startup flag and `hStd*` values are observations only. It
 preserves the marker, input, and handle-identity checks.
 
 The production ConPTY integration test was the other failure in run #19. The
@@ -91,18 +91,22 @@ zero. Its launch used `C:\Windows\system32\cmd.exe` with no arguments
 (command line `"C:/Windows/system32/cmd.exe"`). The diagnostic's current cmd
 case likewise used no arguments and exited 0 at about 13 ms; the test-only
 `/D /K "echo WT_CMD_DIAGNOSTIC_READY"` case exited 1 at about 13 ms. These
-observations do not explain the cmd exit and do not support changing the
-product's default cmd arguments. The cmd startup cause remains unknown. The
-next discriminating diagnostic is to launch test-only `cmd.exe /K` and
-`cmd.exe /D /K` without a command string through the same ConPTY path, observe
-bounded process/prompt readiness, then send a fixed input command and record
-only whether its marker returns. This separates the current no-argument
-behavior from explicit persistence and AutoRun suppression, without changing
-the product's default shell or exposing arbitrary output.
+observations do not explain the cmd exit or establish whether `/K` fixes it;
+the startup cause remains unknown. Run #19 reported both AutoRun registry
+entries absent. The next candidate adds test-only
+`cmd.exe /K` and `cmd.exe /D /K` cases, both without a startup command string,
+through the same ConPTY path. At 300 ms, if each process remains alive, the
+harness sends `echo WT_CMD_PERSISTENCE_CANARY` through ConPTY input and records
+only write status and whether the fixed marker appears in captured output; raw
+shell output is not logged. Comparing baseline, `/K`, and `/D /K` distinguishes
+explicit persistence behavior from AutoRun suppression while avoiding the
+quoted startup-command confound in run #19. The product cmd profile candidate
+adds `/K` to keep the command processor available for interactive use, but the
+Windows runtime result remains pending.
 
-The corrected diagnostic assertion is a test-only change. This candidate has
-not been compiled or run on Windows; Linux CTest does not compile or execute
-the Windows-only code.
+The corrected diagnostic assertion is test-only. The current candidate also
+adds the cmd probe and product `/K` argument; it has not been compiled or run
+on Windows. Linux CTest does not compile or execute the Windows-only code.
 
 The hypothesis is supported by the redirected-parent behavior discussed in
 [Microsoft Terminal issue #11276](https://github.com/microsoft/terminal/issues/11276)
@@ -156,8 +160,10 @@ The Windows workflow also registers `windows-conpty-launch-diagnostic`, a
 standalone Windows-only harness with no product-facing injection API. It runs
 a deterministic child that writes a marker and waits under both no-Job and
 `KILL_ON_JOB_CLOSE` Job configurations, then runs the current pwsh/cmd command
-lines and test-only startup-script-disabled variants (`-NoProfile` for pwsh;
-`/D /K "echo WT_CMD_DIAGNOSTIC_READY"` for cmd). The harness logs resolved
+lines and test-only startup variants (`-NoProfile` for pwsh; no-argument,
+`/K`, and `/D /K` for cmd). The two cmd persistence cases send a fixed typed
+canary after bounded survival; output is reduced to counts and marker status.
+The harness logs resolved
 executable, arguments, command line, working directory, environment variable
 names only, AutoRun value presence without contents, PowerShell profile paths
 and existence without contents, process exit code/time, captured-output byte
@@ -178,7 +184,10 @@ to distinguish their routes. Neither candidate claims a specific pipe
 identity or shell-exit cause. Event sequence numbers
 and elapsed milliseconds are assigned under one shared lock;
 `ClosePseudoConsole` start/return, child exit and output EOF therefore have an
-auditable total order. Shell outcomes are observations, not pass/fail fixes.
+auditable total order. In the existing pwsh and baseline cmd cases, shell
+survival outcomes are observations. The two cmd persistence cases additionally
+fail unless the process survives the observation window, the canary write
+completes, and the fixed marker appears in captured output.
 Each control scenario fails unless its waiting child survives, the fixed stdout
 and `CONOUT$` markers are both found in the harness capture, and the status
 record confirms both writes completed with the expected byte counts. The
@@ -186,28 +195,30 @@ stdin-probe control additionally fails unless the child completes its bounded
 read and the fixed input token matches. Harness/API failures also fail the
 scenario. The environment comparison between the constructed block and
 `lpEnvironment == nullptr` remains a later experiment.
-The diagnostic target has a 180-second CTest timeout; the integration test
+The diagnostic target has a 210-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for the seven diagnostic scenarios is:
+budget for the eight diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Four shell variants | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 77.6s |
-| **Total bounded waits** |  | **139.7s** |
+| Five shell variants | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 97.0s |
+| **Total bounded waits** |  | **159.1s** |
 
-The 180-second target timeout leaves about 40 seconds beyond those per-scenario
-waits for setup, logging, and cleanup. The Windows workflow prints the same
-180-second diagnostic timeout; the job-level 120-minute timeout is unchanged.
+The 210-second target timeout leaves about 50 seconds beyond those per-scenario
+waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
+wait run inside each existing 1.4-second observation window, so they add no
+separate timeout budget. The Windows workflow prints the same 210-second
+diagnostic timeout; the job-level 120-minute timeout is unchanged.
 
 The Windows workflow registers nine CTest tests when the SDK ConPTY compile
 check is available. Run #19 is partial native evidence: Windows compilation
 succeeded, seven tests passed, and the diagnostic assertion plus production
 cmd startup case failed. The corrected diagnostic checks the parent
 `STARTUPINFOEX` fields and treats child-reported standard-handle fields as
-observations. The cmd exit remains unresolved; no product argument change is
-proposed. This candidate has not been compiled or run on Windows. Linux CTest
+observations. The current candidate adds product cmd `/K` and the three-case
+cmd probe; neither has been compiled or run on Windows. Linux CTest
 only validates platform-independent targets and does not compile or execute
 this Windows-only probe. Linux cannot provide MSVC/Windows SDK compilation or
 ConPTY runtime evidence.

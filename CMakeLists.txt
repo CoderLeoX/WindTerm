@@ -388,7 +388,7 @@ if(BUILD_TESTING)
         configure_windows_application_target(windows-conpty-launch-diagnostic-tests)
         add_test(NAME windows-conpty-launch-diagnostic
             COMMAND windows-conpty-launch-diagnostic-tests)
-        set_tests_properties(windows-conpty-launch-diagnostic PROPERTIES TIMEOUT 180)
+        set_tests_properties(windows-conpty-launch-diagnostic PROPERTIES TIMEOUT 210)
 
         add_executable(windows-local-shell-integration-tests
             app/tests/WindowsLocalShellIntegrationTests.cpp

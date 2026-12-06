@@ -14,6 +14,12 @@ and a working directory in the session profile:
 - Linux/macOS: `bash`, `zsh`, or `pwsh`.
 - Windows: `cmd`, `powershell`, or `pwsh`.
 
+The Windows `cmd` profile starts `cmd.exe` with `/K` so the interactive command
+processor remains available for the terminal session. It does not pass `/D`;
+normal per-user/system AutoRun behavior is retained. This launch change follows
+the session's requirement to remain interactive and still needs native Windows
+acceptance.
+
 The executable must be installed and discoverable. A missing shell or invalid
 working directory produces an error; the app never silently starts a different
 shell. The child inherits the application's environment, with `TERM=dumb`
@@ -148,20 +154,20 @@ catalog vectors, but `windows-local-shell-conpty-integration` still failed for
 both `pwsh.exe` and `cmd.exe`: each emitted only the initial ConPTY screen/title
 sequence, accepted and wrote no input bytes, then exited with code 0 before a
 prompt was observed. The pipe error counters were zero. This locates the
-failure before the first prompt, but does not identify its cause. The current
-unverified candidate closes non-inheritable parent ConPTY endpoints immediately
-after `CreateProcessW` and before resuming the child, matching Microsoft's
-documented ownership handoff, and records per-stage start/completion details.
-The prompt wait now returns early if the session leaves Connected and prints
-captured output. These changes are a diagnostic/ownership hypothesis, not a
-confirmed root-cause fix; the next Windows run must determine whether the
-startup stages complete and whether both shells remain alive. Windows still
-requires native runtime acceptance for suspended creation, Job assignment
-failure, ConPTY pipes, resize, closing generation tail drain, old/new Windows
-close behavior, elevation warning, and process-tree cleanup. macOS still requires native configure/build, shell
-discovery, `forkpty`/libutil linkage, resize, signals, close drain, and supported
-shell testing. The Windows administrator-shell/elevation workflow is not in
-v1. No WindTerm sample was run.
+failure before the first prompt, but does not identify its cause. Those runs
+introduced the documented endpoint ownership handoff and per-stage diagnostics
+as hypotheses, not confirmed fixes. Run #19 later compiled on Windows and
+passed 7/9 CTest: pwsh passed, cmd exited 0 before prompt/input, and the
+diagnostic failed on an invalid assertion against child-reported startup
+fields. The current unverified candidate adds `/K` for product cmd and compares
+no-argument, `/K`, and `/D /K` ConPTY launches using a fixed typed canary; it
+records no raw shell output. Native Windows acceptance remains for this
+candidate, suspended creation, Job assignment failure, ConPTY pipes, resize,
+closing generation tail drain, close behavior, elevation warning, and process
+tree cleanup. macOS still requires native configure/build, shell discovery,
+`forkpty`/libutil linkage, resize, signals, close drain, and supported shell
+testing. The Windows administrator-shell/elevation workflow is not in v1. No
+WindTerm sample was run.
 
 The Windows ConPTY integration vector waits for the shell's initial prompt before
 sending command probes. If initial prompt readiness fails, it requests close,

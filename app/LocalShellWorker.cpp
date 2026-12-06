@@ -602,6 +602,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     recordWindowsStage(backend, QStringLiteral("startup-attributes:pseudoconsole-done"));
 
     QStringList arguments{executable};
+    if (shell == QStringLiteral("cmd")) arguments << QStringLiteral("/K");
     if (shell == QStringLiteral("powershell")) arguments << QStringLiteral("-NoLogo") << QStringLiteral("-NoExit");
     if (shell == QStringLiteral("pwsh")) arguments << QStringLiteral("-NoLogo") << QStringLiteral("-NoExit");
     QString commandLine;

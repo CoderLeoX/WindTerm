@@ -197,6 +197,7 @@ struct Scenario {
     bool withJob = true;
     int observeMs = 1400;
     bool inputProbe = false;
+    bool cmdInputCanary = false;
 };
 
 enum ControlStatusField : size_t {
@@ -413,6 +414,9 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     bool failed = false;
     bool childHandleIdentityCheckPassed = false;
     bool parentStartupConfigCheckPassed = false;
+    bool cmdCanaryWriteAttempted = false;
+    bool cmdCanaryWritePassed = false;
+    bool cmdCanaryAliveThroughObservation = false;
 
     const auto recordFailure = [&](const QString &stage, DWORD error) {
         events->add(QStringLiteral("%1:failed winerr=%2").arg(stage).arg(error));
@@ -443,8 +447,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         }
         const QByteArray expectedMarker("WT_CONPTY_WAIT_CONTROL_STARTED");
         const QByteArray expectedConOutMarker("WT_CONPTY_CONOUT_PROBE");
+        const QByteArray expectedCmdCanary("WT_CMD_PERSISTENCE_CANARY");
         const bool markerFound = raw.contains(expectedMarker);
         const bool conOutMarkerFound = raw.contains(expectedConOutMarker);
+        const bool cmdCanaryFound = raw.contains(expectedCmdCanary);
         QByteArray sideChannelRecord;
         bool sideChannelFileRead = false;
         if (scenario.controlChild && !sideChannelPath.isEmpty()) {
@@ -494,6 +500,15 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                 .arg(writeStatus.present ? 1 : 0)
                 .arg(statusFields.join(QLatin1Char(' '))));
         }
+        if (scenario.cmdInputCanary) {
+            events->add(QStringLiteral("cmd-input-canary write-attempted=%1 write-passed=%2 "
+                                       "written-marker=%3 marker-bytes=%4 alive-through-observation=%5")
+                .arg(cmdCanaryWriteAttempted ? 1 : 0)
+                .arg(cmdCanaryWritePassed ? 1 : 0)
+                .arg(cmdCanaryFound ? QStringLiteral("matched") : QStringLiteral("not-matched"))
+                .arg(expectedCmdCanary.size())
+                .arg(cmdCanaryAliveThroughObservation ? 1 : 0));
+        }
         std::cout << "\n=== ConPTY launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
         for (const QString &line : events->snapshot())
@@ -506,22 +521,25 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << (scenario.controlChild ? (conOutMarkerFound ? "matched" : "not-matched") : "not-applicable")
                   << " input-probe="
                   << (scenario.inputProbe ? (inputProbePassed ? "passed" : "failed-or-incomplete") : "not-applicable")
+                  << " cmd-input-canary="
+                  << (scenario.cmdInputCanary ? (cmdCanaryFound ? "matched" : "not-matched") : "not-applicable")
                   << " status-file-read=" << (sideChannelFileRead ? "yes" : "no")
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
-        return !scenario.controlChild || (markerFound && sideChannelFileRead && writeStatus.present
-            && parentStartupConfigCheckPassed
-            && childHandleIdentityCheckPassed
-            && writeStatus.fields[StdOutWriteAttempted] == 1
-            && writeStatus.fields[StdOutWriteOk] == 1
-            && writeStatus.fields[StdOutWritten] == writeStatus.fields[StdOutExpected]
-            && writeStatus.fields[StdOutWriteError] == ERROR_SUCCESS
-            && conOutMarkerFound && writeStatus.fields[ConOutOpenOk] == 1
-            && writeStatus.fields[ConOutWriteAttempted] == 1
-            && writeStatus.fields[ConOutWriteOk] == 1
-            && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
-            && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS
-            && inputProbePassed);
+        if (scenario.controlChild)
+            return markerFound && sideChannelFileRead && writeStatus.present
+                && parentStartupConfigCheckPassed && childHandleIdentityCheckPassed
+                && writeStatus.fields[StdOutWriteAttempted] == 1
+                && writeStatus.fields[StdOutWriteOk] == 1
+                && writeStatus.fields[StdOutWritten] == writeStatus.fields[StdOutExpected]
+                && writeStatus.fields[StdOutWriteError] == ERROR_SUCCESS
+                && conOutMarkerFound && writeStatus.fields[ConOutOpenOk] == 1
+                && writeStatus.fields[ConOutWriteAttempted] == 1
+                && writeStatus.fields[ConOutWriteOk] == 1
+                && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
+                && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
+        return !scenario.cmdInputCanary || (cmdCanaryWritePassed && cmdCanaryFound
+            && cmdCanaryAliveThroughObservation);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -864,10 +882,25 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     bool reportedAlive = false;
     while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - observeStarted).count()
            < scenario.observeMs) {
-        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
-            break;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()
             - observeStarted).count();
+        if (scenario.cmdInputCanary && !cmdCanaryWriteAttempted && elapsed >= 300) {
+            cmdCanaryWriteAttempted = true;
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                constexpr char command[] = "echo WT_CMD_PERSISTENCE_CANARY\r";
+                DWORD written = 0;
+                SetLastError(ERROR_SUCCESS);
+                const BOOL ok = WriteFile(inputWrite, command, sizeof(command) - 1, &written, nullptr);
+                const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+                cmdCanaryWritePassed = ok && written == sizeof(command) - 1;
+                events->add(QStringLiteral("cmd-input-write ok=%1 written=%2 expected=%3 error=%4")
+                    .arg(ok ? 1 : 0).arg(written).arg(sizeof(command) - 1).arg(error));
+            } else {
+                events->add(QStringLiteral("cmd-input-write skipped reason=process-exited-before-canary"));
+            }
+        }
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+            break;
         if (!reportedAlive && elapsed >= 300) {
             events->add(QStringLiteral("process-observation:alive-at-%1ms").arg(elapsed));
             reportedAlive = true;
@@ -875,6 +908,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         Sleep(10);
     }
     const bool exitedBeforeClose = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    cmdCanaryAliveThroughObservation = scenario.cmdInputCanary && !exitedBeforeClose;
     DWORD observedExitCode = STILL_ACTIVE;
     if (exitedBeforeClose) {
         GetExitCodeProcess(process, &observedExitCode);
@@ -1117,9 +1151,10 @@ int main(int argc, char **argv)
     }
     if (!cmd.isEmpty()) {
         scenarios.push_back({QStringLiteral("cmd/current/job/built-env"), cmd, {}, false, true, 1400});
-        scenarios.push_back({QStringLiteral("cmd/disable-autorun/job/built-env"), cmd,
-                             {QStringLiteral("/D"), QStringLiteral("/K"),
-                              QStringLiteral("echo WT_CMD_DIAGNOSTIC_READY")}, false, true, 1400});
+        scenarios.push_back({QStringLiteral("cmd/keep-open/job/built-env"), cmd,
+                             {QStringLiteral("/K")}, false, true, 1400, false, true});
+        scenarios.push_back({QStringLiteral("cmd/disable-autorun-keep-open/job/built-env"), cmd,
+                             {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400, false, true});
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;
