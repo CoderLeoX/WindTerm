@@ -552,7 +552,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                 && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
                 && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
         return !scenario.cmdInputCanary || !scenario.cmdCanaryMustPass
-            || (cmdCanaryWritePassed && cmdCanaryFound && cmdCanaryAliveThroughObservation);
+            || (cmdCanaryWritePassed && cmdCanaryFound && cmdCanaryAliveThroughObservation
+                && !cmdCanaryInputContainsResult);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
