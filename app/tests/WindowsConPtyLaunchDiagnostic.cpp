@@ -328,6 +328,74 @@ bool rebuildEnvironmentBlock(EnvironmentSnapshot &snapshot)
     return true;
 }
 
+const QStringList &minimalCmdRequiredEnvironmentNames()
+{
+    static const QStringList names{
+        QStringLiteral("COMSPEC"), QStringLiteral("SYSTEMROOT"), QStringLiteral("PATH"),
+        QStringLiteral("TEMP"), QStringLiteral("TMP"), QStringLiteral("TERM"),
+        QStringLiteral("WT_CONPTY_DIAGNOSTIC_CANARY")
+    };
+    return names;
+}
+
+const QStringList &minimalCmdOptionalEnvironmentNames()
+{
+    static const QStringList names{
+        QStringLiteral("WINDIR"), QStringLiteral("SYSTEMDRIVE"), QStringLiteral("USERPROFILE"),
+        QStringLiteral("HOMEDRIVE"), QStringLiteral("HOMEPATH"), QStringLiteral("PROMPT")
+    };
+    return names;
+}
+
+EnvironmentSnapshot minimalCmdEnvironmentSnapshot(const EnvironmentSnapshot &source,
+                                                   QStringList &omittedOptionalNames)
+{
+    EnvironmentSnapshot snapshot;
+    if (!source.valid) {
+        snapshot.error = QStringLiteral("Production environment snapshot is invalid");
+        return snapshot;
+    }
+
+    QStringList missingRequiredNames;
+    const auto appendFromSource = [&](const QString &requestedName, bool required) {
+        const QString normalizedName = requestedName.toUpper();
+        const auto value = source.variables.constFind(normalizedName);
+        if (value == source.variables.cend()) {
+            if (required)
+                missingRequiredNames.append(requestedName);
+            else
+                omittedOptionalNames.append(requestedName);
+            return;
+        }
+
+        QString storedName = requestedName;
+        for (const QString &sourceName : source.names) {
+            if (sourceName.compare(requestedName, Qt::CaseInsensitive) == 0) {
+                storedName = sourceName;
+                break;
+            }
+        }
+        snapshot.names.append(storedName);
+        snapshot.variables.insert(normalizedName, value.value());
+    };
+
+    for (const QString &name : minimalCmdRequiredEnvironmentNames())
+        appendFromSource(name, true);
+    for (const QString &name : minimalCmdOptionalEnvironmentNames())
+        appendFromSource(name, false);
+
+    if (!missingRequiredNames.isEmpty()) {
+        snapshot.error = QStringLiteral("Required minimal CMD environment variables are missing: %1")
+            .arg(missingRequiredNames.join(QLatin1Char(',')));
+        return snapshot;
+    }
+
+    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
+    if (!rebuildEnvironmentBlock(snapshot))
+        return snapshot;
+    return snapshot;
+}
+
 EnvironmentSnapshot environmentSnapshotWithOverride(const EnvironmentSnapshot &source,
                                                      const QString &name,
                                                      const QString &value)
@@ -484,6 +552,7 @@ struct Scenario {
     QString environmentOverrideName;
     QString environmentOverrideValue;
     bool cmdStartupResultMarker = false;
+    bool minimalCmdEnvironment = false;
 };
 
 enum ControlStatusField : size_t {
@@ -1043,7 +1112,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     const bool productionMapEqual = environmentSnapshotsEqual(currentParentEnvironment,
                                                               productionEnvironment);
     const bool environmentCheckPassed = parentSnapshotEqual && criticalEqual && productionMapEqual;
-    events->add(QStringLiteral("environment mode=production-qprocess-block lpEnvironment=qprocess-block "
+    events->add(QStringLiteral("environment-preflight lpEnvironment=production-qprocess-block "
                                "reference-variable-count=%1 current-variable-count=%2 "
                                "parent-map-equal=%3 critical-variable-names=%4 "
                                "critical-values-equal=%5 production-map-equal=%6")
@@ -1061,7 +1130,26 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     }
     EnvironmentSnapshot launchEnvironment = productionEnvironment;
     bool launchEnvironmentOverridePassed = true;
-    if (!scenario.environmentOverrideName.isEmpty()) {
+    if (scenario.minimalCmdEnvironment) {
+        QStringList omittedOptionalNames;
+        launchEnvironment = minimalCmdEnvironmentSnapshot(productionEnvironment,
+                                                          omittedOptionalNames);
+        events->add(QStringLiteral("scenario-environment mode=minimal-from-production-qprocess-block "
+                                   "variable-count=%1 required-names=%2 included-names=%3 "
+                                   "omitted-optional-names=%4 values-copied-from-production=1 "
+                                   "values-logged=0 block=sorted-UTF16-double-NUL selection-error=%5")
+            .arg(launchEnvironment.names.size())
+            .arg(minimalCmdRequiredEnvironmentNames().join(QLatin1Char(',')))
+            .arg(launchEnvironment.names.join(QLatin1Char(',')))
+            .arg(omittedOptionalNames.join(QLatin1Char(',')))
+            .arg(launchEnvironment.error));
+        if (!launchEnvironment.valid) {
+            recordFailure(QStringLiteral("scenario-minimal-environment-validation"), ERROR_INVALID_DATA);
+            cleanupBeforePumps();
+            printResult();
+            return false;
+        }
+    } else if (!scenario.environmentOverrideName.isEmpty()) {
         launchEnvironment = environmentSnapshotWithOverride(productionEnvironment,
             scenario.environmentOverrideName, scenario.environmentOverrideValue);
         const QString targetName = scenario.environmentOverrideName.toUpper();
@@ -1083,6 +1171,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             printResult();
             return false;
         }
+    } else {
+        events->add(QStringLiteral("scenario-environment mode=production-qprocess-block "
+                                   "variable-count=%1 values-logged=0")
+            .arg(launchEnvironment.names.size()));
     }
     wchar_t *environmentPointer = launchEnvironment.block.data();
     const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
@@ -1722,6 +1814,12 @@ int main(int argc, char **argv)
                   QStringLiteral("echo %WT_CONPTY_DIAGNOSTIC_CANARY%")}, false, true, 1400};
         cmdCommandMarker.cmdStartupResultMarker = true;
         scenarios.push_back(cmdCommandMarker);
+
+        Scenario cmdCommandMarkerMinimalEnvironment = cmdCommandMarker;
+        cmdCommandMarkerMinimalEnvironment.label = QStringLiteral(
+            "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job");
+        cmdCommandMarkerMinimalEnvironment.minimalCmdEnvironment = true;
+        scenarios.push_back(cmdCommandMarkerMinimalEnvironment);
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;

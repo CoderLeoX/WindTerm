@@ -272,22 +272,21 @@ environment and builds one production-style block through
 `QProcessEnvironment::systemEnvironment()` plus those overrides. The maps are
 compared in memory before launch and checked against the parent again for each
 scenario. The expected canary is supplied through test-only environment
-expansion, so the typed input does not contain the result token. The next
-diagnostic adds a COMSPEC-only child-environment override only if the original
-value differs from the resolved cmd executable; other environment entries must
-remain equal.
+expansion, so the typed input does not contain the result token. The Run #26
+candidate also allowed a COMSPEC-only override when the original differed from
+the resolved executable; Run #27 found them equal and skipped that case.
 The diagnostic target has a 240-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for up to nine diagnostic scenarios is:
+budget for up to ten diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to six shell cases (two pwsh, three fixed cmd cases, one conditional COMSPEC case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 116.4s |
-| **Maximum bounded waits** |  | **178.5s** |
+| Up to seven shell cases (two pwsh, four fixed cmd cases, one conditional COMSPEC case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 135.8s |
+| **Maximum bounded waits** |  | **197.9s** |
 
-The 240-second target timeout leaves about 61 seconds beyond those per-scenario
+The 240-second target timeout leaves about 42 seconds beyond those per-scenario
 waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
 wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
@@ -314,20 +313,33 @@ integration reached Connected, then exited before its prompt with no TX. The
 architecture comparison did not distinguish the failure; the startup cause
 remains unknown.
 
-The next candidate keeps the production-style ConPTY launch and removes the
-already-run stdio-pipe comparison. It compares the existing cmd `/K` baseline
-with `/K` under `GetSystemDirectoryW()` as cwd, an otherwise-identical `/K`
-scenario that overrides `COMSPEC` only if its original value does not match the
-resolved cmd executable, and a full `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%`
-argument vector. The `/C` case must exit successfully and its decoded captured
-output must contain the fixed environment-expanded marker; `/K` cases retain the
-typed-canary check. Each case logs executable, command line, cwd, elapsed time,
-exit code, output byte count, and fixed-marker status. Arbitrary shell output
-and environment values are not logged. AutoRun and stdio-pipe experiments are
-not repeated. This is a diagnostic-only change; production shell startup is
-unchanged. The candidate has not yet been compiled or run on Windows. Linux
-CTest does not compile or execute the Windows-only probe and cannot provide
-MSVC/ConPTY evidence.
+Run #27 on Windows Server 2022/MSVC compiled the application successfully and
+passed 7/9 CTest. The temporary-cwd and `C:\Windows\system32` cmd `/K` cases
+both exited 1 about 13 ms after CreateProcess; the `/C echo` case also exited 1
+about 13 ms later without its marker. COMSPEC already matched the resolved
+executable, so its override case was skipped. The production integration
+reached Connected, then exited before the prompt with code 1 and no TX; its
+captured output included “The system cannot find the path specified.” The cause
+remains unknown.
+
+Run #28 will keep the existing `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%` case with
+the full 207-variable QProcess environment block and add an adjacent pair using
+the same cmd executable, argument vector, temporary cwd, ConPTY, Job, startup
+flags, and capture logic. The added case changes only the environment block
+contents: it filters the production snapshot to required `COMSPEC`, `SYSTEMROOT`,
+`PATH`, `TEMP`, `TMP`, `TERM`, and `WT_CONPTY_DIAGNOSTIC_CANARY`, plus `WINDIR`,
+`SYSTEMDRIVE`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, and `PROMPT` when present.
+It uses the same QProcess-derived sorting and UTF-16/double-NUL serialization
+rules; included variable names/count and optional omissions are logged,
+never variable values. Both `/C` cases require child exit code 0 and a decoded
+fixed marker in capture; they do not require survival or input-canary writes.
+If the minimal-block case succeeds while the full-block case fails, some omitted
+environment item or combination participates, without identifying which one.
+If both fail, this curated reduction did not change the result; it does not prove
+environment content irrelevant or establish a CreateProcess parameter fault.
+The two cases are diagnostic-only; production startup is unchanged. Run #28 has
+not yet been compiled or run on Windows. Linux CTest does not compile or execute
+the Windows-only probe and cannot provide MSVC/ConPTY evidence.
 
 ## Acceptance levels
 
