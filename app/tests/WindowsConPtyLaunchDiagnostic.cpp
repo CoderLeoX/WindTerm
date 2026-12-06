@@ -362,6 +362,7 @@ struct Capture {
     std::mutex mutex;
     QByteArray bytes;
     std::atomic<DWORD> readError{ERROR_SUCCESS};
+    std::atomic<int> pumpsRemaining{0};
     std::atomic<bool> eof{false};
 };
 
@@ -375,6 +376,7 @@ struct Scenario {
     bool inputProbe = false;
     bool cmdInputCanary = false;
     bool useStartfUseStdHandles = true;
+    bool stdioPipe = false;
 };
 
 enum ControlStatusField : size_t {
@@ -581,13 +583,15 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     HANDLE inputWrite = INVALID_HANDLE_VALUE;
     HANDLE outputRead = INVALID_HANDLE_VALUE;
     HANDLE outputWrite = INVALID_HANDLE_VALUE;
+    HANDLE errorRead = INVALID_HANDLE_VALUE;
+    HANDLE errorWrite = INVALID_HANDLE_VALUE;
     HANDLE process = nullptr;
     HANDLE primaryThread = nullptr;
     HANDLE job = nullptr;
     HPCON console = nullptr;
     PPROC_THREAD_ATTRIBUTE_LIST attributes = nullptr;
     std::vector<unsigned char> attributeStorage;
-    std::thread outputPump;
+    std::vector<std::thread> outputPumps;
     std::thread closeThread;
     QString sideChannelPath;
     bool failed = false;
@@ -609,11 +613,13 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         }
     };
     auto printResult = [&] {
-        if (outputPump.joinable()) {
+        for (std::thread &pump : outputPumps) {
+            if (!pump.joinable())
+                continue;
             if (capture->eof.load(std::memory_order_acquire))
-                outputPump.join();
+                pump.join();
             else
-                outputPump.detach();
+                pump.detach();
         }
         if (closeThread.joinable()) {
             // ClosePseudoConsole is allowed to outlive this diagnostic process;
@@ -691,7 +697,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                 .arg(cmdCanaryAliveThroughObservation ? 1 : 0)
                 .arg(cmdCanaryInputContainsResult ? 1 : 0));
         }
-        std::cout << "\n=== ConPTY launch diagnostic: "
+        std::cout << "\n=== Windows shell launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
         for (const QString &line : events->snapshot())
             std::cout << line.toUtf8().constData() << '\n';
@@ -721,7 +727,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                 && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
                 && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
         return !scenario.cmdInputCanary
-            || (cmdCanaryWritePassed && cmdCanaryFound && cmdCanaryAliveThroughObservation
+            || (parentStartupConfigCheckPassed && cmdCanaryWritePassed
+                && cmdCanaryFound && cmdCanaryAliveThroughObservation
                 && !cmdCanaryInputContainsResult);
     };
     const auto cleanupBeforePumps = [&] {
@@ -731,6 +738,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         closeHandle(inputWrite);
         closeHandle(outputRead);
         closeHandle(outputWrite);
+        closeHandle(errorRead);
+        closeHandle(errorWrite);
         if (process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
             TerminateProcess(process, 1);
         if (process)
@@ -755,31 +764,56 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         statusFile.close();
     }
 
-    events->add(QStringLiteral("scenario:start control=%1 job=%2 env=application-compatible-built-block")
+    events->add(QStringLiteral("scenario:start architecture=%1 control=%2 job=%3 "
+                               "env=application-compatible-built-block")
+        .arg(scenario.stdioPipe ? QStringLiteral("stdio-pipes") : QStringLiteral("conpty"))
         .arg(scenario.controlChild ? 1 : 0).arg(scenario.withJob ? 1 : 0));
-    if (!api.create || !api.close) {
+    if (!scenario.stdioPipe && (!api.create || !api.close)) {
         recordFailure(QStringLiteral("conpty-api"), ERROR_PROC_NOT_FOUND);
         printResult();
         return false;
     }
-    if (!CreatePipe(&inputRead, &inputWrite, nullptr, 64 * 1024)
-        || !CreatePipe(&outputRead, &outputWrite, nullptr, 64 * 1024)) {
+    SECURITY_ATTRIBUTES inheritablePipeSecurity{};
+    inheritablePipeSecurity.nLength = sizeof(inheritablePipeSecurity);
+    inheritablePipeSecurity.bInheritHandle = TRUE;
+    LPSECURITY_ATTRIBUTES pipeSecurity = scenario.stdioPipe ? &inheritablePipeSecurity : nullptr;
+    const BOOL inputPipeCreated = CreatePipe(&inputRead, &inputWrite, pipeSecurity, 64 * 1024);
+    const BOOL outputPipeCreated = inputPipeCreated
+        && CreatePipe(&outputRead, &outputWrite, pipeSecurity, 64 * 1024);
+    const BOOL errorPipeCreated = outputPipeCreated && (!scenario.stdioPipe
+        || CreatePipe(&errorRead, &errorWrite, pipeSecurity, 64 * 1024));
+    if (!inputPipeCreated || !outputPipeCreated || !errorPipeCreated) {
         const DWORD error = GetLastError();
         recordFailure(QStringLiteral("pipe-create"), error);
         cleanupBeforePumps();
         printResult();
         return false;
     }
-    events->add(QStringLiteral("pipe-create:done inheritHandles=0 buffer=65536"));
-    COORD size{80, 24};
-    const HRESULT createdConsole = api.create(size, inputRead, outputWrite, 0, &console);
-    if (FAILED(createdConsole)) {
-        recordFailure(QStringLiteral("pseudoconsole-create-hr"), static_cast<DWORD>(createdConsole));
-        cleanupBeforePumps();
-        printResult();
-        return false;
+    if (scenario.stdioPipe) {
+        const bool parentEndsNonInheritable = SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0)
+            && SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0)
+            && SetHandleInformation(errorRead, HANDLE_FLAG_INHERIT, 0);
+        if (!parentEndsNonInheritable) {
+            const DWORD error = GetLastError();
+            recordFailure(QStringLiteral("stdio-parent-handle-inheritance"), error);
+            cleanupBeforePumps();
+            printResult();
+            return false;
+        }
+        events->add(QStringLiteral("stdio-pipes:create-done inheritable-child-ends=1 "
+                                   "noninheritable-parent-ends=1 stdout-stderr=separate"));
+    } else {
+        events->add(QStringLiteral("conpty-pipes:create-done inheritHandles=0 buffer=65536"));
+        COORD size{80, 24};
+        const HRESULT createdConsole = api.create(size, inputRead, outputWrite, 0, &console);
+        if (FAILED(createdConsole)) {
+            recordFailure(QStringLiteral("pseudoconsole-create-hr"), static_cast<DWORD>(createdConsole));
+            cleanupBeforePumps();
+            printResult();
+            return false;
+        }
+        events->add(QStringLiteral("pseudoconsole-create:done"));
     }
-    events->add(QStringLiteral("pseudoconsole-create:done"));
 
     SIZE_T attributeBytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
@@ -792,15 +826,23 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         printResult();
         return false;
     }
-    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                                   console, sizeof(HPCON), nullptr, nullptr)) {
+    HANDLE stdioChildHandles[] = {inputRead, outputWrite, errorWrite};
+    const bool attributeUpdated = scenario.stdioPipe
+        ? UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                    stdioChildHandles, sizeof(stdioChildHandles), nullptr, nullptr) != 0
+        : UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                    console, sizeof(HPCON), nullptr, nullptr) != 0;
+    if (!attributeUpdated) {
         const DWORD error = GetLastError();
-        recordFailure(QStringLiteral("attribute-console"), error);
+        recordFailure(scenario.stdioPipe ? QStringLiteral("attribute-handle-list")
+                                         : QStringLiteral("attribute-console"), error);
         cleanupBeforePumps();
         printResult();
         return false;
     }
-    events->add(QStringLiteral("startup-attribute:pseudoconsole=done"));
+    events->add(scenario.stdioPipe
+        ? QStringLiteral("startup-attribute:explicit-handle-list=stdin,stdout,stderr")
+        : QStringLiteral("startup-attribute:pseudoconsole=done"));
 
     QStringList arguments = scenario.arguments;
     if (scenario.controlChild) {
@@ -820,10 +862,13 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     if (scenario.cmdInputCanary) {
         const bool expectedSwitchPresent = scenario.arguments.contains(QStringLiteral("/K"));
         events->add(QStringLiteral("cmd-switch-serialization=product-quoted expected-/K-present=%1 "
-                                   "canary-assertion=required startup-std-handles-flag=%2 "
-                                   "std-handles=null")
+                                   "canary-assertion=required launch-architecture=%2 "
+                                   "startup-std-handles-flag=%3 std-handle-layout=%4")
             .arg(expectedSwitchPresent ? 1 : 0)
-            .arg(scenario.useStartfUseStdHandles ? 1 : 0));
+            .arg(scenario.stdioPipe ? QStringLiteral("stdio-pipes") : QStringLiteral("conpty"))
+            .arg(scenario.stdioPipe || scenario.useStartfUseStdHandles ? 1 : 0)
+            .arg(scenario.stdioPipe ? QStringLiteral("explicit-inherited-handles")
+                                    : QStringLiteral("all-null")));
     }
     events->add(QStringLiteral("cwd=%1").arg(QDir::toNativeSeparators(workingDirectory)));
 
@@ -914,33 +959,54 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         .arg(parentStderr.fileTypeError));
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
-    // Keep the standard handles null but explicitly prevent console startup
-    // from copying redirected parent std handles into this ConPTY child.
-    if (scenario.useStartfUseStdHandles)
+    if (scenario.stdioPipe) {
         startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = inputRead;
+        startup.StartupInfo.hStdOutput = outputWrite;
+        startup.StartupInfo.hStdError = errorWrite;
+    } else if (scenario.useStartfUseStdHandles) {
+        // Preserve the product-style ConPTY setup: the pseudoconsole supplies
+        // child console streams and the explicit standard handles are null.
+        startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    }
     startup.lpAttributeList = attributes;
-    parentStartupConfigCheckPassed =
-        (((startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0)
-            == scenario.useStartfUseStdHandles)
-        && startup.StartupInfo.hStdInput == nullptr
+    const bool startupFlagSet = (startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0;
+    const bool stdHandlesNull = startup.StartupInfo.hStdInput == nullptr
         && startup.StartupInfo.hStdOutput == nullptr
         && startup.StartupInfo.hStdError == nullptr;
+    const bool stdioHandlesMatch = startup.StartupInfo.hStdInput == inputRead
+        && startup.StartupInfo.hStdOutput == outputWrite
+        && startup.StartupInfo.hStdError == errorWrite;
+    parentStartupConfigCheckPassed = scenario.stdioPipe
+        ? startupFlagSet && stdioHandlesMatch
+        : startupFlagSet == scenario.useStartfUseStdHandles && stdHandlesNull;
     events->add(QStringLiteral("parent-startup-config use-std-handles=%1 expected-use-std-handles=%2 "
-                               "std-handles-null=%3")
+                               "std-handles-null=%3 stdio-handles-match=%4")
         .arg((startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0 ? 1 : 0)
-        .arg(scenario.useStartfUseStdHandles ? 1 : 0)
-        .arg(startup.StartupInfo.hStdInput == nullptr
-                 && startup.StartupInfo.hStdOutput == nullptr
-                 && startup.StartupInfo.hStdError == nullptr ? 1 : 0));
+        .arg(scenario.stdioPipe ? 1 : (scenario.useStartfUseStdHandles ? 1 : 0))
+        .arg(stdHandlesNull ? 1 : 0)
+        .arg(stdioHandlesMatch ? 1 : 0));
+    if (!parentStartupConfigCheckPassed) {
+        recordFailure(QStringLiteral("parent-startup-config-check"), ERROR_INVALID_DATA);
+        cleanupBeforePumps();
+        printResult();
+        return false;
+    }
     PROCESS_INFORMATION processInfo{};
     std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
     mutableCommand.push_back(L'\0');
-    events->add(QStringLiteral("CreateProcessW:start suspended=1 inheritHandles=0 "
-                              "startup-dwFlags=%1 std-handles=null")
-        .arg(startup.StartupInfo.dwFlags));
+    const BOOL inheritHandles = scenario.stdioPipe ? TRUE : FALSE;
+    DWORD creationFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
+        | CREATE_UNICODE_ENVIRONMENT;
+    if (scenario.stdioPipe)
+        creationFlags |= CREATE_NO_WINDOW;
+    events->add(QStringLiteral("CreateProcessW:start suspended=1 inheritHandles=%1 "
+                              "startup-dwFlags=%2 std-handles-null=%3")
+        .arg(inheritHandles ? 1 : 0)
+        .arg(startup.StartupInfo.dwFlags)
+        .arg(stdHandlesNull ? 1 : 0));
     const BOOL processCreated = CreateProcessW(executablePath.c_str(),
-        mutableCommand.data(), nullptr, nullptr, FALSE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+        mutableCommand.data(), nullptr, nullptr, inheritHandles, creationFlags,
         environmentPointer,
         workingDirectoryPath.c_str(), &startup.StartupInfo, &processInfo);
     DeleteProcThreadAttributeList(attributes);
@@ -958,7 +1024,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         .arg(processInfo.dwProcessId));
     closeHandle(inputRead);
     closeHandle(outputWrite);
-    events->add(QStringLiteral("parent-conpty-endpoints:closed"));
+    closeHandle(errorWrite);
+    events->add(scenario.stdioPipe
+        ? QStringLiteral("parent-child-stdio-endpoints:closed")
+        : QStringLiteral("parent-conpty-endpoints:closed"));
 
     if (scenario.withJob) {
         job = CreateJobObjectW(nullptr, nullptr);
@@ -994,30 +1063,37 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     }
     events->add(QStringLiteral("ResumeThread:done previous-count=%1").arg(resumeCount));
 
-    auto outputHandle = std::make_shared<HANDLE>(outputRead);
-    outputRead = INVALID_HANDLE_VALUE;
-    outputPump = std::thread([capture, events, outputHandle] {
-        events->add(QStringLiteral("output-pump:start"));
-        char buffer[4096];
-        for (;;) {
-            DWORD bytes = 0;
-            const BOOL ok = ReadFile(*outputHandle, buffer, sizeof(buffer), &bytes, nullptr);
-            if (ok && bytes > 0) {
-                std::lock_guard<std::mutex> lock(capture->mutex);
-                capture->bytes.append(buffer, static_cast<int>(bytes));
-                continue;
+    capture->pumpsRemaining.store(scenario.stdioPipe ? 2 : 1, std::memory_order_release);
+    const auto startOutputPump = [&](HANDLE &readHandle, const QString &streamName) {
+        auto sharedHandle = std::make_shared<HANDLE>(readHandle);
+        readHandle = INVALID_HANDLE_VALUE;
+        outputPumps.emplace_back([capture, events, sharedHandle, streamName] {
+            events->add(QStringLiteral("%1-pump:start").arg(streamName));
+            char buffer[4096];
+            for (;;) {
+                DWORD bytes = 0;
+                const BOOL ok = ReadFile(*sharedHandle, buffer, sizeof(buffer), &bytes, nullptr);
+                if (ok && bytes > 0) {
+                    std::lock_guard<std::mutex> lock(capture->mutex);
+                    capture->bytes.append(buffer, static_cast<int>(bytes));
+                    continue;
+                }
+                const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+                capture->readError.store(error, std::memory_order_release);
+                events->add(QStringLiteral("%1-pump:read-ended ok=%2 bytes=%3 winerr=%4")
+                    .arg(streamName).arg(ok ? 1 : 0).arg(bytes).arg(error));
+                break;
             }
-            const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-            capture->readError.store(error, std::memory_order_release);
-            capture->eof.store(true, std::memory_order_release);
-            events->add(QStringLiteral("output-pump:read-ended ok=%1 bytes=%2 winerr=%3")
-                .arg(ok ? 1 : 0).arg(bytes).arg(error));
-            break;
-        }
-        CloseHandle(*outputHandle);
-        *outputHandle = INVALID_HANDLE_VALUE;
-        events->add(QStringLiteral("output-pump:done"));
-    });
+            CloseHandle(*sharedHandle);
+            *sharedHandle = INVALID_HANDLE_VALUE;
+            events->add(QStringLiteral("%1-pump:done").arg(streamName));
+            if (capture->pumpsRemaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                capture->eof.store(true, std::memory_order_release);
+        });
+    };
+    startOutputPump(outputRead, QStringLiteral("stdout"));
+    if (scenario.stdioPipe)
+        startOutputPump(errorRead, QStringLiteral("stderr"));
 
     if (scenario.controlChild) {
         const auto statusWaitStarted = Clock::now();
@@ -1178,13 +1254,18 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         .arg(observedExitCode)
         .arg(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - observeStarted).count()));
 
-    events->add(QStringLiteral("ClosePseudoConsole:request"));
-    closeThread = std::thread([events, api, console] {
-        events->add(QStringLiteral("ClosePseudoConsole:start"));
-        api.close(console);
-        events->add(QStringLiteral("ClosePseudoConsole:return"));
-    });
-    console = nullptr;
+    if (scenario.stdioPipe) {
+        closeHandle(inputWrite);
+        events->add(QStringLiteral("stdio-input:closed-to-signal-eof"));
+    } else {
+        events->add(QStringLiteral("ClosePseudoConsole:request"));
+        closeThread = std::thread([events, api, console] {
+            events->add(QStringLiteral("ClosePseudoConsole:start"));
+            api.close(console);
+            events->add(QStringLiteral("ClosePseudoConsole:return"));
+        });
+        console = nullptr;
+    }
 
     if (!exitedBeforeClose) {
         const DWORD grace = WaitForSingleObject(process, 1000);
@@ -1208,22 +1289,24 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         failed = true;
     }
 
-    const auto closeWaitStarted = Clock::now();
-    while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - closeWaitStarted).count()
-           < 6000) {
-        const QStringList lines = events->snapshot();
-        if (lines.join(QLatin1Char('\n')).contains(QStringLiteral("ClosePseudoConsole:return")))
-            break;
-        Sleep(10);
-    }
-    const bool closeReturned = events->snapshot().join(QLatin1Char('\n'))
-        .contains(QStringLiteral("ClosePseudoConsole:return"));
-    if (closeReturned)
-        closeThread.join();
-    else {
-        events->add(QStringLiteral("ClosePseudoConsole:still-pending-at-6000ms"));
-        closeThread.detach();
-        failed = true;
+    if (closeThread.joinable()) {
+        const auto closeWaitStarted = Clock::now();
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - closeWaitStarted).count()
+               < 6000) {
+            const QStringList lines = events->snapshot();
+            if (lines.join(QLatin1Char('\n')).contains(QStringLiteral("ClosePseudoConsole:return")))
+                break;
+            Sleep(10);
+        }
+        const bool closeReturned = events->snapshot().join(QLatin1Char('\n'))
+            .contains(QStringLiteral("ClosePseudoConsole:return"));
+        if (closeReturned)
+            closeThread.join();
+        else {
+            events->add(QStringLiteral("ClosePseudoConsole:still-pending-at-6000ms"));
+            closeThread.detach();
+            failed = true;
+        }
     }
 
     const auto eofWaitStarted = Clock::now();
@@ -1232,11 +1315,18 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                 < 6000)
         Sleep(10);
     if (capture->eof.load(std::memory_order_acquire)) {
-        outputPump.join();
-        events->add(QStringLiteral("output-pump:eof-observed"));
+        for (std::thread &pump : outputPumps) {
+            if (pump.joinable())
+                pump.join();
+        }
+        events->add(QStringLiteral("output-pumps:eof-observed count=%1")
+            .arg(scenario.stdioPipe ? 2 : 1));
     } else {
-        events->add(QStringLiteral("output-pump:eof-timeout-at-6000ms"));
-        outputPump.detach();
+        events->add(QStringLiteral("output-pumps:eof-timeout-at-6000ms"));
+        for (std::thread &pump : outputPumps) {
+            if (pump.joinable())
+                pump.detach();
+        }
         failed = true;
     }
     closeHandle(primaryThread);
@@ -1438,14 +1528,12 @@ int main(int argc, char **argv)
         std::cout << "SKIP: pwsh.exe not installed; PowerShell scenarios unavailable\n";
     }
     if (!cmd.isEmpty()) {
-        Scenario flagEnabled{QStringLiteral("cmd/startf-use-std-handles-on-null/quoted-product-keep-open/job"),
+        scenarios.push_back({QStringLiteral("cmd/conpty/product-quoted-keep-open/job"),
+            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true});
+        Scenario stdioPipes{QStringLiteral("cmd/stdio-pipes/product-quoted-keep-open/job"),
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
-        flagEnabled.useStartfUseStdHandles = true;
-        scenarios.push_back(flagEnabled);
-        Scenario flagDisabled{QStringLiteral("cmd/startf-use-std-handles-off-null/quoted-product-keep-open/job"),
-            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
-        flagDisabled.useStartfUseStdHandles = false;
-        scenarios.push_back(flagDisabled);
+        stdioPipes.stdioPipe = true;
+        scenarios.push_back(stdioPipes);
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;
@@ -1466,7 +1554,7 @@ int main(int argc, char **argv)
         allHarnessRunsPassed = false;
     }
     if (!allHarnessRunsPassed) {
-        std::cerr << "FAIL: one or more ConPTY diagnostic scenarios failed to create, drain, or close cleanly\n";
+        std::cerr << "FAIL: one or more Windows launch diagnostic scenarios failed to create, drain, or close cleanly\n";
         return 1;
     }
     if (!allControlsPassed) {

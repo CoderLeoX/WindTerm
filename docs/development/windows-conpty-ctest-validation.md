@@ -138,29 +138,38 @@ was observed after process exit during cleanup. Run #21 had already compared
 quoted and unquoted switch forms without distinguishing the exit. The root
 cause remains unknown.
 
-The current diagnostic candidate removes the redundant no-argument,
-environment-mode, `/D /K`, and cwd-variation cases. It keeps exactly two cmd
-`/K` scenarios with the product-style quoted command line, one production
-`QProcessEnvironment` block, and identical cwd, ConPTY/Job/canary/observation
-settings. Both pass null `hStdInput`/`hStdOutput`/`hStdError`; only the
-`STARTF_USESTDHANDLES` flag differs. Each case records the resolved executable,
-complete command line, cwd, cwd existence/directory attributes, startup flag
-and null-handle configuration, and `CreateProcessW` result. Production startup
-failure diagnostics also include the exact allowlisted executable, cwd, and
-startup command line; they do not include typed terminal input or environment
-values. This is a diagnostic-only flag comparison; production launch behavior
-is unchanged pending native evidence. The candidate has not yet been compiled
-or run on Windows.
+Run #24 on Windows Server 2022/MSVC compiled successfully and passed 7/9 CTest;
+`windows-conpty-launch-diagnostic` and
+`windows-local-shell-conpty-integration` failed. The two cmd `/K` ConPTY cases
+with `STARTF_USESTDHANDLES` on/null and off/null produced the same result:
+`CreateProcessW` succeeded, the executable and temporary cwd probes passed,
+then cmd exited 1 after about 13 ms and emitted “The system cannot find the
+path specified.” before canary input. The product cmd integration likewise
+exited 1 shortly after Connected with no TX. Both control scenarios, stdin
+probe, PowerShell cases, and the other seven project tests passed. The flag
+comparison did not distinguish the failure; the cause remains unknown.
 
-The earlier hypothesis is supported by the redirected-parent behavior discussed in
-[Microsoft Terminal issue #11276](https://github.com/microsoft/terminal/issues/11276)
+The next diagnostic candidate keeps exactly two cmd `/K` cases: the existing
+ConPTY path and a plain stdio-pipe path. Both use the same resolved executable,
+product-quoted command line, cwd, production `QProcessEnvironment` block,
+Job policy, bounded observation, and canary. The plain case uses a child stdin
+read handle plus separate stdout/stderr write handles, marks only those three
+child endpoints inheritable, and supplies them through
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; parent ends are noninheritable and output
+pumps drain stdout and stderr concurrently. It sets `STARTF_USESTDHANDLES` with
+those valid handles. This compares two launch architectures, not a strict
+single-variable change; conclusions are limited to whether the observed error
+is specific to the ConPTY path or also occurs with the common cmd, environment,
+and cwd inputs. No product shell behavior changes. The new probe has not yet
+been compiled or run on Windows.
+
+The earlier standard-handle hypothesis was informed by the redirected-parent
+behavior discussed in [Microsoft Terminal issue #11276](https://github.com/microsoft/terminal/issues/11276)
 and by the current [ConptyConnection startup code](https://github.com/microsoft/terminal/blob/main/src/cascadia/TerminalConnection/ConptyConnection.cpp),
 which sets `STARTF_USESTDHANDLES`. The [official ConPTY walkthrough](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)
-documents the pseudoconsole process-creation path. Those references informed
-the standard-handle diagnostic; they do not establish the cause of cmd's early
-exit. Run #23's three environment-delivery modes produced the same cmd exit
-despite passing their equality gates. The next candidate tests the
-`STARTF_USESTDHANDLES` flag with null handles, changing no other launch input.
+documents the pseudoconsole process-creation path. Run #24 showed no difference
+between the flag-on/null and flag-off/null ConPTY cases, so this remains an
+unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
@@ -208,9 +217,14 @@ a deterministic child that writes a marker and waits under both no-Job and
 `KILL_ON_JOB_CLOSE` Job configurations, then runs the current pwsh/cmd command
 lines and test-only startup variants (`-NoProfile` for pwsh and exactly two
 cmd `/K` cases). The cmd cases use the same product-quoted command line,
-production-style environment block, cwd, ConPTY/Job setup, observation window,
-and canary. Their only difference is whether `STARTF_USESTDHANDLES` is set;
-all three `hStd*` fields remain null in both cases.
+production-style environment block, cwd, Job policy, observation window, and
+canary. One uses the product-style ConPTY startup; the other launches without a
+pseudoconsole using dedicated stdin, stdout, and stderr pipes. The stdio case
+sets `STARTF_USESTDHANDLES`, puts only the three child pipe endpoints in
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and marks the parent endpoints
+noninheritable. This is an architecture comparison, not a strict
+single-variable change; the inference is limited to whether the path error is
+specific to ConPTY or also occurs with the same cmd, environment, and cwd.
 The diagnostic environment block adds one fixed canary variable for all child
 scenarios; the cmd input asks for its expansion, so the expected output bytes
 are absent from the typed command. Only a boolean assertion records whether
@@ -225,7 +239,7 @@ recorded without contents, as are PowerShell profile paths/existence without
 contents. Process exit code/time, captured-output byte count, and whether any
 output arrived are logged. It does not log arbitrary shell output;
 for each control child it independently reports whether the fixed stdout token
-and the distinct fixed `CONOUT$` token were received in the harness capture.
+and the distinct fixed `CONOUT$` token were received in the ConPTY capture.
 Its numeric-only temporary status record includes `GetStartupInfoW.dwFlags`
 and numeric `GetStartupInfoW.hStdInput`/`hStdOutput`/`hStdError` values,
 plus `GetStdHandle` numeric values, null/invalid flags,
@@ -241,7 +255,7 @@ identity or shell-exit cause. Event sequence numbers
 and elapsed milliseconds are assigned under one shared lock;
 `ClosePseudoConsole` start/return, child exit and output EOF therefore have an
 auditable total order. The pwsh cases record shell survival as observations.
-Each cmd flag case fails unless the process survives the observation window,
+Each cmd case fails unless the process survives the observation window,
 the canary write completes, and the fixed marker appears in captured output.
 Each control scenario fails unless its waiting child survives, the fixed stdout
 and `CONOUT$` markers are both found in the harness capture, and the status
@@ -255,7 +269,7 @@ preserving previous values with an RAII restorer. It captures the parent
 environment and builds one production-style block through
 `QProcessEnvironment::systemEnvironment()` plus those overrides. The maps are
 compared in memory before launch and checked against the parent again for each
-scenario; the same mutable block is passed to both cmd flag cases. The expected
+scenario; the same mutable block is passed to both cmd architecture cases. The expected
 canary is supplied through test-only environment expansion, so the typed input
 does not contain the result token. This design has not yet been compiled or
 run on Windows.
@@ -267,7 +281,7 @@ budget for the seven diagnostic scenarios is:
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Four shell variants (two pwsh, two cmd flag cases) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 77.6s |
+| Four shell variants (two pwsh, two cmd architecture cases) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 77.6s |
 | **Total bounded waits** |  | **139.7s** |
 
 The 240-second target timeout leaves about 100 seconds beyond those per-scenario
@@ -286,13 +300,17 @@ about 12 ms after creation, before canary input; `/D /K` behaved the same and
 no-argument cmd exited 0. Each failing switch case emitted “The system cannot
 find the path specified.” Production cmd `/K` reached Connected, exited 1
 about 13 ms later, and accepted/wrote no input. The cause remains unknown.
-The next candidate retains exactly two diagnostic cmd `/K` cases and varies
-only `STARTF_USESTDHANDLES`: enabled with null `hStd*` versus disabled with the
-same null handles. It reuses one production-style environment block and the
-same cwd, command line, ConPTY/Job setup, observation window, and canary.
+Run #24 compared `STARTF_USESTDHANDLES` on/null and off/null; both cmd ConPTY
+cases still exited 1 after about 13 ms with the same path error, while the
+other seven CTest tests passed. The next candidate retains two cmd `/K` cases:
+one ConPTY launch and one ordinary stdio-pipe launch. Both share the production
+command line, environment block, cwd, Job policy, observation window, and
+canary; the stdio case uses explicit child pipe handles and no pseudoconsole.
+This comparison is intentionally architectural, not a strict single-variable
+test. Production launch behavior remains unchanged.
 Production failure diagnostics include the executable, cwd, and fixed startup
-command line; production launch behavior remains unchanged. This flag
-candidate has not yet been compiled or run on Windows. Linux CTest does not
+command line. The stdio-pipe candidate has not yet been compiled or run on Windows.
+Linux CTest does not
 compile or execute the Windows-only probe and cannot provide MSVC/ConPTY
 evidence.
 
