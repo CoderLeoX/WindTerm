@@ -65,12 +65,24 @@ jobs:
             foreach ($line in $vsEnv) {
               if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
             }
-            $clOutput = @(& cl /Bv 2>&1)
-            if ($LASTEXITCODE -ne 0) { throw 'Reading the selected MSVC compiler version failed.' }
-            $clVersionLine = $clOutput | Where-Object { $_.ToString() -match 'Compiler Version\s+[0-9.]+' } | Select-Object -First 1
-            $clVersionMatch = [regex]::Match([string]$clVersionLine, 'Compiler Version\s+([0-9.]+)')
-            if (-not $clVersionMatch.Success) { throw 'Could not parse the selected MSVC compiler version.' }
-            $clVersion = $clVersionMatch.Groups[1].Value
+            $clProbeRoot = Join-Path $env:RUNNER_TEMP ("msvc-fingerprint-" + [guid]::NewGuid().ToString('N'))
+            $clProbeSource = Join-Path $clProbeRoot 'fingerprint.cpp'
+            $clProbeObject = Join-Path $clProbeRoot 'fingerprint.obj'
+            try {
+              New-Item -ItemType Directory -Path $clProbeRoot | Out-Null
+              Set-Content -LiteralPath $clProbeSource -Value 'int main() { return 0; }' -Encoding ascii
+              $clOutput = @(& cl /Bv /c $clProbeSource "/Fo$clProbeObject" 2>&1)
+              $clExitCode = $LASTEXITCODE
+              "MSVC_PROBE_EXIT_CODE=$clExitCode"
+              foreach ($line in $clOutput) { "MSVC_PROBE_OUTPUT=$line" }
+              if ($clExitCode -ne 0) { throw "Compiling the MSVC fingerprint probe failed with exit code $clExitCode." }
+              $clVersionLine = $clOutput | Where-Object { $_.ToString() -match 'Compiler Version\s+[0-9.]+' } | Select-Object -First 1
+              $clVersionMatch = [regex]::Match([string]$clVersionLine, 'Compiler Version\s+([0-9.]+)')
+              if (-not $clVersionMatch.Success) { throw 'Could not parse the selected MSVC compiler version from the successful probe.' }
+              $clVersion = $clVersionMatch.Groups[1].Value
+            } finally {
+              Remove-Item -LiteralPath $clProbeRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
             $vcToolsVersion = $env:VCToolsVersion.TrimEnd('\')
             $sdkVersion = $env:WindowsSDKVersion.TrimEnd('\')
             if (-not $vcToolsVersion -or -not $sdkVersion) { throw 'Selected VC tools or Windows SDK version is missing.' }
@@ -278,7 +290,8 @@ jobs:
             foreach ($line in $vsEnv) {
               if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
             }
-            cl /Bv
+            if (-not $env:MSVC_COMPILER_VERSION) { throw 'The fingerprint step did not export the selected MSVC compiler version.' }
+            "MSVC_COMPILER_VERSION=$env:MSVC_COMPILER_VERSION"
             "VS_ROOT=$vsRoot"
             "WINDOWS_SDK_VERSION=$env:WindowsSdkDir $env:WindowsSDKVersion"
 
