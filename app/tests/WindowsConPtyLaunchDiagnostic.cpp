@@ -96,12 +96,6 @@ std::wstring makeCommandLine(const QString &executable, const QStringList &argum
     return result;
 }
 
-enum class ScenarioEnvironmentMode {
-    ProductionQProcessBlock,
-    InheritParent,
-    ExplicitParentSnapshot
-};
-
 struct EnvironmentSnapshot {
     std::vector<wchar_t> block;
     QStringList names;
@@ -380,9 +374,7 @@ struct Scenario {
     int observeMs = 1400;
     bool inputProbe = false;
     bool cmdInputCanary = false;
-    bool cmdCanaryMustPass = true;
-    ScenarioEnvironmentMode environmentMode = ScenarioEnvironmentMode::ProductionQProcessBlock;
-    bool requireProductionEnvironmentEquality = false;
+    bool useStartfUseStdHandles = true;
 };
 
 enum ControlStatusField : size_t {
@@ -579,7 +571,8 @@ HandleIdentityResult compareChildHandleIdentity(HANDLE childProcess, quint64 chi
 }
 
 bool runScenario(const Scenario &scenario, const QString &workingDirectory,
-                const EnvironmentSnapshot &parentEnvironment)
+                const EnvironmentSnapshot &parentEnvironment,
+                EnvironmentSnapshot &productionEnvironment)
 {
     auto events = std::make_shared<EventLog>();
     auto capture = std::make_shared<Capture>();
@@ -727,7 +720,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                 && writeStatus.fields[ConOutWriteOk] == 1
                 && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
                 && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
-        return !scenario.cmdInputCanary || !scenario.cmdCanaryMustPass
+        return !scenario.cmdInputCanary
             || (cmdCanaryWritePassed && cmdCanaryFound && cmdCanaryAliveThroughObservation
                 && !cmdCanaryInputContainsResult);
     };
@@ -817,48 +810,68 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             arguments << QStringLiteral("--diagnostic-input-probe");
     }
     const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
+    const std::wstring executablePath = scenario.executable.toStdWString();
+    const std::wstring workingDirectoryPath = workingDirectory.toStdWString();
     events->add(QStringLiteral("executable=%1")
         .arg(QDir::toNativeSeparators(scenario.executable)));
     events->add(QStringLiteral("arguments=%1")
         .arg(arguments.join(QLatin1Char(' '))));
     events->add(QStringLiteral("command-line=%1").arg(wideString(commandLine)));
-    if (scenario.cmdInputCanary)
-        events->add(QStringLiteral("cmd-switch-serialization=product-quoted canary-assertion=%1")
-            .arg(scenario.cmdCanaryMustPass ? QStringLiteral("required")
-                                           : QStringLiteral("observational")));
+    if (scenario.cmdInputCanary) {
+        const bool expectedSwitchPresent = scenario.arguments.contains(QStringLiteral("/K"));
+        events->add(QStringLiteral("cmd-switch-serialization=product-quoted expected-/K-present=%1 "
+                                   "canary-assertion=required startup-std-handles-flag=%2 "
+                                   "std-handles=null")
+            .arg(expectedSwitchPresent ? 1 : 0)
+            .arg(scenario.useStartfUseStdHandles ? 1 : 0));
+    }
     events->add(QStringLiteral("cwd=%1").arg(QDir::toNativeSeparators(workingDirectory)));
 
-    EnvironmentSnapshot productionEnvironment;
-    std::vector<wchar_t> explicitParentEnvironmentBlock;
-    wchar_t *environmentPointer = nullptr;
+    const DWORD executableAttributes = GetFileAttributesW(executablePath.c_str());
+    const DWORD executableAttributeError = executableAttributes == INVALID_FILE_ATTRIBUTES
+        ? GetLastError() : ERROR_SUCCESS;
+    const bool executableIsFile = executableAttributes != INVALID_FILE_ATTRIBUTES
+        && (executableAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    events->add(QStringLiteral("executable-probe exists=%1 is-file=%2 attributes=%3 winerr=%4")
+        .arg(executableAttributes != INVALID_FILE_ATTRIBUTES ? 1 : 0)
+        .arg(executableIsFile ? 1 : 0)
+        .arg(executableAttributes == INVALID_FILE_ATTRIBUTES
+                 ? QStringLiteral("invalid")
+                 : QString::number(executableAttributes, 16))
+        .arg(executableAttributeError));
+    const DWORD workingDirectoryAttributes = GetFileAttributesW(workingDirectoryPath.c_str());
+    const DWORD workingDirectoryAttributeError = workingDirectoryAttributes == INVALID_FILE_ATTRIBUTES
+        ? GetLastError() : ERROR_SUCCESS;
+    const bool workingDirectoryIsDirectory = workingDirectoryAttributes != INVALID_FILE_ATTRIBUTES
+        && (workingDirectoryAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    events->add(QStringLiteral("cwd-probe exists=%1 is-directory=%2 attributes=%3 winerr=%4")
+        .arg(workingDirectoryAttributes != INVALID_FILE_ATTRIBUTES ? 1 : 0)
+        .arg(workingDirectoryIsDirectory ? 1 : 0)
+        .arg(workingDirectoryAttributes == INVALID_FILE_ATTRIBUTES
+                 ? QStringLiteral("invalid")
+                 : QString::number(workingDirectoryAttributes, 16))
+        .arg(workingDirectoryAttributeError));
+    if (!executableIsFile || !workingDirectoryIsDirectory) {
+        recordFailure(!executableIsFile ? QStringLiteral("executable-path-validation")
+                                         : QStringLiteral("working-directory-validation"),
+                      !executableIsFile ? executableAttributeError : workingDirectoryAttributeError);
+        cleanupBeforePumps();
+        printResult();
+        return false;
+    }
+
     const EnvironmentSnapshot currentParentEnvironment = captureParentEnvironment();
     const bool parentSnapshotEqual = environmentSnapshotsEqual(parentEnvironment,
                                                                currentParentEnvironment);
     const bool criticalEqual = criticalEnvironmentValuesEqual(parentEnvironment,
                                                                currentParentEnvironment);
-    productionEnvironment = makeProductionQProcessEnvironmentSnapshot();
     const bool productionMapEqual = environmentSnapshotsEqual(currentParentEnvironment,
                                                               productionEnvironment);
-    const bool requiresProductionBlock = scenario.environmentMode
-        == ScenarioEnvironmentMode::ProductionQProcessBlock;
-    const bool requireProductionEnvironmentEquality = requiresProductionBlock
-        || scenario.requireProductionEnvironmentEquality;
-    const bool environmentCheckPassed = parentSnapshotEqual && criticalEqual
-        && (!requireProductionEnvironmentEquality || productionMapEqual);
-    const QString modeName = scenario.environmentMode == ScenarioEnvironmentMode::InheritParent
-        ? QStringLiteral("inherit")
-        : scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot
-            ? QStringLiteral("explicit-parent-snapshot")
-            : QStringLiteral("production-qprocessenvironment-block");
-    const QString lpEnvironmentMode = scenario.environmentMode == ScenarioEnvironmentMode::InheritParent
-        ? QStringLiteral("nullptr")
-        : scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot
-            ? QStringLiteral("parent-snapshot-block") : QStringLiteral("qprocess-block");
-    events->add(QStringLiteral("environment-ab mode=%1 lpEnvironment=%2 "
-                               "reference-variable-count=%3 current-variable-count=%4 "
-                               "parent-map-equal=%5 critical-variable-names=%6 "
-                               "critical-values-equal=%7 production-map-equal=%8")
-        .arg(modeName, lpEnvironmentMode)
+    const bool environmentCheckPassed = parentSnapshotEqual && criticalEqual && productionMapEqual;
+    events->add(QStringLiteral("environment mode=production-qprocess-block lpEnvironment=qprocess-block "
+                               "reference-variable-count=%1 current-variable-count=%2 "
+                               "parent-map-equal=%3 critical-variable-names=%4 "
+                               "critical-values-equal=%5 production-map-equal=%6")
         .arg(parentEnvironment.names.size())
         .arg(currentParentEnvironment.names.size())
         .arg(parentSnapshotEqual ? 1 : 0)
@@ -871,14 +884,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         printResult();
         return false;
     }
-    if (scenario.environmentMode == ScenarioEnvironmentMode::InheritParent)
-        environmentPointer = nullptr;
-    else if (scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot) {
-        explicitParentEnvironmentBlock = parentEnvironment.block;
-        environmentPointer = explicitParentEnvironmentBlock.data();
-    }
-    else
-        environmentPointer = productionEnvironment.block.data();
+    wchar_t *environmentPointer = productionEnvironment.block.data();
     const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
     const HANDLE parentStdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
     const HANDLE parentStderrHandle = GetStdHandle(STD_ERROR_HANDLE);
@@ -910,15 +916,19 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     startup.StartupInfo.cb = sizeof(startup);
     // Keep the standard handles null but explicitly prevent console startup
     // from copying redirected parent std handles into this ConPTY child.
-    startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    if (scenario.useStartfUseStdHandles)
+        startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
     parentStartupConfigCheckPassed =
-        (startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0
+        (((startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0)
+            == scenario.useStartfUseStdHandles)
         && startup.StartupInfo.hStdInput == nullptr
         && startup.StartupInfo.hStdOutput == nullptr
         && startup.StartupInfo.hStdError == nullptr;
-    events->add(QStringLiteral("parent-startup-config use-std-handles=%1 std-handles-null=%2")
+    events->add(QStringLiteral("parent-startup-config use-std-handles=%1 expected-use-std-handles=%2 "
+                               "std-handles-null=%3")
         .arg((startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0 ? 1 : 0)
+        .arg(scenario.useStartfUseStdHandles ? 1 : 0)
         .arg(startup.StartupInfo.hStdInput == nullptr
                  && startup.StartupInfo.hStdOutput == nullptr
                  && startup.StartupInfo.hStdError == nullptr ? 1 : 0));
@@ -928,23 +938,23 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     events->add(QStringLiteral("CreateProcessW:start suspended=1 inheritHandles=0 "
                               "startup-dwFlags=%1 std-handles=null")
         .arg(startup.StartupInfo.dwFlags));
-    const BOOL processCreated = CreateProcessW(scenario.executable.toStdWString().c_str(),
+    const BOOL processCreated = CreateProcessW(executablePath.c_str(),
         mutableCommand.data(), nullptr, nullptr, FALSE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
         environmentPointer,
-        workingDirectory.toStdWString().c_str(), &startup.StartupInfo, &processInfo);
+        workingDirectoryPath.c_str(), &startup.StartupInfo, &processInfo);
     DeleteProcThreadAttributeList(attributes);
     attributes = nullptr;
     if (!processCreated) {
         const DWORD error = GetLastError();
-        recordFailure(QStringLiteral("CreateProcessW"), error);
+        recordFailure(QStringLiteral("CreateProcessW-result"), error);
         cleanupBeforePumps();
         printResult();
         return false;
     }
     process = processInfo.hProcess;
     primaryThread = processInfo.hThread;
-    events->add(QStringLiteral("CreateProcessW:done pid=%1")
+    events->add(QStringLiteral("CreateProcessW:result=success pid=%1")
         .arg(processInfo.dwProcessId));
     closeHandle(inputRead);
     closeHandle(outputWrite);
@@ -1395,6 +1405,26 @@ int main(int argc, char **argv)
                   << parentEnvironment.error.toUtf8().constData() << '\n';
         return 1;
     }
+    EnvironmentSnapshot productionEnvironment = makeProductionQProcessEnvironmentSnapshot();
+    if (!productionEnvironment.valid) {
+        std::cerr << "FAIL: could not build production-style environment block: "
+                  << productionEnvironment.error.toUtf8().constData() << '\n';
+        return 1;
+    }
+    const bool initialEnvironmentEqual = environmentSnapshotsEqual(parentEnvironment,
+                                                                    productionEnvironment)
+        && criticalEnvironmentValuesEqual(parentEnvironment, productionEnvironment);
+    std::cout << "production-environment-preflight variable-count="
+              << productionEnvironment.names.size()
+              << " parent-map-equal="
+              << (environmentSnapshotsEqual(parentEnvironment, productionEnvironment) ? 1 : 0)
+              << " critical-values-equal="
+              << (criticalEnvironmentValuesEqual(parentEnvironment, productionEnvironment) ? 1 : 0)
+              << "\n";
+    if (!initialEnvironmentEqual) {
+        std::cerr << "FAIL: production-style environment differs from the parent snapshot\n";
+        return 1;
+    }
     std::vector<Scenario> scenarios;
     scenarios.push_back({QStringLiteral("control-child/no-job"), self, {}, true, false, 800});
     scenarios.push_back({QStringLiteral("control-child/job"), self, {}, true, true, 800});
@@ -1408,24 +1438,14 @@ int main(int argc, char **argv)
         std::cout << "SKIP: pwsh.exe not installed; PowerShell scenarios unavailable\n";
     }
     if (!cmd.isEmpty()) {
-        scenarios.push_back({QStringLiteral("cmd/no-args/job/production-qprocess-block"), cmd, {}, false, true, 1400});
-        Scenario inheritedEnvironment{QStringLiteral("cmd/environment-ab/inherit/quoted-product-keep-open/job"),
-            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true, true};
-        inheritedEnvironment.environmentMode = ScenarioEnvironmentMode::InheritParent;
-        inheritedEnvironment.requireProductionEnvironmentEquality = true;
-        scenarios.push_back(inheritedEnvironment);
-        Scenario explicitEnvironment{QStringLiteral("cmd/environment-ab/explicit-parent-snapshot/quoted-product-keep-open/job"),
-            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true, true};
-        explicitEnvironment.environmentMode = ScenarioEnvironmentMode::ExplicitParentSnapshot;
-        explicitEnvironment.requireProductionEnvironmentEquality = true;
-        scenarios.push_back(explicitEnvironment);
-        Scenario productionBlock{QStringLiteral("cmd/environment-ab/production-qprocess-block/quoted-product-keep-open/job"),
-            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true, true};
-        productionBlock.environmentMode = ScenarioEnvironmentMode::ProductionQProcessBlock;
-        scenarios.push_back(productionBlock);
-        scenarios.push_back({QStringLiteral("cmd/disable-autorun/quoted-product-switch/job/qprocess-block"), cmd,
-                             {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400,
-                             false, true, false});
+        Scenario flagEnabled{QStringLiteral("cmd/startf-use-std-handles-on-null/quoted-product-keep-open/job"),
+            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
+        flagEnabled.useStartfUseStdHandles = true;
+        scenarios.push_back(flagEnabled);
+        Scenario flagDisabled{QStringLiteral("cmd/startf-use-std-handles-off-null/quoted-product-keep-open/job"),
+            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
+        flagDisabled.useStartfUseStdHandles = false;
+        scenarios.push_back(flagDisabled);
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;
@@ -1434,7 +1454,8 @@ int main(int argc, char **argv)
     bool allControlsPassed = true;
     bool allHarnessRunsPassed = true;
     for (const Scenario &scenario : scenarios) {
-        const bool passed = runScenario(scenario, diagnosticCwd, parentEnvironment);
+        const bool passed = runScenario(scenario, diagnosticCwd, parentEnvironment,
+                                        productionEnvironment);
         if (!passed)
             allHarnessRunsPassed = false;
         if (scenario.controlChild && !passed)

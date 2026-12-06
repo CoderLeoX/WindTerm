@@ -637,6 +637,11 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
     PROCESS_INFORMATION processInfo{};
+    recordWindowsStage(backend,
+        QStringLiteral("create-process:launch-context executable=%1 cwd=%2 command-line=%3")
+            .arg(QDir::toNativeSeparators(executable))
+            .arg(QDir::toNativeSeparators(cwd.absolutePath()))
+            .arg(commandLine));
     recordWindowsStage(backend, QStringLiteral("create-process:start suspended=1 inheritHandles=0"));
     const BOOL created = CreateProcessW(executable.toStdWString().c_str(), mutableCommand.data(),
         nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
