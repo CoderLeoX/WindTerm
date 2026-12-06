@@ -255,8 +255,10 @@ identity or shell-exit cause. Event sequence numbers
 and elapsed milliseconds are assigned under one shared lock;
 `ClosePseudoConsole` start/return, child exit and output EOF therefore have an
 auditable total order. The pwsh cases record shell survival as observations.
-Each cmd case fails unless the process survives the observation window,
+Each interactive cmd `/K` case fails unless the process survives the observation window,
 the canary write completes, and the fixed marker appears in captured output.
+The cmd `/C` case instead fails unless the process exits with code 0 and the
+decoded capture contains the fixed marker.
 Each control scenario fails unless its waiting child survives, the fixed stdout
 and `CONOUT$` markers are both found in the harness capture, and the status
 record confirms both writes completed with the expected byte counts. The
@@ -269,22 +271,23 @@ preserving previous values with an RAII restorer. It captures the parent
 environment and builds one production-style block through
 `QProcessEnvironment::systemEnvironment()` plus those overrides. The maps are
 compared in memory before launch and checked against the parent again for each
-scenario; the same mutable block is passed to both cmd architecture cases. The expected
-canary is supplied through test-only environment expansion, so the typed input
-does not contain the result token. This design has not yet been compiled or
-run on Windows.
+scenario. The expected canary is supplied through test-only environment
+expansion, so the typed input does not contain the result token. The next
+diagnostic adds a COMSPEC-only child-environment override only if the original
+value differs from the resolved cmd executable; other environment entries must
+remain equal.
 The diagnostic target has a 240-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for the seven diagnostic scenarios is:
+budget for up to nine diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Four shell variants (two pwsh, two cmd architecture cases) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 77.6s |
-| **Total bounded waits** |  | **139.7s** |
+| Up to six shell cases (two pwsh, three fixed cmd cases, one conditional COMSPEC case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 116.4s |
+| **Maximum bounded waits** |  | **178.5s** |
 
-The 240-second target timeout leaves about 100 seconds beyond those per-scenario
+The 240-second target timeout leaves about 61 seconds beyond those per-scenario
 waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
 wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
@@ -302,17 +305,29 @@ find the path specified.” Production cmd `/K` reached Connected, exited 1
 about 13 ms later, and accepted/wrote no input. The cause remains unknown.
 Run #24 compared `STARTF_USESTDHANDLES` on/null and off/null; both cmd ConPTY
 cases still exited 1 after about 13 ms with the same path error, while the
-other seven CTest tests passed. The next candidate retains two cmd `/K` cases:
-one ConPTY launch and one ordinary stdio-pipe launch. Both share the production
-command line, environment block, cwd, Job policy, observation window, and
-canary; the stdio case uses explicit child pipe handles and no pseudoconsole.
-This comparison is intentionally architectural, not a strict single-variable
-test. Production launch behavior remains unchanged.
-Production failure diagnostics include the executable, cwd, and fixed startup
-command line. The stdio-pipe candidate has not yet been compiled or run on Windows.
-Linux CTest does not
-compile or execute the Windows-only probe and cannot provide MSVC/ConPTY
-evidence.
+other seven CTest tests passed.
+
+Run #25 on Windows Server 2022/MSVC compiled successfully and passed 7/9 CTest.
+The cmd `/K` diagnostic exited with code 1 after about 28–29 ms under both the
+ConPTY and ordinary stdio-pipe launch architectures. The production cmd
+integration reached Connected, then exited before its prompt with no TX. The
+architecture comparison did not distinguish the failure; the startup cause
+remains unknown.
+
+The next candidate keeps the production-style ConPTY launch and removes the
+already-run stdio-pipe comparison. It compares the existing cmd `/K` baseline
+with `/K` under `GetSystemDirectoryW()` as cwd, an otherwise-identical `/K`
+scenario that overrides `COMSPEC` only if its original value does not match the
+resolved cmd executable, and a full `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%`
+argument vector. The `/C` case must exit successfully and its decoded captured
+output must contain the fixed environment-expanded marker; `/K` cases retain the
+typed-canary check. Each case logs executable, command line, cwd, elapsed time,
+exit code, output byte count, and fixed-marker status. Arbitrary shell output
+and environment values are not logged. AutoRun and stdio-pipe experiments are
+not repeated. This is a diagnostic-only change; production shell startup is
+unchanged. The candidate has not yet been compiled or run on Windows. Linux
+CTest does not compile or execute the Windows-only probe and cannot provide
+MSVC/ConPTY evidence.
 
 ## Acceptance levels
 
