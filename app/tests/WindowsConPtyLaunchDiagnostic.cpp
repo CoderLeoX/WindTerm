@@ -412,7 +412,6 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     QString sideChannelPath;
     bool failed = false;
     bool childHandleIdentityCheckPassed = false;
-    bool childStartupFlagsCheckPassed = false;
     bool parentStartupConfigCheckPassed = false;
 
     const auto recordFailure = [&](const QString &stage, DWORD error) {
@@ -458,13 +457,13 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
             QFile::remove(sideChannelPath);
         }
         const ControlWriteStatus writeStatus = controlWriteStatus(sideChannelRecord);
-        childStartupFlagsCheckPassed = writeStatus.present
+        const bool childStartupUseStdHandlesObserved = writeStatus.present
             && (writeStatus.fields[StartupFlags] & STARTF_USESTDHANDLES) != 0;
         if (scenario.controlChild) {
-            events->add(QStringLiteral("child-startup-use-std-handles-observed=%1 "
+            events->add(QStringLiteral("child-startup-use-std-handles-flag-observed=%1 "
                                        "child-reported-hStdInput=%2 child-reported-hStdOutput=%3 "
                                        "child-reported-hStdError=%4")
-                .arg(childStartupFlagsCheckPassed ? 1 : 0)
+                .arg(childStartupUseStdHandlesObserved ? 1 : 0)
                 .arg(writeStatus.present ? writeStatus.fields[StartupStdInHandle] : 0)
                 .arg(writeStatus.present ? writeStatus.fields[StartupStdOutHandle] : 0)
                 .arg(writeStatus.present ? writeStatus.fields[StartupStdErrHandle] : 0));
@@ -512,7 +511,6 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << "=== end diagnostic ===\n" << std::flush;
         return !scenario.controlChild || (markerFound && sideChannelFileRead && writeStatus.present
             && parentStartupConfigCheckPassed
-            && childStartupFlagsCheckPassed
             && childHandleIdentityCheckPassed
             && writeStatus.fields[StdOutWriteAttempted] == 1
             && writeStatus.fields[StdOutWriteOk] == 1

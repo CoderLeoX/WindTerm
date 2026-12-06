@@ -80,9 +80,9 @@ to remain null. The parent `STARTUPINFOEX` supplied to `CreateProcessW` did have
 reported fields were non-null. The control's stdout and `CONOUT$` markers were
 captured, the bounded stdin probe completed with the expected token, and the
 child standard handles did not alias the valid parent standard handles. The
-next diagnostic candidate asserts the parent startup structure configuration,
-keeps child-reported fields as observations, and preserves the marker, input,
-and handle-identity checks.
+next diagnostic candidate asserts the parent startup structure configuration;
+the child's reported startup flag and `hStd*` values are observations only. It
+preserves the marker, input, and handle-identity checks.
 
 The production ConPTY integration test was the other failure in run #19. The
 pwsh case passed. The `cmd.exe` case reached Connected but exited with code 0
@@ -92,7 +92,13 @@ zero. Its launch used `C:\Windows\system32\cmd.exe` with no arguments
 case likewise used no arguments and exited 0 at about 13 ms; the test-only
 `/D /K "echo WT_CMD_DIAGNOSTIC_READY"` case exited 1 at about 13 ms. These
 observations do not explain the cmd exit and do not support changing the
-product's default cmd arguments. The cmd startup cause remains unknown.
+product's default cmd arguments. The cmd startup cause remains unknown. The
+next discriminating diagnostic is to launch test-only `cmd.exe /K` and
+`cmd.exe /D /K` without a command string through the same ConPTY path, observe
+bounded process/prompt readiness, then send a fixed input command and record
+only whether its marker returns. This separates the current no-argument
+behavior from explicit persistence and AutoRun suppression, without changing
+the product's default shell or exposing arbitrary output.
 
 The corrected diagnostic assertion is a test-only change. This candidate has
 not been compiled or run on Windows; Linux CTest does not compile or execute
