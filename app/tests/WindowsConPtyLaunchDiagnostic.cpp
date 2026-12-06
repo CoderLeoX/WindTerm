@@ -85,10 +85,13 @@ std::wstring quoteArgument(const std::wstring &value)
     return result;
 }
 
-std::wstring makeCommandLine(const QString &executable, const QStringList &arguments)
+std::wstring makeCommandLine(const QString &executable, const QStringList &arguments,
+                             bool quoteExecutableToken = true)
 {
-    // Mirror LocalShellWorker's quoteWindowsArgument() for the product argv.
-    std::wstring result = quoteArgument(executable.toStdWString());
+    // Quote every product argv token; the diagnostic can isolate argv[0] quoting.
+    const std::wstring executableToken = executable.toStdWString();
+    std::wstring result = quoteExecutableToken
+        ? quoteArgument(executableToken) : executableToken;
     for (const QString &argument : arguments) {
         result.push_back(L' ');
         result += quoteArgument(argument.toStdWString());
@@ -601,6 +604,7 @@ struct Scenario {
     bool cmdStartupResultMarker = false;
     bool minimalCmdEnvironment = false;
     QString environmentEntryToRemove;
+    bool quoteExecutableToken = true;
 };
 
 enum ControlStatusField : size_t {
@@ -1098,7 +1102,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         if (scenario.inputProbe)
             arguments << QStringLiteral("--diagnostic-input-probe");
     }
-    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
+    const std::wstring commandLine = makeCommandLine(
+        scenario.executable, arguments, scenario.quoteExecutableToken);
     const std::wstring executablePath = scenario.executable.toStdWString();
     const std::wstring workingDirectoryPath = effectiveWorkingDirectory.toStdWString();
     events->add(QStringLiteral("executable=%1")
@@ -1108,9 +1113,11 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     events->add(QStringLiteral("command-line=%1").arg(wideString(commandLine)));
     if (scenario.cmdInputCanary) {
         const bool expectedSwitchPresent = scenario.arguments.contains(QStringLiteral("/K"));
-        events->add(QStringLiteral("cmd-switch-serialization=product-quoted expected-/K-present=%1 "
-                                   "canary-assertion=required launch-architecture=%2 "
-                                   "startup-std-handles-flag=%3 std-handle-layout=%4")
+        events->add(QStringLiteral("cmd-switch-serialization=product-quoted argv0-quoted=%1 "
+                                   "expected-/K-present=%2 canary-assertion=required "
+                                   "launch-architecture=%3 startup-std-handles-flag=%4 "
+                                   "std-handle-layout=%5")
+            .arg(scenario.quoteExecutableToken ? 1 : 0)
             .arg(expectedSwitchPresent ? 1 : 0)
             .arg(scenario.stdioPipe ? QStringLiteral("stdio-pipes") : QStringLiteral("conpty"))
             .arg(scenario.stdioPipe || scenario.useStartfUseStdHandles ? 1 : 0)
@@ -1800,6 +1807,13 @@ int main(int argc, char **argv)
     const QString self = currentExecutablePath();
     const QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh.exe"));
     const QString cmd = QStandardPaths::findExecutable(QStringLiteral("cmd.exe"));
+    const QString systemDirectory = windowsSystemDirectory();
+    const QString systemCmd = systemDirectory.isEmpty()
+        ? QString() : QDir(systemDirectory).filePath(QStringLiteral("cmd.exe"));
+    const bool systemCmdPathIsEligible = !systemCmd.isEmpty()
+        && QFileInfo(systemDirectory).isDir()
+        && sameWindowsPath(cmd, systemCmd)
+        && !cmd.contains(QLatin1Char(' '));
     std::cout << "ConPTY launch diagnostic metadata: "
               << "HKLM AutoRun " << registryAutoRunPresence(HKEY_LOCAL_MACHINE, L"HKLM").toUtf8().constData()
               << "; HKCU AutoRun " << registryAutoRunPresence(HKEY_CURRENT_USER, L"HKCU").toUtf8().constData()
@@ -1816,11 +1830,6 @@ int main(int argc, char **argv)
         return 1;
     }
     const QString diagnosticCwd = temp.path();
-    const QString systemCwd = windowsSystemDirectory();
-    if (systemCwd.isEmpty() || !QFileInfo(systemCwd).isDir()) {
-        std::cerr << "FAIL: GetSystemDirectoryW did not return an existing directory\n";
-        return 1;
-    }
     ScopedDiagnosticEnvironment diagnosticEnvironment;
     if (!diagnosticEnvironment.isValid()) {
         std::cerr << "FAIL: could not prepare fixed diagnostic-only environment values\n";
@@ -1869,16 +1878,26 @@ int main(int argc, char **argv)
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
         scenarios.push_back(cmdBaseline);
 
-        Scenario cmdSystemCwd = cmdBaseline;
-        cmdSystemCwd.label = QStringLiteral("cmd/conpty/system-directory-cwd/product-quoted-keep-open/job");
-        cmdSystemCwd.workingDirectoryOverride = systemCwd;
-        scenarios.push_back(cmdSystemCwd);
+        std::cout << "cmd-argv0-quote-preflight system-cmd-path="
+                  << (systemCmdPathIsEligible ? 1 : 0)
+                  << " executable-path-has-spaces=" << (cmd.contains(QLatin1Char(' ')) ? 1 : 0)
+                  << " quote-comparison=" << (systemCmdPathIsEligible ? "added" : "none")
+                  << '\n';
+        if (systemCmdPathIsEligible) {
+            Scenario cmdUnquotedArgv0 = cmdBaseline;
+            cmdUnquotedArgv0.label = QStringLiteral(
+                "cmd/conpty/argv0-unquoted/product-quoted-keep-open/job");
+            cmdUnquotedArgv0.quoteExecutableToken = false;
+            scenarios.push_back(cmdUnquotedArgv0);
+        } else {
+            std::cout << "SKIP: resolved executable is not a no-space system cmd.exe path; "
+                         "argv[0] quote comparison is not run\n";
+        }
 
         const QString comspec = productionEnvironment.variables.value(QStringLiteral("COMSPEC"));
         const bool comspecMatchesExecutable = !comspec.isEmpty() && sameWindowsPath(comspec, cmd);
         std::cout << "cmd-comspec-preflight present=" << (!comspec.isEmpty() ? 1 : 0)
                   << " matches-resolved-executable=" << (comspecMatchesExecutable ? 1 : 0)
-                  << " system-cwd=" << QDir::toNativeSeparators(systemCwd).toUtf8().constData()
                   << '\n';
         if (!comspecMatchesExecutable) {
             Scenario cmdComspecOverride = cmdBaseline;

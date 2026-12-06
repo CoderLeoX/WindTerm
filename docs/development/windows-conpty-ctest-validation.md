@@ -353,16 +353,27 @@ ConPTY with ordinary stdio pipes; Run #27 compared working directories; and
 Runs #29–30 compared the full environment with the `=D:` removal. These routes
 are not repeated in the next candidate.
 
-The next candidate adds one read-only audit immediately before the production
-`CreateProcessW` call. It checks the actual UTF-16 environment buffer for an
-exact double-NUL terminator, parses every entry (including `=D:`-style names),
-and compares the case-insensitive name/value map and entry count with the
-`QProcessEnvironment` used to build it. The log contains only pass/fail flags
-and expected/parsed counts; it never contains variable names, values, or a
-buffer hash. A failed audit does not gate or alter `CreateProcessW`. No CTest
-scenario or timeout is added. The next Windows run should collect this audit
-alongside the already existing shell failure; Linux CTest does not compile the
-Windows-only branch and cannot provide MSVC or ConPTY evidence.
+Run #31 on Windows Server 2022/MSVC built successfully and passed 7/9 CTest.
+The production `CreateProcessW` environment audit passed every check:
+`pass=1`, `double-nul=1`, `utf16=1`, `parsed=1`, `map-match=1`, with 206
+expected and parsed entries. The production `cmd.exe` still exited 1 about
+27 ms after creation, before input, so the environment-block serialization
+path is not the cause established by this evidence.
+
+The next candidate replaces the already-tested system-directory-CWD case with
+one argv[0] quoting comparison. It keeps the same system `cmd.exe` path (only
+when the resolved path matches the system `cmd.exe` and contains no spaces),
+`lpApplicationName`, `/K` argument (including its product-style quoting), cwd,
+environment, ConPTY, Job, startup flags, observation window, input canary, and
+survival/echo assertions. The only changed launch input is whether the
+command-line argv[0] executable token itself has surrounding quotes. This is
+not a production change. A different result would isolate argv[0] quoting as a
+candidate cause; identical early exits would rule out this specific
+distinction. The previously measured system-directory CWD comparison and the
+other prior routes are not repeated. The diagnostic scenario count and the
+240-second timeout remain unchanged (the existing maximum bounded-wait budget
+is 217.3 seconds). Linux builds do not compile this Windows-only diagnostic;
+the candidate still requires native Windows compilation and execution.
 
 ## Acceptance levels
 
