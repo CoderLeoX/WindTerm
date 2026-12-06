@@ -285,6 +285,24 @@ if(BUILD_TESTING)
     add_test(NAME session-lifecycle-vectors COMMAND session-lifecycle-tests)
     set_tests_properties(session-lifecycle-vectors PROPERTIES TIMEOUT 15)
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(serial-port-pty-integration-tests
+            app/tests/SerialPortPtyIntegrationTests.cpp
+            app/ByteSession.h
+            app/GenerationSealNotifier.h
+            app/PayloadLogWorker.cpp
+            app/PayloadLogWorker.h
+            app/SerialPortWorker.cpp
+            app/SerialPortWorker.h
+            app/SerialSession.cpp
+            app/SerialSession.h
+        )
+        target_link_libraries(serial-port-pty-integration-tests PRIVATE
+            Qt5::Core Qt5::SerialPort ${LOCAL_SHELL_UTIL_LIBRARY})
+        add_test(NAME serial-port-pty-integration COMMAND serial-port-pty-integration-tests)
+        set_tests_properties(serial-port-pty-integration PROPERTIES TIMEOUT 30)
+    endif()
+
     add_executable(session-workspace-policy-tests
         app/tests/SessionWorkspacePolicyTests.cpp
         app/SessionWorkspacePolicy.h
