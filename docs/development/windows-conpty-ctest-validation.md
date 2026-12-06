@@ -173,8 +173,29 @@ unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
-Windows CMake now registers nine tests when the SDK ConPTY compile check is
-available. The new `windows-local-shell-conpty-integration` target is gated by
+Windows CMake registers 14 tests when the SDK ConPTY compile check is
+available. Twelve `BUILD_TESTING` targets are cross-platform; two more are
+Windows ConPTY targets. The Windows workflow checks both the exact names and
+count before building, so keep that expected list in sync when adding a CTest
+target. The Linux-only serial/local-shell PTY tests are not part of the Windows
+list. The current names are:
+
+- `session-catalog-vectors`
+- `serial-baud-options-vectors`
+- `serial-hex-payload-vectors`
+- `serial-text-payload-vectors`
+- `terminal-core-vectors`
+- `terminal-widget-scroll-vectors`
+- `terminal-widget-selection-vectors`
+- `sftp-transfer-api-vectors`
+- `native-handle-transfer-vectors`
+- `session-lifecycle-vectors`
+- `session-workspace-policy-vectors`
+- `session-workspace-sftp-integration`
+- `windows-conpty-launch-diagnostic`
+- `windows-local-shell-conpty-integration`
+
+The `windows-local-shell-conpty-integration` target is gated by
 the same `LOCAL_SHELL_HAS_CONPTY` result used for the application, and compiles
 the production `LocalShellSession` and `LocalShellWorker` sources. It links
 Qt Core and Threads, applies the same Windows API definitions and Advapi32
@@ -292,8 +313,8 @@ wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
 diagnostic timeout; the job-level 120-minute timeout is unchanged.
 
-The Windows workflow registers nine CTest tests when the SDK ConPTY compile
-check is available. Run #23 on Windows Server 2022/MSVC compiled successfully;
+At Run #23, the Windows workflow expected nine CTest tests. That historical
+run compiled successfully on Windows Server 2022/MSVC;
 CTest passed 7/9, with `windows-conpty-launch-diagnostic` and
 `windows-local-shell-conpty-integration` failing. The diagnostic controls and
 both pwsh cases passed. All three environment-delivery modes reported equal
