@@ -4,7 +4,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
-#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QTemporaryFile>
@@ -20,6 +19,7 @@
 #include <winreg.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -197,38 +197,86 @@ struct Scenario {
     int observeMs = 1400;
 };
 
+enum ControlStatusField : size_t {
+    StartupFlags,
+    StartupStdInHandle, StartupStdOutHandle, StartupStdErrHandle,
+    StdInHandle, StdOutHandle, StdErrHandle,
+    StdInNull, StdInInvalid, StdInFileType, StdInFileTypeError,
+    StdInConsoleModeOk, StdInConsoleModeError,
+    StdOutNull, StdOutInvalid, StdOutFileType, StdOutFileTypeError,
+    StdOutConsoleModeOk, StdOutConsoleModeError,
+    StdErrNull, StdErrInvalid, StdErrFileType, StdErrFileTypeError,
+    StdErrConsoleModeOk, StdErrConsoleModeError,
+    StdOutWriteAttempted, StdOutWriteOk, StdOutWritten, StdOutExpected, StdOutWriteError,
+    ConOutOpenOk, ConOutOpenError, ConOutHandle, ConOutNull, ConOutInvalid,
+    ConOutFileType, ConOutFileTypeError, ConOutConsoleModeOk, ConOutConsoleModeError,
+    ConOutWriteAttempted, ConOutWriteOk, ConOutWritten, ConOutExpected, ConOutWriteError,
+    ControlStatusFieldCount
+};
+
+constexpr const char *ControlStatusFieldNames[] = {
+    "startupFlags",
+    "startupStdInHandle", "startupStdOutHandle", "startupStdErrHandle",
+    "stdinHandle", "stdoutHandle", "stderrHandle",
+    "stdinNull", "stdinInvalid", "stdinFileType", "stdinFileTypeError",
+    "stdinConsoleModeOk", "stdinConsoleModeError",
+    "stdoutNull", "stdoutInvalid", "stdoutFileType", "stdoutFileTypeError",
+    "stdoutConsoleModeOk", "stdoutConsoleModeError",
+    "stderrNull", "stderrInvalid", "stderrFileType", "stderrFileTypeError",
+    "stderrConsoleModeOk", "stderrConsoleModeError",
+    "stdoutWriteAttempted", "stdoutWriteOk", "stdoutWritten", "stdoutExpected", "stdoutWriteError",
+    "conoutOpenOk", "conoutOpenError", "conoutHandle", "conoutNull", "conoutInvalid",
+    "conoutFileType", "conoutFileTypeError", "conoutConsoleModeOk", "conoutConsoleModeError",
+    "conoutWriteAttempted", "conoutWriteOk", "conoutWritten", "conoutExpected", "conoutWriteError"
+};
+static_assert(sizeof(ControlStatusFieldNames) / sizeof(ControlStatusFieldNames[0])
+              == ControlStatusFieldCount);
+
+struct NativeHandleProbe {
+    quint64 value = 0;
+    bool isNull = false;
+    bool isInvalid = false;
+    DWORD fileType = FILE_TYPE_UNKNOWN;
+    DWORD fileTypeError = ERROR_SUCCESS;
+    bool consoleModeOk = false;
+    DWORD consoleModeError = ERROR_SUCCESS;
+};
+
+NativeHandleProbe probeHandle(HANDLE handle)
+{
+    NativeHandleProbe probe;
+    probe.value = static_cast<quint64>(reinterpret_cast<quintptr>(handle));
+    probe.isNull = handle == nullptr;
+    probe.isInvalid = handle == INVALID_HANDLE_VALUE;
+    SetLastError(ERROR_SUCCESS);
+    probe.fileType = GetFileType(handle);
+    probe.fileTypeError = GetLastError();
+    DWORD consoleMode = 0;
+    SetLastError(ERROR_SUCCESS);
+    probe.consoleModeOk = GetConsoleMode(handle, &consoleMode) != 0;
+    probe.consoleModeError = probe.consoleModeOk ? ERROR_SUCCESS : GetLastError();
+    return probe;
+}
+
 struct ControlWriteStatus {
     bool present = false;
-    bool stdoutNull = false;
-    bool stdoutInvalid = false;
-    quint32 fileType = 0;
-    quint32 fileTypeError = 0;
-    bool consoleModeSucceeded = false;
-    quint32 consoleModeError = 0;
-    bool writeSucceeded = false;
-    quint32 written = 0;
-    quint32 expected = 0;
-    quint32 writeError = 0;
+    std::array<quint64, ControlStatusFieldCount> fields{};
 };
 
 ControlWriteStatus controlWriteStatus(const QByteArray &record)
 {
-    static const QRegularExpression statusPattern(
-        QStringLiteral("^stdoutNull=(\\d+) stdoutInvalid=(\\d+) fileType=(\\d+) fileTypeError=(\\d+) "
-                       "consoleModeOk=(\\d+) consoleModeError=(\\d+) writeOk=(\\d+) "
-                       "written=(\\d+) expected=(\\d+) writeError=(\\d+)\\r?\\n?$"));
-    const auto match = statusPattern.match(QString::fromLatin1(record));
-    if (!match.hasMatch())
+    const QList<QByteArray> parts = record.trimmed().split(',');
+    if (parts.size() != static_cast<qsizetype>(ControlStatusFieldCount))
         return {};
-    bool fieldsValid = true;
-    quint32 fields[10]{};
-    for (int index = 0; index < 10; ++index) {
+    ControlWriteStatus status;
+    for (qsizetype index = 0; index < parts.size(); ++index) {
         bool ok = false;
-        fields[index] = match.captured(index + 1).toUInt(&ok);
-        fieldsValid = fieldsValid && ok;
+        status.fields[static_cast<size_t>(index)] = parts.at(index).toULongLong(&ok);
+        if (!ok)
+            return {};
     }
-    return {fieldsValid, fields[0] != 0, fields[1] != 0, fields[2], fields[3],
-            fields[4] != 0, fields[5], fields[6] != 0, fields[7], fields[8], fields[9]};
+    status.present = true;
+    return status;
 }
 
 bool runScenario(const Scenario &scenario, const QString &workingDirectory)
@@ -279,7 +327,9 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
             raw = capture->bytes;
         }
         const QByteArray expectedMarker("WT_CONPTY_WAIT_CONTROL_STARTED");
+        const QByteArray expectedConOutMarker("WT_CONPTY_CONOUT_PROBE");
         const bool markerFound = raw.contains(expectedMarker);
+        const bool conOutMarkerFound = raw.contains(expectedConOutMarker);
         QByteArray sideChannelRecord;
         bool sideChannelFileRead = false;
         if (scenario.controlChild && !sideChannelPath.isEmpty()) {
@@ -293,25 +343,24 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         }
         const ControlWriteStatus writeStatus = controlWriteStatus(sideChannelRecord);
         if (scenario.controlChild) {
-            events->add(QStringLiteral("control-marker=%1 expected-token-bytes=%2; status-file-read=%3 "
-                                       "status-record-valid=%4 stdout-null=%5 stdout-invalid=%6 "
-                                       "file-type=%7 file-type-error=%8 console-mode-ok=%9 "
-                                       "console-mode-error=%10 write-ok=%11 written=%12 "
-                                       "expected=%13 write-error=%14")
+            QStringList statusFields;
+            if (writeStatus.present) {
+                for (size_t index = 0; index < ControlStatusFieldCount; ++index) {
+                    statusFields.append(QStringLiteral("%1=%2")
+                        .arg(QString::fromLatin1(ControlStatusFieldNames[index]))
+                        .arg(writeStatus.fields[index]));
+                }
+            }
+            events->add(QStringLiteral("stdout-token=%1 stdout-token-bytes=%2 conout-token=%3 "
+                                       "conout-token-bytes=%4 status-file-read=%5 status-record-valid=%6 "
+                                       "child-status-numeric-fields=%7")
                 .arg(markerFound ? QStringLiteral("matched") : QStringLiteral("not-matched"))
                 .arg(expectedMarker.size())
+                .arg(conOutMarkerFound ? QStringLiteral("matched") : QStringLiteral("not-matched"))
+                .arg(expectedConOutMarker.size())
                 .arg(sideChannelFileRead ? 1 : 0)
                 .arg(writeStatus.present ? 1 : 0)
-                .arg(writeStatus.present ? (writeStatus.stdoutNull ? 1 : 0) : -1)
-                .arg(writeStatus.present ? (writeStatus.stdoutInvalid ? 1 : 0) : -1)
-                .arg(writeStatus.present ? writeStatus.fileType : 0)
-                .arg(writeStatus.present ? writeStatus.fileTypeError : 0)
-                .arg(writeStatus.present ? (writeStatus.consoleModeSucceeded ? 1 : 0) : -1)
-                .arg(writeStatus.present ? writeStatus.consoleModeError : 0)
-                .arg(writeStatus.present ? (writeStatus.writeSucceeded ? 1 : 0) : -1)
-                .arg(writeStatus.written)
-                .arg(writeStatus.expected)
-                .arg(writeStatus.writeError));
+                .arg(statusFields.join(QLatin1Char(' '))));
         }
         std::cout << "\n=== ConPTY launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
@@ -321,12 +370,21 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << " output-received=" << (raw.isEmpty() ? "no" : "yes")
                   << " fixed-control-marker="
                   << (scenario.controlChild ? (markerFound ? "matched" : "not-matched") : "not-applicable")
+                  << " conout-control-marker="
+                  << (scenario.controlChild ? (conOutMarkerFound ? "matched" : "not-matched") : "not-applicable")
                   << " status-file-read=" << (sideChannelFileRead ? "yes" : "no")
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
         return !scenario.controlChild || (markerFound && sideChannelFileRead && writeStatus.present
-            && writeStatus.writeSucceeded && writeStatus.written == writeStatus.expected
-            && writeStatus.writeError == ERROR_SUCCESS);
+            && writeStatus.fields[StdOutWriteAttempted] == 1
+            && writeStatus.fields[StdOutWriteOk] == 1
+            && writeStatus.fields[StdOutWritten] == writeStatus.fields[StdOutExpected]
+            && writeStatus.fields[StdOutWriteError] == ERROR_SUCCESS
+            && conOutMarkerFound && writeStatus.fields[ConOutOpenOk] == 1
+            && writeStatus.fields[ConOutWriteAttempted] == 1
+            && writeStatus.fields[ConOutWriteOk] == 1
+            && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
+            && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -423,6 +481,16 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     std::vector<wchar_t> environmentBlock = makeApplicationEnvironmentBlock(&builtNames);
     events->add(QStringLiteral("environment-mode=app-compatible-built-block variable-names=%1")
         .arg(builtNames));
+    const NativeHandleProbe parentStdout = probeHandle(GetStdHandle(STD_OUTPUT_HANDLE));
+    events->add(QStringLiteral("parent-stdout-handle=%1 null=%2 invalid=%3 file-type=%4 file-type-error=%5 "
+                               "console-mode-ok=%6 console-mode-error=%7")
+        .arg(parentStdout.value)
+        .arg(parentStdout.isNull ? 1 : 0)
+        .arg(parentStdout.isInvalid ? 1 : 0)
+        .arg(parentStdout.fileType)
+        .arg(parentStdout.fileTypeError)
+        .arg(parentStdout.consoleModeOk ? 1 : 0)
+        .arg(parentStdout.consoleModeError));
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
     startup.lpAttributeList = attributes;
@@ -631,40 +699,92 @@ int main(int argc, char **argv)
         && applicationArguments.at(3) == QStringLiteral("--diagnostic-status-file")) {
         const int duration = std::max(1, applicationArguments.at(2).toInt());
         const QString statusPath = applicationArguments.at(4);
-        constexpr char marker[] = "WT_CONPTY_WAIT_CONTROL_STARTED\r\n";
-        HANDLE stdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
-        const bool stdoutNull = stdoutHandle == nullptr;
-        const bool stdoutInvalid = stdoutHandle == INVALID_HANDLE_VALUE;
+        constexpr char stdoutMarker[] = "WT_CONPTY_WAIT_CONTROL_STARTED\r\n";
+        constexpr char conOutMarker[] = "WT_CONPTY_CONOUT_PROBE\r\n";
+        STARTUPINFOW startupInfo{};
+        GetStartupInfoW(&startupInfo);
+        const HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+        const HANDLE stdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+        const HANDLE stderrHandle = GetStdHandle(STD_ERROR_HANDLE);
+        const NativeHandleProbe stdinProbe = probeHandle(stdinHandle);
+        const NativeHandleProbe stdoutProbe = probeHandle(stdoutHandle);
+        const NativeHandleProbe stderrProbe = probeHandle(stderrHandle);
+
         SetLastError(ERROR_SUCCESS);
-        const DWORD fileType = GetFileType(stdoutHandle);
-        const DWORD fileTypeError = GetLastError();
-        DWORD consoleMode = 0;
+        HANDLE conOutHandle = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        const DWORD conOutOpenError = conOutHandle == INVALID_HANDLE_VALUE
+            ? GetLastError() : ERROR_SUCCESS;
+        const NativeHandleProbe conOutProbe = probeHandle(conOutHandle);
+
+        std::array<quint64, ControlStatusFieldCount> statusFields{};
+        statusFields[StartupFlags] = startupInfo.dwFlags;
+        statusFields[StartupStdInHandle] = static_cast<quint64>(
+            reinterpret_cast<quintptr>(startupInfo.hStdInput));
+        statusFields[StartupStdOutHandle] = static_cast<quint64>(
+            reinterpret_cast<quintptr>(startupInfo.hStdOutput));
+        statusFields[StartupStdErrHandle] = static_cast<quint64>(
+            reinterpret_cast<quintptr>(startupInfo.hStdError));
+        const auto saveHandleProbe = [&statusFields](size_t valueIndex, size_t nullIndex,
+                                                      const NativeHandleProbe &probe) {
+            statusFields[valueIndex] = probe.value;
+            statusFields[nullIndex] = probe.isNull ? 1 : 0;
+            statusFields[nullIndex + 1] = probe.isInvalid ? 1 : 0;
+            statusFields[nullIndex + 2] = probe.fileType;
+            statusFields[nullIndex + 3] = probe.fileTypeError;
+            statusFields[nullIndex + 4] = probe.consoleModeOk ? 1 : 0;
+            statusFields[nullIndex + 5] = probe.consoleModeError;
+        };
+        saveHandleProbe(StdInHandle, StdInNull, stdinProbe);
+        saveHandleProbe(StdOutHandle, StdOutNull, stdoutProbe);
+        saveHandleProbe(StdErrHandle, StdErrNull, stderrProbe);
+        statusFields[ConOutOpenOk] = conOutOpenError == ERROR_SUCCESS ? 1 : 0;
+        statusFields[ConOutOpenError] = conOutOpenError;
+        saveHandleProbe(ConOutHandle, ConOutNull, conOutProbe);
+
+        DWORD stdoutWritten = 0;
         SetLastError(ERROR_SUCCESS);
-        const BOOL consoleModeOk = GetConsoleMode(stdoutHandle, &consoleMode);
-        const DWORD consoleModeError = consoleModeOk ? ERROR_SUCCESS : GetLastError();
-        DWORD written = 0;
-        SetLastError(ERROR_SUCCESS);
-        const BOOL writeOk = WriteFile(stdoutHandle, marker,
-                                       sizeof(marker) - 1, &written, nullptr);
-        const DWORD writeError = writeOk ? ERROR_SUCCESS : GetLastError();
-        char status[256]{};
-        const int statusLength = std::snprintf(status, sizeof(status),
-            "stdoutNull=%u stdoutInvalid=%u fileType=%lu fileTypeError=%lu "
-            "consoleModeOk=%u consoleModeError=%lu writeOk=%u written=%lu expected=%lu writeError=%lu\r\n",
-            stdoutNull ? 1u : 0u, stdoutInvalid ? 1u : 0u,
-            static_cast<unsigned long>(fileType), static_cast<unsigned long>(fileTypeError),
-            consoleModeOk ? 1u : 0u, static_cast<unsigned long>(consoleModeError),
-            writeOk ? 1u : 0u, static_cast<unsigned long>(written),
-            static_cast<unsigned long>(sizeof(marker) - 1),
-            static_cast<unsigned long>(writeError));
-        if (statusLength > 0 && static_cast<size_t>(statusLength) < sizeof(status)) {
+        const BOOL stdoutWriteOk = WriteFile(stdoutHandle, stdoutMarker,
+            sizeof(stdoutMarker) - 1, &stdoutWritten, nullptr);
+        const DWORD stdoutWriteError = stdoutWriteOk ? ERROR_SUCCESS : GetLastError();
+        statusFields[StdOutWriteAttempted] = 1;
+        statusFields[StdOutWriteOk] = stdoutWriteOk ? 1 : 0;
+        statusFields[StdOutWritten] = stdoutWritten;
+        statusFields[StdOutExpected] = sizeof(stdoutMarker) - 1;
+        statusFields[StdOutWriteError] = stdoutWriteError;
+
+        DWORD conOutWritten = 0;
+        BOOL conOutWriteOk = FALSE;
+        DWORD conOutWriteError = ERROR_SUCCESS;
+        if (conOutHandle != INVALID_HANDLE_VALUE && conOutHandle != nullptr) {
+            statusFields[ConOutWriteAttempted] = 1;
+            SetLastError(ERROR_SUCCESS);
+            conOutWriteOk = WriteFile(conOutHandle, conOutMarker,
+                sizeof(conOutMarker) - 1, &conOutWritten, nullptr);
+            conOutWriteError = conOutWriteOk ? ERROR_SUCCESS : GetLastError();
+        }
+        statusFields[ConOutWriteOk] = conOutWriteOk ? 1 : 0;
+        statusFields[ConOutWritten] = conOutWritten;
+        statusFields[ConOutExpected] = sizeof(conOutMarker) - 1;
+        statusFields[ConOutWriteError] = conOutWriteError;
+        if (conOutHandle != INVALID_HANDLE_VALUE && conOutHandle != nullptr)
+            CloseHandle(conOutHandle);
+
+        std::string statusRecord;
+        for (size_t index = 0; index < statusFields.size(); ++index) {
+            if (index != 0)
+                statusRecord.push_back(',');
+            statusRecord += std::to_string(statusFields[index]);
+        }
+        statusRecord += "\r\n";
+        if (!statusRecord.empty()) {
             HANDLE resultFile = CreateFileW(statusPath.toStdWString().c_str(), GENERIC_WRITE,
                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
             if (resultFile != INVALID_HANDLE_VALUE) {
                 DWORD statusWritten = 0;
-                const BOOL statusOk = WriteFile(resultFile, status,
-                    static_cast<DWORD>(statusLength), &statusWritten, nullptr);
-                if (statusOk && statusWritten == static_cast<DWORD>(statusLength))
+                const BOOL statusOk = WriteFile(resultFile, statusRecord.data(),
+                    static_cast<DWORD>(statusRecord.size()), &statusWritten, nullptr);
+                if (statusOk && statusWritten == static_cast<DWORD>(statusRecord.size()))
                     FlushFileBuffers(resultFile);
                 CloseHandle(resultFile);
             }

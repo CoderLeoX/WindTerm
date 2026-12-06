@@ -32,11 +32,19 @@ exited 0 at 450 ms, current cmd exited 0 at 12 ms, and `/D /K "echo
 WT_CMD_DIAGNOSTIC_READY"` exited 1 at 12 ms. The production integration still
 observed pwsh/cmd exiting 0 before input (about 461/20 ms; accepted/written/
 pending TX counters were zero). These results do not establish a common cause.
-The current local candidate writes a numeric-only record to a unique temporary
-file after probing stdout handle null/invalid state, `GetFileType`,
-`GetConsoleMode`, and `WriteFile`. The next Windows run should compare these
-fields with captured byte count and token match. No arbitrary shell output or
-environment values are recorded. Root cause remains unknown.
+At the time of run #15, the candidate side-channel recorded stdout handle
+null/invalid state, `GetFileType`, `GetConsoleMode`, and `WriteFile` results.
+The later run #17 candidate expands this record and adds a `CONOUT$` probe;
+neither establishes a pipe identity or root cause.
+
+Run #16 was a Windows Server 2022/MSVC build pass with 7/9 CTest; both ConPTY
+tests failed, while all six diagnostic scenarios ran. In each control-child
+case, stdout was reported as `GetFileType=3`; `GetConsoleMode` failed with
+error 6; and `WriteFile` succeeded for 32/32 bytes. The fixed stdout marker
+appeared in the outer CTest log but not in the harness's 109-byte
+`outputRead` capture. The production pwsh/cmd integrations still exited 0
+before a prompt, with no input submitted. These observations do not identify
+the pipe or root cause; both remain unknown.
 
 ## Target and coverage
 
@@ -88,14 +96,20 @@ executable, arguments, command line, working directory, environment variable
 names only, AutoRun value presence without contents, PowerShell profile paths
 and existence without contents, process exit code/time, captured-output byte
 count, and whether any output arrived. It does not log arbitrary shell output;
-for each control child it independently reports whether the fixed visible
-startup token was received, captured-output byte count, and a numeric-only
-status record read from a unique temporary file after scenario cleanup. The
-record contains stdout null/invalid flags, `GetFileType` result/error,
-`GetConsoleMode` result/error, and `WriteFile` success/written/expected/error;
-it never contains arbitrary output or environment values. This distinguishes
-successful child writes that are absent from the captured stream from failed
-child writes, without asserting a handle-routing cause. Event sequence numbers
+for each control child it independently reports whether the fixed stdout token
+and the distinct fixed `CONOUT$` token were received in the harness capture.
+Its numeric-only temporary status record includes `GetStartupInfoW.dwFlags`
+and numeric `GetStartupInfoW.hStdInput`/`hStdOutput`/`hStdError` values,
+plus `GetStdHandle` numeric values, null/invalid flags,
+`GetFileType` result/error and `GetConsoleMode` result/error for all three
+standard handles, plus `CONOUT$` open result/error and the same handle probes.
+It also records attempted/success/written/expected/error fields for the
+stdout and `CONOUT$` marker writes. Parent stdout handle/type/error is logged
+as numeric diagnostics. No arbitrary shell output or environment values are
+written. The run #17 candidate has not yet been compiled or run on Windows;
+the probe's findings are pending. This distinguishes marker presence in the
+captured stream from handle metadata and write results without asserting a
+handle-routing cause. Event sequence numbers
 and elapsed milliseconds are assigned under one shared lock;
 `ClosePseudoConsole` start/return, child exit and output EOF therefore have an
 auditable total order. Shell outcomes are observations, not pass/fail fixes;
@@ -106,10 +120,11 @@ The diagnostic target also has a 120-second CTest timeout; its budget is
 separate from the 120-second integration-test timeout.
 
 The Windows workflow registers nine CTest tests when the SDK ConPTY compile
-check is available. Run #15 is partial native evidence: Windows compilation
-succeeded, seven tests passed, and both ConPTY tests failed. The current
-status-file candidate has not been compiled or run on Windows. Linux cannot
-provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
+check is available. Run #16 is partial native evidence: Windows compilation
+succeeded, seven tests passed, and both ConPTY tests failed. The run #17
+isolated candidate adds startup/standard-handle metadata and a `CONOUT$` marker
+probe; it has not been compiled or run on Windows. Linux cannot provide
+MSVC/Windows SDK compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 
