@@ -341,19 +341,28 @@ path-not-found message before its prompt and accepted no TX. This suggests the
 `=D:` entry may affect the `/C` output difference, but it did not resolve the
 nonzero exit or the interactive shell failure.
 
-Run #30 will replace the `/C` filtered-environment case with a comparison cloned
-from the existing product-quoted `/K` baseline. It removes exactly `=D:` while
-keeping the command line, cwd, all retained environment values, ConPTY, Job,
-startup flags, and observation/input logic unchanged. Preflight proceeds only
-when the production block contains exactly one case-insensitive `=D:` name;
-missing or abnormal count is logged and skips the probe with no causal evidence.
-The scenario reports only the fixed name/count and never environment values.
-The existing `/K` gate separately observes process survival, input-write success,
-and the fixed echoed marker; exit status remains a distinct observation. This is
-diagnostic-only and does not alter production shell startup. It replaces one
-scenario rather than adding one, so the maximum remains eleven scenarios and
-217.3 seconds under the existing 240-second timeout. Linux CTest does not compile
-or execute the Windows-only probe and cannot provide MSVC or ConPTY evidence.
+Run #30 on Windows Server 2022/MSVC hit the dependency cache and built the
+application successfully; CTest passed 7/9. The `/K` ConPTY baseline and the
+same `/K` launch with only the single `=D:` entry removed both exited 1 after
+about 27 ms, emitted 92 bytes including “The system cannot find the path
+specified,” and exited before input. Removing `=D:` therefore did not fix the
+interactive shell. HKLM and HKCU AutoRun entries were absent. Runs #21–24 had
+already compared `/D /K` and startup-handle flags; Run #23 compared inherited,
+explicit-parent, and production-style environment delivery; Run #25 compared
+ConPTY with ordinary stdio pipes; Run #27 compared working directories; and
+Runs #29–30 compared the full environment with the `=D:` removal. These routes
+are not repeated in the next candidate.
+
+The next candidate adds one read-only audit immediately before the production
+`CreateProcessW` call. It checks the actual UTF-16 environment buffer for an
+exact double-NUL terminator, parses every entry (including `=D:`-style names),
+and compares the case-insensitive name/value map and entry count with the
+`QProcessEnvironment` used to build it. The log contains only pass/fail flags
+and expected/parsed counts; it never contains variable names, values, or a
+buffer hash. A failed audit does not gate or alter `CreateProcessW`. No CTest
+scenario or timeout is added. The next Windows run should collect this audit
+alongside the already existing shell failure; Linux CTest does not compile the
+Windows-only branch and cannot provide MSVC or ConPTY evidence.
 
 ## Acceptance levels
 

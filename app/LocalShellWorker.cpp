@@ -4,6 +4,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QMap>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QThread>
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <mutex>
 #include <condition_variable>
+#include <limits>
 #include <string>
 
 #ifdef Q_OS_UNIX
@@ -134,6 +136,116 @@ void closeNativeHandle(HANDLE &handle)
 bool validNativeHandle(HANDLE handle)
 {
     return handle != nullptr && handle != INVALID_HANDLE_VALUE;
+}
+
+struct EnvironmentBlockAudit {
+    bool doubleNulTerminated = false;
+    bool utf16Valid = false;
+    bool entriesParsed = false;
+    bool mapMatches = false;
+    size_t expectedEntries = 0;
+    size_t parsedEntries = 0;
+
+    bool passed() const
+    {
+        return doubleNulTerminated && utf16Valid && entriesParsed && mapMatches;
+    }
+};
+
+bool validUtf16CodeUnits(const wchar_t *data, size_t length)
+{
+    static_assert(sizeof(wchar_t) == 2, "Windows environment blocks use UTF-16 code units");
+    for (size_t i = 0; i < length; ++i) {
+        const unsigned int codeUnit = static_cast<unsigned int>(data[i]);
+        if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+            if (i + 1 >= length)
+                return false;
+            const unsigned int low = static_cast<unsigned int>(data[i + 1]);
+            if (low < 0xdc00 || low > 0xdfff)
+                return false;
+            ++i;
+        } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+            return false;
+        }
+    }
+    return true;
+}
+
+EnvironmentBlockAudit auditWindowsEnvironmentBlock(
+    const std::vector<wchar_t> &block, const QProcessEnvironment &environment)
+{
+    EnvironmentBlockAudit audit;
+    const QStringList keys = environment.keys();
+    audit.expectedEntries = static_cast<size_t>(keys.size());
+
+    QMap<QString, QString> expected;
+    bool expectedMapValid = true;
+    for (const QString &key : keys) {
+        const QString normalizedName = key.toUpper();
+        if (key.isEmpty() || expected.contains(normalizedName)) {
+            expectedMapValid = false;
+            continue;
+        }
+        expected.insert(normalizedName, environment.value(key));
+    }
+
+    if (block.size() < 2)
+        return audit;
+    audit.doubleNulTerminated = block[block.size() - 1] == L'\0'
+        && block[block.size() - 2] == L'\0';
+    if (!audit.doubleNulTerminated)
+        return audit;
+    audit.utf16Valid = true;
+
+    QMap<QString, QString> parsed;
+    bool parsedMapValid = true;
+    size_t offset = 0;
+    const size_t dataLimit = block.size() - 1;
+    if (block.size() == 2 && block[0] == L'\0') {
+        audit.entriesParsed = true;
+    } else {
+        while (offset < dataLimit) {
+            size_t end = offset;
+            while (end < dataLimit && block[end] != L'\0')
+                ++end;
+            if (end == offset || end == dataLimit) {
+                parsedMapValid = false;
+                break;
+            }
+            const size_t length = end - offset;
+            if (!validUtf16CodeUnits(block.data() + offset, length)) {
+                audit.utf16Valid = false;
+                parsedMapValid = false;
+                break;
+            }
+            if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                parsedMapValid = false;
+                break;
+            }
+            const QString entry = QString::fromWCharArray(
+                block.data() + offset, static_cast<int>(length));
+            const int delimiter = entry.startsWith(QLatin1Char('='))
+                ? entry.indexOf(QLatin1Char('='), 1)
+                : entry.indexOf(QLatin1Char('='));
+            if (delimiter <= 0) {
+                parsedMapValid = false;
+                break;
+            }
+            const QString normalizedName = entry.left(delimiter).toUpper();
+            if (parsed.contains(normalizedName)) {
+                parsedMapValid = false;
+                break;
+            }
+            parsed.insert(normalizedName, entry.mid(delimiter + 1));
+            ++audit.parsedEntries;
+            offset = end + 1;
+        }
+        audit.entriesParsed = parsedMapValid && offset == dataLimit;
+    }
+
+    audit.mapMatches = audit.entriesParsed && expectedMapValid
+        && audit.expectedEntries == audit.parsedEntries && expected == parsed;
+    return audit;
 }
 #endif
 }
@@ -643,6 +755,18 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
             .arg(QDir::toNativeSeparators(cwd.absolutePath()))
             .arg(commandLine));
     recordWindowsStage(backend, QStringLiteral("create-process:start suspended=1 inheritHandles=0"));
+    const EnvironmentBlockAudit environmentAudit = auditWindowsEnvironmentBlock(
+        environmentBlock, environment);
+    recordWindowsStage(backend,
+        QStringLiteral("environment-block-audit pass=%1 double-nul=%2 utf16=%3 parsed=%4 "
+                       "map-match=%5 expected-entries=%6 parsed-entries=%7")
+            .arg(environmentAudit.passed() ? 1 : 0)
+            .arg(environmentAudit.doubleNulTerminated ? 1 : 0)
+            .arg(environmentAudit.utf16Valid ? 1 : 0)
+            .arg(environmentAudit.entriesParsed ? 1 : 0)
+            .arg(environmentAudit.mapMatches ? 1 : 0)
+            .arg(static_cast<qulonglong>(environmentAudit.expectedEntries))
+            .arg(static_cast<qulonglong>(environmentAudit.parsedEntries)));
     const BOOL created = CreateProcessW(executable.toStdWString().c_str(), mutableCommand.data(),
         nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
             | CREATE_UNICODE_ENVIRONMENT,
