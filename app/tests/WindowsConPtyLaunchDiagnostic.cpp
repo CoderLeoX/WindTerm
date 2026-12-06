@@ -413,6 +413,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     bool failed = false;
     bool childHandleIdentityCheckPassed = false;
     bool childStartupFlagsCheckPassed = false;
+    bool parentStartupConfigCheckPassed = false;
 
     const auto recordFailure = [&](const QString &stage, DWORD error) {
         events->add(QStringLiteral("%1:failed winerr=%2").arg(stage).arg(error));
@@ -458,13 +459,15 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         }
         const ControlWriteStatus writeStatus = controlWriteStatus(sideChannelRecord);
         childStartupFlagsCheckPassed = writeStatus.present
-            && (writeStatus.fields[StartupFlags] & STARTF_USESTDHANDLES) != 0
-            && writeStatus.fields[StartupStdInHandle] == 0
-            && writeStatus.fields[StartupStdOutHandle] == 0
-            && writeStatus.fields[StartupStdErrHandle] == 0;
+            && (writeStatus.fields[StartupFlags] & STARTF_USESTDHANDLES) != 0;
         if (scenario.controlChild) {
-            events->add(QStringLiteral("child-startup-use-std-handles-with-null-handles=%1")
-                .arg(childStartupFlagsCheckPassed ? 1 : 0));
+            events->add(QStringLiteral("child-startup-use-std-handles-observed=%1 "
+                                       "child-reported-hStdInput=%2 child-reported-hStdOutput=%3 "
+                                       "child-reported-hStdError=%4")
+                .arg(childStartupFlagsCheckPassed ? 1 : 0)
+                .arg(writeStatus.present ? writeStatus.fields[StartupStdInHandle] : 0)
+                .arg(writeStatus.present ? writeStatus.fields[StartupStdOutHandle] : 0)
+                .arg(writeStatus.present ? writeStatus.fields[StartupStdErrHandle] : 0));
         }
         const bool inputProbePassed = !scenario.inputProbe || (writeStatus.present
             && writeStatus.fields[InputReadAttempted] == 1
@@ -508,6 +511,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
         return !scenario.controlChild || (markerFound && sideChannelFileRead && writeStatus.present
+            && parentStartupConfigCheckPassed
             && childStartupFlagsCheckPassed
             && childHandleIdentityCheckPassed
             && writeStatus.fields[StdOutWriteAttempted] == 1
@@ -651,6 +655,16 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     // from copying redirected parent std handles into this ConPTY child.
     startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
+    parentStartupConfigCheckPassed =
+        (startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0
+        && startup.StartupInfo.hStdInput == nullptr
+        && startup.StartupInfo.hStdOutput == nullptr
+        && startup.StartupInfo.hStdError == nullptr;
+    events->add(QStringLiteral("parent-startup-config use-std-handles=%1 std-handles-null=%2")
+        .arg((startup.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0 ? 1 : 0)
+        .arg(startup.StartupInfo.hStdInput == nullptr
+                 && startup.StartupInfo.hStdOutput == nullptr
+                 && startup.StartupInfo.hStdError == nullptr ? 1 : 0));
     PROCESS_INFORMATION processInfo{};
     std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
     mutableCommand.push_back(L'\0');

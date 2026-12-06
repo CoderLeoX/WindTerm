@@ -72,14 +72,31 @@ Both production and diagnostic `STARTUPINFOEX.StartupInfo.dwFlags` were zero.
 This strongly supports a standard-handle setup problem; the cause still needs
 confirmation by a native rerun.
 
-The next isolated candidate sets `STARTF_USESTDHANDLES` in both production and
-diagnostic `STARTUPINFOEX`, leaving `hStdInput`, `hStdOutput`, and `hStdError`
-null. Control assertions now require the flag and null startup handles, require
-successful object-identity comparisons against all valid parent standard
-handles, and fail if any child standard handle aliases one of them. Existing
-fixed stdout/`CONOUT$` marker and stdin-token checks remain required. This
-candidate has not yet been compiled or run on Windows; Linux CTest does not
-compile or execute the Windows-only code.
+Run #19 on Windows Server 2022/MSVC compiled successfully and passed 7/9 CTest.
+The diagnostic target failed because its assertion incorrectly required the
+child's `GetStartupInfoW`-reported `hStdInput`/`hStdOutput`/`hStdError` values
+to remain null. The parent `STARTUPINFOEX` supplied to `CreateProcessW` did have
+`STARTF_USESTDHANDLES` set and all three fields null; in the child, those
+reported fields were non-null. The control's stdout and `CONOUT$` markers were
+captured, the bounded stdin probe completed with the expected token, and the
+child standard handles did not alias the valid parent standard handles. The
+next diagnostic candidate asserts the parent startup structure configuration,
+keeps child-reported fields as observations, and preserves the marker, input,
+and handle-identity checks.
+
+The production ConPTY integration test was the other failure in run #19. The
+pwsh case passed. The `cmd.exe` case reached Connected but exited with code 0
+about 18 ms later, before prompt or input; accepted/written/pending TX stayed
+zero. Its launch used `C:\Windows\system32\cmd.exe` with no arguments
+(command line `"C:/Windows/system32/cmd.exe"`). The diagnostic's current cmd
+case likewise used no arguments and exited 0 at about 13 ms; the test-only
+`/D /K "echo WT_CMD_DIAGNOSTIC_READY"` case exited 1 at about 13 ms. These
+observations do not explain the cmd exit and do not support changing the
+product's default cmd arguments. The cmd startup cause remains unknown.
+
+The corrected diagnostic assertion is a test-only change. This candidate has
+not been compiled or run on Windows; Linux CTest does not compile or execute
+the Windows-only code.
 
 The hypothesis is supported by the redirected-parent behavior discussed in
 [Microsoft Terminal issue #11276](https://github.com/microsoft/terminal/issues/11276)
@@ -179,13 +196,15 @@ waits for setup, logging, and cleanup. The Windows workflow prints the same
 180-second diagnostic timeout; the job-level 120-minute timeout is unchanged.
 
 The Windows workflow registers nine CTest tests when the SDK ConPTY compile
-check is available. Run #18 is partial native evidence: Windows compilation
-succeeded, seven tests passed, and both ConPTY tests failed. The current
-isolated candidate adds explicit null standard handles with
-`STARTF_USESTDHANDLES` and parent-handle non-alias assertions; it has not been
-compiled or run on Windows. Linux CTest only validates platform-independent
-targets and does not compile or execute this Windows-only probe. Linux cannot
-provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
+check is available. Run #19 is partial native evidence: Windows compilation
+succeeded, seven tests passed, and the diagnostic assertion plus production
+cmd startup case failed. The corrected diagnostic checks the parent
+`STARTUPINFOEX` fields and treats child-reported standard-handle fields as
+observations. The cmd exit remains unresolved; no product argument change is
+proposed. This candidate has not been compiled or run on Windows. Linux CTest
+only validates platform-independent targets and does not compile or execute
+this Windows-only probe. Linux cannot provide MSVC/Windows SDK compilation or
+ConPTY runtime evidence.
 
 ## Acceptance levels
 
