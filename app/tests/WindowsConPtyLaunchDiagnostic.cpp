@@ -110,6 +110,8 @@ std::vector<wchar_t> makeApplicationEnvironmentBlock(QString *nameSummary)
 {
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("TERM"), QStringLiteral("dumb"));
+    environment.insert(QStringLiteral("WT_CONPTY_DIAGNOSTIC_CANARY"),
+                       QStringLiteral("WT_CMD_PERSISTENCE_CANARY"));
     QStringList lines;
     QStringList names = environment.keys();
     for (const QString &key : names)
@@ -425,6 +427,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     bool cmdCanaryWriteAttempted = false;
     bool cmdCanaryWritePassed = false;
     bool cmdCanaryAliveThroughObservation = false;
+    bool cmdCanaryInputContainsResult = false;
 
     const auto recordFailure = [&](const QString &stage, DWORD error) {
         events->add(QStringLiteral("%1:failed winerr=%2").arg(stage).arg(error));
@@ -510,12 +513,14 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         }
         if (scenario.cmdInputCanary) {
             events->add(QStringLiteral("cmd-input-canary write-attempted=%1 write-passed=%2 "
-                                       "written-marker=%3 marker-bytes=%4 alive-through-observation=%5")
+                                       "written-marker=%3 marker-bytes=%4 alive-through-observation=%5 "
+                                       "input-contains-result-token=%6")
                 .arg(cmdCanaryWriteAttempted ? 1 : 0)
                 .arg(cmdCanaryWritePassed ? 1 : 0)
                 .arg(cmdCanaryFound ? QStringLiteral("matched") : QStringLiteral("not-matched"))
                 .arg(expectedCmdCanary.size())
-                .arg(cmdCanaryAliveThroughObservation ? 1 : 0));
+                .arg(cmdCanaryAliveThroughObservation ? 1 : 0)
+                .arg(cmdCanaryInputContainsResult ? 1 : 0));
         }
         std::cout << "\n=== ConPTY launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
@@ -902,14 +907,20 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         if (scenario.cmdInputCanary && !cmdCanaryWriteAttempted && elapsed >= 300) {
             cmdCanaryWriteAttempted = true;
             if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
-                constexpr char command[] = "echo WT_CMD_PERSISTENCE_CANARY\r";
+                constexpr char command[] = "echo %WT_CONPTY_DIAGNOSTIC_CANARY%\r";
+                const QByteArray commandBytes(command, sizeof(command) - 1);
+                cmdCanaryInputContainsResult = commandBytes.contains(
+                    QByteArrayLiteral("WT_CMD_PERSISTENCE_CANARY"));
                 DWORD written = 0;
                 SetLastError(ERROR_SUCCESS);
                 const BOOL ok = WriteFile(inputWrite, command, sizeof(command) - 1, &written, nullptr);
                 const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-                cmdCanaryWritePassed = ok && written == sizeof(command) - 1;
-                events->add(QStringLiteral("cmd-input-write ok=%1 written=%2 expected=%3 error=%4")
-                    .arg(ok ? 1 : 0).arg(written).arg(sizeof(command) - 1).arg(error));
+                cmdCanaryWritePassed = ok && written == sizeof(command) - 1
+                    && !cmdCanaryInputContainsResult;
+                events->add(QStringLiteral("cmd-input-write ok=%1 written=%2 expected=%3 error=%4 "
+                                           "input-contains-result-token=%5")
+                    .arg(ok ? 1 : 0).arg(written).arg(sizeof(command) - 1).arg(error)
+                    .arg(cmdCanaryInputContainsResult ? 1 : 0));
             } else {
                 events->add(QStringLiteral("cmd-input-write skipped reason=process-exited-before-canary"));
             }

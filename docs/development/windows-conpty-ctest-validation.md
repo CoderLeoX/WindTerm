@@ -91,24 +91,20 @@ zero. Its launch used `C:\Windows\system32\cmd.exe` with no arguments
 (command line `"C:/Windows/system32/cmd.exe"`). The diagnostic's current cmd
 case likewise used no arguments and exited 0 at about 13 ms; the test-only
 `/D /K "echo WT_CMD_DIAGNOSTIC_READY"` case exited 1 at about 13 ms. These
-observations do not explain the cmd exit or establish whether `/K` fixes it;
-the startup cause remains unknown. Run #19 reported both AutoRun registry
-entries absent. The next candidate adds test-only
-`cmd.exe /K` and `cmd.exe /D /K` cases, both without a startup command string,
-through the same ConPTY path. At 300 ms, if each process remains alive, the
-harness sends `echo WT_CMD_PERSISTENCE_CANARY` through ConPTY input and records
-only write status and whether the fixed marker appears in captured output; raw
-shell output is not logged. Comparing baseline, `/K`, and `/D /K` measures
-cmd persistence behavior in this runner environment while avoiding the quoted
-startup-command confound in run #19. Because both AutoRun registry entries were
-absent in run #19, this comparison does not test AutoRun execution; that would
-require supplying a controlled temporary AutoRun entry. The product cmd
-profile candidate adds `/K` to keep the command processor available for
-interactive use, but the Windows runtime result remains pending.
+observations did not explain the cmd exit or establish whether `/K` fixes it;
+the startup cause remained unknown. Run #19 reported both AutoRun registry
+entries absent. Run #20 compared test-only no-argument, `/K`, and `/D /K`
+launches without a startup command string, through the same ConPTY path. At
+300 ms, a still-running process received a fixed canary command; only write
+status and marker match were logged. Raw shell output was not logged. This
+measured cmd persistence in that runner environment and avoided the quoted
+startup-command confound in run #19. Since both AutoRun registry entries were
+absent in run #19, this did not test AutoRun execution; that requires a
+controlled temporary AutoRun entry. Run #20 also tested product `/K`, which
+did not keep cmd alive through the initial prompt. See the Run #20 result below.
 
-The corrected diagnostic assertion is test-only. The current candidate also
-adds the cmd probe and product `/K` argument; it has not been compiled or run
-on Windows. Linux CTest does not compile or execute the Windows-only code.
+The corrected diagnostic assertion was test-only. Run #20 compiled and ran
+that candidate; Linux CTest does not compile or execute the Windows-only code.
 
 Run #20 on Windows Server 2022/MSVC compiled successfully; CTest passed 7/9.
 The diagnostic's three cmd command lines were `"cmd.exe"`, `"cmd.exe" "/K"`,
@@ -126,8 +122,12 @@ and canary unchanged, but emit `/K` and `/D /K` as unquoted cmd switches while
 retaining the current quoted form as the reference. The quoted reference cases
 are observational; both cmd-compatible unquoted cases require survival through
 the observation window and a completed write with the fixed canary in captured
-output. Product command-line construction remains unchanged pending that
-Windows result. Run #20's logged quoted switch tokens make argument parsing a
+output. The expected result token is supplied through a fixed test-only
+environment variable; the typed `echo` line contains only the variable name,
+and the harness also asserts that the input text does not contain the expected
+output token. The environment block logs variable names only, never values.
+Product command-line construction remains unchanged pending that Windows
+result. Run #20's logged quoted switch tokens make argument parsing a
 hypothesis, not a confirmed cause.
 
 The hypothesis is supported by the redirected-parent behavior discussed in
@@ -187,6 +187,10 @@ quoted `/K`, quoted `/D /K`, unquoted `/K`, and unquoted `/D /K` for cmd). Each
 cmd switch case sends a fixed typed canary after bounded survival; output is
 reduced to counts and marker status. Quoted reference cases are observational;
 unquoted candidate cases require survival and a matching canary.
+The diagnostic environment block adds one fixed canary variable for all child
+scenarios; the cmd input asks for its expansion, so the expected output bytes
+are absent from the typed command. Only a boolean assertion records whether
+the input contained the result token.
 The harness logs resolved
 executable, arguments, command line, working directory, environment variable
 names only, AutoRun value presence without contents, PowerShell profile paths
