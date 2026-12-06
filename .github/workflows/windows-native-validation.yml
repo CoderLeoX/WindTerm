@@ -363,7 +363,7 @@ jobs:
             $registeredTestNames = @($registeredTests | ForEach-Object { ($_ -split ':\s*', 2)[1] })
             "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
             "WINDOWS_CTEST_NAMES=$($registeredTestNames -join ',')"
-            "WINDOWS_CONPTY_DIAGNOSTIC_CTEST_TIMEOUT_SECONDS=210"
+            "WINDOWS_CONPTY_DIAGNOSTIC_CTEST_TIMEOUT_SECONDS=240"
             "WINDOWS_LOCAL_SHELL_CONPTY_CTEST_TIMEOUT_SECONDS=120"
             $expectedWindowsTests = @(
               'session-catalog-vectors', 'terminal-core-vectors', 'sftp-transfer-api-vectors',

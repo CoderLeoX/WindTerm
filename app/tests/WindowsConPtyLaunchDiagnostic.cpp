@@ -81,12 +81,18 @@ std::wstring quoteArgument(const std::wstring &value)
     return result;
 }
 
-std::wstring makeCommandLine(const QString &executable, const QStringList &arguments)
+std::wstring makeCommandLine(const QString &executable, const QStringList &arguments,
+                             bool cmdSwitchesUnquoted)
 {
     std::wstring result = quoteArgument(executable.toStdWString());
     for (const QString &argument : arguments) {
         result.push_back(L' ');
-        result += quoteArgument(argument.toStdWString());
+        const bool isCmdSwitch = argument == QStringLiteral("/D")
+            || argument == QStringLiteral("/K");
+        if (cmdSwitchesUnquoted && isCmdSwitch)
+            result += argument.toStdWString();
+        else
+            result += quoteArgument(argument.toStdWString());
     }
     return result;
 }
@@ -198,6 +204,8 @@ struct Scenario {
     int observeMs = 1400;
     bool inputProbe = false;
     bool cmdInputCanary = false;
+    bool cmdCanaryMustPass = true;
+    bool cmdSwitchesUnquoted = false;
 };
 
 enum ControlStatusField : size_t {
@@ -538,8 +546,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                 && writeStatus.fields[ConOutWriteOk] == 1
                 && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
                 && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
-        return !scenario.cmdInputCanary || (cmdCanaryWritePassed && cmdCanaryFound
-            && cmdCanaryAliveThroughObservation);
+        return !scenario.cmdInputCanary || !scenario.cmdCanaryMustPass
+            || (cmdCanaryWritePassed && cmdCanaryFound && cmdCanaryAliveThroughObservation);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -626,12 +634,19 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         if (scenario.inputProbe)
             arguments << QStringLiteral("--diagnostic-input-probe");
     }
-    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
+    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments,
+                                                      scenario.cmdSwitchesUnquoted);
     events->add(QStringLiteral("executable=%1")
         .arg(QDir::toNativeSeparators(scenario.executable)));
     events->add(QStringLiteral("arguments=%1")
         .arg(arguments.join(QLatin1Char(' '))));
     events->add(QStringLiteral("command-line=%1").arg(wideString(commandLine)));
+    if (scenario.cmdInputCanary)
+        events->add(QStringLiteral("cmd-switch-quoting=%1 canary-assertion=%2")
+            .arg(scenario.cmdSwitchesUnquoted ? QStringLiteral("cmd-compatible-unquoted")
+                                             : QStringLiteral("current-quoted"))
+            .arg(scenario.cmdCanaryMustPass ? QStringLiteral("required")
+                                           : QStringLiteral("observational")));
     events->add(QStringLiteral("cwd=%1").arg(QDir::toNativeSeparators(workingDirectory)));
 
     QString builtNames;
@@ -1151,10 +1166,16 @@ int main(int argc, char **argv)
     }
     if (!cmd.isEmpty()) {
         scenarios.push_back({QStringLiteral("cmd/current/job/built-env"), cmd, {}, false, true, 1400});
-        scenarios.push_back({QStringLiteral("cmd/keep-open/job/built-env"), cmd,
-                             {QStringLiteral("/K")}, false, true, 1400, false, true});
-        scenarios.push_back({QStringLiteral("cmd/disable-autorun-keep-open/job/built-env"), cmd,
-                             {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400, false, true});
+        scenarios.push_back({QStringLiteral("cmd/keep-open/quoted-switch/job/built-env"), cmd,
+                             {QStringLiteral("/K")}, false, true, 1400, false, true, false, false});
+        scenarios.push_back({QStringLiteral("cmd/keep-open/unquoted-switch/job/built-env"), cmd,
+                             {QStringLiteral("/K")}, false, true, 1400, false, true, true, true});
+        scenarios.push_back({QStringLiteral("cmd/disable-autorun-keep-open/quoted-switch/job/built-env"), cmd,
+                             {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400,
+                             false, true, false, false});
+        scenarios.push_back({QStringLiteral("cmd/disable-autorun-keep-open/unquoted-switch/job/built-env"), cmd,
+                             {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400,
+                             false, true, true, true});
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;

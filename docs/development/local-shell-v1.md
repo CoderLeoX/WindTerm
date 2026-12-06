@@ -156,13 +156,15 @@ sequence, accepted and wrote no input bytes, then exited with code 0 before a
 prompt was observed. The pipe error counters were zero. This locates the
 failure before the first prompt, but does not identify its cause. Those runs
 introduced the documented endpoint ownership handoff and per-stage diagnostics
-as hypotheses, not confirmed fixes. Run #19 later compiled on Windows and
-passed 7/9 CTest: pwsh passed, cmd exited 0 before prompt/input, and the
-diagnostic failed on an invalid assertion against child-reported startup
-fields. The current unverified candidate adds `/K` for product cmd and compares
-no-argument, `/K`, and `/D /K` ConPTY launches using a fixed typed canary; it
-records no raw shell output. Native Windows acceptance remains for this
-candidate, suspended creation, Job assignment failure, ConPTY pipes, resize,
+as hypotheses, not confirmed fixes. Run #20 compiled on Windows Server
+2022/MSVC and passed 7/9 CTest. The diagnostic and production cmd integration
+failed: no-argument, quoted `/K`, and quoted `/D /K` cmd diagnostic cases
+exited 0/1/1 before canary input, and the product `/K` launch exited 1 before
+prompt/input with TX=0. The cause is unknown. The next unverified candidate
+adds quoted-versus-unquoted switch serialization cases in the diagnostic while
+leaving product construction unchanged pending native A/B evidence; it records
+no raw shell output. Native Windows acceptance remains for this candidate,
+suspended creation, Job assignment failure, ConPTY pipes, resize,
 closing generation tail drain, close behavior, elevation warning, and process
 tree cleanup. macOS still requires native configure/build, shell discovery,
 `forkpty`/libutil linkage, resize, signals, close drain, and supported shell
