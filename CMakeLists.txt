@@ -155,6 +155,7 @@ add_executable(serial-session
     app/SessionProfileEditorDialog.cpp
     app/SessionProfileEditorDialog.h
     app/SerialHexPayload.h
+    app/SerialTextPayload.h
     app/ByteSession.h
     app/GenerationSealNotifier.h
     app/LocalShellSession.cpp
@@ -258,6 +259,15 @@ if(BUILD_TESTING)
     configure_windows_application_target(serial-hex-payload-tests)
     add_test(NAME serial-hex-payload-vectors COMMAND serial-hex-payload-tests)
 
+    add_executable(serial-text-payload-tests
+        app/tests/SerialTextPayloadTests.cpp
+        app/SerialTextPayload.h
+        app/ByteSession.h
+    )
+    target_link_libraries(serial-text-payload-tests PRIVATE Qt5::Core)
+    configure_windows_application_target(serial-text-payload-tests)
+    add_test(NAME serial-text-payload-vectors COMMAND serial-text-payload-tests)
+
     add_executable(terminal-core-tests
         app/tests/TerminalCoreTests.cpp
         app/TerminalModel.cpp
@@ -332,6 +342,7 @@ if(BUILD_TESTING)
             app/ByteSession.h
             app/GenerationSealNotifier.h
             app/SerialHexPayload.h
+            app/SerialTextPayload.h
             app/PayloadLogWorker.cpp
             app/PayloadLogWorker.h
             app/SerialPortWorker.cpp

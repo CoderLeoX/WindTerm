@@ -40,6 +40,7 @@ private:
     void refreshPorts();
     void connectOrDisconnect();
     void sendSerialHexPayload();
+    void sendSerialTextPayload();
     void togglePayloadLog(bool enabled);
     void updateCounters();
     void updateConnectionSummary();
@@ -83,6 +84,10 @@ private:
     QLineEdit *m_serialHexInput = nullptr;
     QPushButton *m_serialHexSend = nullptr;
     QWidget *m_serialHexControls = nullptr;
+    QWidget *m_serialTextControls = nullptr;
+    QLineEdit *m_serialTextInput = nullptr;
+    QComboBox *m_serialTextLineEnding = nullptr;
+    QPushButton *m_serialTextSend = nullptr;
     QSpinBox *m_tcpPort = nullptr;
     QLineEdit *m_sshUsername = nullptr;
     QComboBox *m_sshAuthMode = nullptr;

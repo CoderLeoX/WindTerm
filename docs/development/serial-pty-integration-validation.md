@@ -5,8 +5,9 @@ The Linux `serial-port-pty-integration` CTest target exercises the real
 opens the PTY slave through Qt SerialPort and uses the master as a deterministic
 byte-stream peer. It checks 4 KiB binary vectors in both directions, including
 NUL and high-bit values; failure to open a nonexistent path; recovery to a
-valid port; close and receive-generation sealing; and reconnect to the same
-slave as a new generation. All waits are bounded. No serial sample, REA, or
+valid port; exact production hex-TX and UTF-8 text-TX payload bytes; close and
+receive-generation sealing; and reconnect to the same slave as a new generation.
+All waits are bounded. No serial sample, REA, or
 external device is accessed.
 
 Run from the repository root with the same Qt SerialPort and shared libssh

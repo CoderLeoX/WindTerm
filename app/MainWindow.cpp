@@ -2,6 +2,7 @@
 #include "LegacySerialProfileMigration.h"
 #include "SerialBaudRateOptions.h"
 #include "SerialHexPayload.h"
+#include "SerialTextPayload.h"
 #include "SessionCatalogDialog.h"
 #include "SftpBrowserDialog.h"
 #include "WorkspaceTab.h"
@@ -323,6 +324,31 @@ MainWindow::MainWindow(QWidget *parent)
     serialHexRow->addWidget(m_serialHexSend);
     layout->addWidget(m_serialHexControls);
 
+    m_serialTextControls = new QWidget(central);
+    auto *serialTextRow = new QHBoxLayout(m_serialTextControls);
+    auto *serialTextLabel = new QLabel(QStringLiteral("Serial text TX"), m_serialTextControls);
+    m_serialTextInput = new QLineEdit(m_serialTextControls);
+    m_serialTextInput->setObjectName(QStringLiteral("serialTextPayload"));
+    m_serialTextInput->setMaxLength(static_cast<int>(SerialTextPayload::MaximumBytes));
+    m_serialTextInput->setPlaceholderText(QStringLiteral("e.g. AT+VERSION?"));
+    m_serialTextLineEnding = new QComboBox(m_serialTextControls);
+    m_serialTextLineEnding->setObjectName(QStringLiteral("serialTextLineEnding"));
+    m_serialTextLineEnding->addItem(QStringLiteral("No ending"), static_cast<int>(SerialTextPayload::LineEnding::None));
+    m_serialTextLineEnding->addItem(QStringLiteral("CR"), static_cast<int>(SerialTextPayload::LineEnding::CR));
+    m_serialTextLineEnding->addItem(QStringLiteral("LF"), static_cast<int>(SerialTextPayload::LineEnding::LF));
+    m_serialTextLineEnding->addItem(QStringLiteral("CRLF"), static_cast<int>(SerialTextPayload::LineEnding::CRLF));
+    m_serialTextLineEnding->setCurrentIndex(3);
+    m_serialTextSend = new QPushButton(QStringLiteral("Send text"), m_serialTextControls);
+    m_serialTextControls->hide();
+    m_serialTextInput->setEnabled(false);
+    m_serialTextLineEnding->setEnabled(false);
+    m_serialTextSend->setEnabled(false);
+    serialTextRow->addWidget(serialTextLabel);
+    serialTextRow->addWidget(m_serialTextInput, 1);
+    serialTextRow->addWidget(m_serialTextLineEnding);
+    serialTextRow->addWidget(m_serialTextSend);
+    layout->addWidget(m_serialTextControls);
+
     auto *viewRow = new QHBoxLayout;
     m_clear = new QPushButton(QStringLiteral("Clear screen"), central);
     m_autoScroll = new QCheckBox(QStringLiteral("Auto-scroll"), central);
@@ -343,6 +369,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
     connect(m_serialHexSend, &QPushButton::clicked, this, &MainWindow::sendSerialHexPayload);
     connect(m_serialHexInput, &QLineEdit::returnPressed, m_serialHexSend, &QPushButton::click);
+    connect(m_serialTextSend, &QPushButton::clicked, this, &MainWindow::sendSerialTextPayload);
+    connect(m_serialTextInput, &QLineEdit::returnPressed, m_serialTextSend, &QPushButton::click);
     connect(m_newSession, &QPushButton::clicked, this, [this] {
         if (!m_catalogReady || !selectedProfile()) return;
         if (m_profileDirty && !saveSelectedProfile()) return;
@@ -1198,6 +1226,28 @@ void MainWindow::sendSerialHexPayload()
         .arg(queuedBytes), 8000);
 }
 
+void MainWindow::sendSerialTextPayload()
+{
+    if (!m_currentWorkspaceTab
+        || m_currentWorkspaceTab->profile().transport != SessionTransport::Serial
+        || !m_currentWorkspaceTab->serialSession()) {
+        statusBar()->showMessage(QStringLiteral("Select a serial session tab before sending text."), 8000);
+        return;
+    }
+
+    qsizetype queuedBytes = 0;
+    QString error;
+    const auto ending = static_cast<SerialTextPayload::LineEnding>(m_serialTextLineEnding->currentData().toInt());
+    if (!SerialTextPayload::send(m_currentWorkspaceTab->serialSession(), m_serialTextInput->text(),
+                                 ending, &queuedBytes, &error)) {
+        statusBar()->showMessage(QStringLiteral("Text payload not sent: %1").arg(error), 10000);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral(
+        "Queued %1 serial byte(s); a later close/error may abandon them, and wire delivery is not confirmed.")
+        .arg(queuedBytes), 8000);
+}
+
 void MainWindow::togglePayloadLog(bool enabled)
 {
     if (!m_currentWorkspaceTab || !m_currentWorkspaceTab->serialSession()->isConnected()) {
@@ -1225,8 +1275,12 @@ void MainWindow::updateCounters()
         m_counters->setText(QStringLiteral("No active profile · RX/TX counters unavailable"));
         m_payloadLog->setVisible(false);
         m_serialHexControls->setVisible(false);
+        m_serialTextControls->setVisible(false);
         m_serialHexInput->setEnabled(false);
         m_serialHexSend->setEnabled(false);
+        m_serialTextInput->setEnabled(false);
+        m_serialTextLineEnding->setEnabled(false);
+        m_serialTextSend->setEnabled(false);
         return;
     }
     const TerminalParser::Counters &parser = m_terminal->parserCounters();
@@ -1258,6 +1312,10 @@ void MainWindow::updateCounters()
     m_serialHexControls->setVisible(serialActive);
     m_serialHexInput->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
     m_serialHexSend->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
+    m_serialTextControls->setVisible(serialActive);
+    m_serialTextInput->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
+    m_serialTextLineEnding->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
+    m_serialTextSend->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
     m_payloadLog->setVisible(serialActive);
     if (serialActive && m_currentWorkspaceTab->serialSession()->isLogging() && !m_payloadLog->isChecked()) {
         m_payloadLog->setEnabled(false);

@@ -1,5 +1,6 @@
 #include "../ByteSession.h"
 #include "../SerialHexPayload.h"
+#include "../SerialTextPayload.h"
 #include "../SerialSession.h"
 
 #include <QCoreApplication>
@@ -228,6 +229,18 @@ void testInvalidDeviceThenConnect()
     expect(readExactly(pair.master, 4, hexPeerBytes, 5000)
                && hexPeerBytes == QByteArray::fromHex("00ff8041"),
            "the PTY peer receives the exact binary hex payload without an added newline");
+
+    qsizetype queuedTextBytes = 0;
+    QString textError;
+    expect(SerialTextPayload::send(&session, QStringLiteral("AT+VERSION?"),
+                                   SerialTextPayload::LineEnding::CRLF,
+                                   &queuedTextBytes, &textError)
+               && queuedTextBytes == 13,
+           "the production ASCII-send path queues UTF-8 text and selected CRLF");
+    QByteArray textPeerBytes;
+    expect(readExactly(pair.master, 13, textPeerBytes, 5000)
+               && textPeerBytes == QByteArray("AT+VERSION?\r\n", 13),
+           "the PTY peer receives the exact ASCII command and selected line ending");
 
     exchange(session, pair.master, 11, "first serial generation configured at 921600 baud");
     session.disconnectPort();
