@@ -1,6 +1,7 @@
 #include "../TerminalWidget.h"
 
 #include <QApplication>
+#include <QImage>
 #include <QWheelEvent>
 #include <cstdio>
 
@@ -20,11 +21,23 @@ int main(int argc, char **argv)
     widget.show();
     app.processEvents();
     for (int i = 0; i < 100; ++i)
-        widget.feedBytes("x\r\n");
+        widget.feedBytes(QByteArray::number(i) + "\r\n");
+    const QImage live = widget.grab().toImage();
     wheel(widget, 0, 60);
     if (widget.historyOffset() != 0) return 1;
     wheel(widget, 0, 60);
     if (widget.historyOffset() != 3) return 2;
+    const QImage historical = widget.grab().toImage();
+    if (historical == live) return 14;
+    widget.feedBytes("new output\r\nmore output\r\n");
+    if (widget.grab().toImage() != historical) return 10;
+    widget.feedBytes("\x1b[?1049hALT");
+    if (widget.grab().toImage() == historical) return 11;
+    widget.feedBytes("\x1b[?1049l");
+    if (widget.grab().toImage() != historical) return 12;
+    widget.resize(200, 64);
+    app.processEvents();
+    if (widget.grab().toImage().copy(0, 0, 160, 64) != historical) return 13;
     const int before = widget.historyOffset();
     wheel(widget, 1, 0);
     if (widget.historyOffset() != before) return 3;
