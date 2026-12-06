@@ -332,21 +332,28 @@ specified.” before a prompt and accepted no TX. The cause remains unknown: mar
 capture and process exit status are separate observations, and a marker does not
 mean the child completed successfully.
 
-Run #29 will keep the full-environment `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%`
-case and add one comparison case that removes only all environment names matching
-the exact ASCII form `=X:` (for example, a per-drive current-directory entry).
-The executable, command line, cwd, environment values for all retained names,
-ConPTY, Job, startup flags, and capture logic remain the same. The preflight and
-scenario log only the removed names and count, never their values. If no such
-entries exist, the probe is skipped and explicitly provides no causal evidence.
-If filtering these entries changes marker capture, that implicates this entry
-class in the output difference; it does not identify a value or explain a
-nonzero exit. Both marker and exit code remain separate, and `/C` still requires
-exit code 0 plus the fixed captured marker to pass. This diagnostic-only probe
-does not change production startup. With one added scenario the maximum bounded
-wait budget is 217.3 seconds under the existing 240-second timeout. Linux CTest
-does not compile or execute the Windows-only probe and cannot provide MSVC or
-ConPTY evidence.
+Run #29 on Windows Server 2022/MSVC hit the dependency cache, built successfully,
+and passed 7/9 CTest. The full 207-variable `/C echo` environment included `=D:`;
+it exited 1 without the fixed marker. The 13-variable minimal case exited 1
+with the marker. A 206-variable case that removed only `=D:` also exited 1 but
+captured the marker. The production `/K` integration still exited 1 with the
+path-not-found message before its prompt and accepted no TX. This suggests the
+`=D:` entry may affect the `/C` output difference, but it did not resolve the
+nonzero exit or the interactive shell failure.
+
+Run #30 will replace the `/C` filtered-environment case with a comparison cloned
+from the existing product-quoted `/K` baseline. It removes exactly `=D:` while
+keeping the command line, cwd, all retained environment values, ConPTY, Job,
+startup flags, and observation/input logic unchanged. Preflight proceeds only
+when the production block contains exactly one case-insensitive `=D:` name;
+missing or abnormal count is logged and skips the probe with no causal evidence.
+The scenario reports only the fixed name/count and never environment values.
+The existing `/K` gate separately observes process survival, input-write success,
+and the fixed echoed marker; exit status remains a distinct observation. This is
+diagnostic-only and does not alter production shell startup. It replaces one
+scenario rather than adding one, so the maximum remains eleven scenarios and
+217.3 seconds under the existing 240-second timeout. Linux CTest does not compile
+or execute the Windows-only probe and cannot provide MSVC or ConPTY evidence.
 
 ## Acceptance levels
 
