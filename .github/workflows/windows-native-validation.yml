@@ -34,8 +34,122 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Fingerprint Windows dependency toolchain
+        id: dependency-toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:DEPENDENCY_ROOT = Join-Path $env:RUNNER_TEMP 'deps'
+          $env:BUILD_ROOT = Join-Path $env:RUNNER_TEMP 'windterm-build'
+          $env:LOG_ROOT = Join-Path $env:RUNNER_TEMP 'windterm-logs'
+          $env:OPENSSL_PREFIX = Join-Path $env:DEPENDENCY_ROOT 'openssl-install'
+          $env:LIBSSH_PREFIX = Join-Path $env:DEPENDENCY_ROOT 'libssh-install'
+          $env:APP_BUILD = Join-Path $env:BUILD_ROOT 'application'
+          New-Item -ItemType Directory -Force -Path $env:DEPENDENCY_ROOT, $env:BUILD_ROOT, $env:LOG_ROOT | Out-Null
+          foreach ($name in @('DEPENDENCY_ROOT', 'BUILD_ROOT', 'LOG_ROOT', 'OPENSSL_PREFIX', 'LIBSSH_PREFIX', 'APP_BUILD')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$name=$value"
+          }
+          Start-Transcript -Path (Join-Path $env:LOG_ROOT 'toolchain-transcript.txt') -Force
+          try {
+            "RUNNER_IMAGE_OS=$env:ImageOS"
+            "RUNNER_IMAGE_VERSION=$env:ImageVersion"
+            Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vsRoot = (& $vswhere -latest -products '*' -property installationPath).Trim()
+            $vsVersion = (& $vswhere -latest -products '*' -property installationVersion).Trim()
+            if (-not $vsRoot -or -not $vsVersion) { throw 'Visual Studio installation/version was not found.' }
+            $vsDevCmd = Join-Path $vsRoot 'Common7\Tools\VsDevCmd.bat'
+            $vsEnv = & $env:ComSpec /d /s /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -vcvars_ver=14.29 >nul && set"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not load the x64 MSVC v142 environment for fingerprinting.' }
+            foreach ($line in $vsEnv) {
+              if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
+            }
+            $clOutput = @(& cl /Bv 2>&1)
+            if ($LASTEXITCODE -ne 0) { throw 'Reading the selected MSVC compiler version failed.' }
+            $clVersionLine = $clOutput | Where-Object { $_.ToString() -match 'Compiler Version\s+[0-9.]+' } | Select-Object -First 1
+            $clVersionMatch = [regex]::Match([string]$clVersionLine, 'Compiler Version\s+([0-9.]+)')
+            if (-not $clVersionMatch.Success) { throw 'Could not parse the selected MSVC compiler version.' }
+            $clVersion = $clVersionMatch.Groups[1].Value
+            $vcToolsVersion = $env:VCToolsVersion.TrimEnd('\')
+            $sdkVersion = $env:WindowsSDKVersion.TrimEnd('\')
+            if (-not $vcToolsVersion -or -not $sdkVersion) { throw 'Selected VC tools or Windows SDK version is missing.' }
+            "VS_ROOT=$vsRoot"
+            "VS_VERSION=$vsVersion"
+            "MSVC_COMPILER_VERSION=$clVersion"
+            "MSVC_VCTOOLS_VERSION=$vcToolsVersion"
+            "WINDOWS_SDK_VERSION=$sdkVersion"
+            "WINDOWS_SDK_DIR=$env:WindowsSdkDir"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "VS_ROOT=$vsRoot"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "MSVC_COMPILER_VERSION=$clVersion"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "MSVC_VCTOOLS_VERSION=$vcToolsVersion"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "WINDOWS_SDK_VERSION=$sdkVersion"
+
+            $opensslSourceSha = '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03'
+            $libsshSourceSha = '49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f'
+            $patchPath = Join-Path $env:GITHUB_WORKSPACE 'third_party\patches\libssh-0.12.2-sftp-bounds.patch'
+            $patchSha = (Get-FileHash $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($patchSha -ne 'f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817') {
+              throw 'The libssh patch SHA-256 differs from the reviewed patch digest.'
+            }
+            $dependencyBuildSpec = [ordered]@{
+              openssl = [ordered]@{
+                configure = @('VC-WIN64A', 'no-asm', 'no-shared', 'no-tests')
+                installTargets = @('install_sw')
+              }
+              libssh = [ordered]@{
+                generator = 'Visual Studio 17 2022'
+                architecture = 'x64'
+                toolset = 'v142'
+                configuration = 'Release'
+                definitions = [ordered]@{
+                  CMAKE_BUILD_TYPE = 'Release'
+                  OPENSSL_USE_STATIC_LIBS = 'ON'
+                  BUILD_SHARED_LIBS = 'ON'
+                  WITH_GSSAPI = 'OFF'
+                  WITH_SFTP = 'ON'
+                  WITH_SERVER = 'OFF'
+                  WITH_EXAMPLES = 'OFF'
+                  WITH_NACL = 'OFF'
+                  WITH_ZLIB = 'OFF'
+                  WITH_PCAP = 'OFF'
+                  WITH_EXEC = 'OFF'
+                  WITH_SYMBOL_VERSIONING = 'OFF'
+                  UNIT_TESTING = 'OFF'
+                  CLIENT_TESTING = 'OFF'
+                  SERVER_TESTING = 'OFF'
+                }
+              }
+            }
+            $buildSpecJson = ConvertTo-Json -InputObject $dependencyBuildSpec -Depth 6 -Compress
+            $optionsSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($buildSpecJson))).ToLowerInvariant()
+            $runnerTempKey = $env:RUNNER_TEMP.ToLowerInvariant() -replace '[^a-z0-9]+', '_'
+            $imageVersionKey = $env:ImageVersion -replace '[^a-zA-Z0-9_.-]+', '_'
+            $sdkVersionKey = $sdkVersion -replace '[^a-zA-Z0-9_.-]+', '_'
+            $imageOS = $env:ImageOS
+            $dependencyCacheKey = "win-deps-v1-$imageOS-$imageVersionKey-vs$vsVersion-vc$vcToolsVersion-cl$clVersion-sdk$sdkVersionKey-x64-runner$runnerTempKey-openssl3.5.10-$opensslSourceSha-libssh0.12.2-$libsshSourceSha-patch$patchSha-options$optionsSha"
+            if ($dependencyCacheKey.Length -gt 500) { throw "Dependency cache key is too long ($($dependencyCacheKey.Length) characters)." }
+            "DEPENDENCY_CACHE_KEY=$dependencyCacheKey"
+            "DEPENDENCY_BUILD_SPEC=$buildSpecJson"
+            "DEPENDENCY_BUILD_OPTIONS_SHA256=$optionsSha"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "DEPENDENCY_CACHE_KEY=$dependencyCacheKey"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "DEPENDENCY_BUILD_SPEC_JSON=$buildSpecJson"
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "dependency-cache-key=$dependencyCacheKey"
+          } finally { Stop-Transcript }
+
+      - name: Restore OpenSSL and libssh install prefixes
+        id: dependency-cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # actions/cache v4.2.4
+        with:
+          path: |
+            ${{ runner.temp }}\deps\openssl-install
+            ${{ runner.temp }}\deps\libssh-install
+          key: ${{ steps.dependency-toolchain.outputs.dependency-cache-key }}
+
       - name: Provision pinned dependencies and build/test
         shell: pwsh
+        env:
+          DEPENDENCY_CACHE_HIT: ${{ steps.dependency-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:QT_ROOT = Join-Path $env:RUNNER_TEMP 'Qt\5.15.2\msvc2019_64'
@@ -196,8 +310,23 @@ jobs:
             'QT_SERIALPORT_CMAKE_CONFIG=present'
             'QT_SERIALPORT_HEADER=present'
 
-            $stage = 'OpenSSL build'
             $opensslVersion = '3.5.10'
+            $libsshVersion = '0.12.2'
+            $opensslPrefix = $env:OPENSSL_PREFIX
+            $libsshPrefix = $env:LIBSSH_PREFIX
+            $patchPath = Join-Path $env:GITHUB_WORKSPACE 'third_party\patches\libssh-0.12.2-sftp-bounds.patch'
+            $patchHash = (Get-FileHash $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($patchHash -ne 'f7d6c8920e2eed9b7a9f9b5f50049826ffdbb97d82ee9198e00ce48570347817') {
+              throw 'The libssh patch SHA-256 differs from the reviewed patch digest.'
+            }
+            "LIBSSH_PATCH_SHA256=$patchHash"
+            $buildSpec = ConvertFrom-Json -InputObject $env:DEPENDENCY_BUILD_SPEC_JSON -AsHashtable
+            if (-not $buildSpec) { throw 'Could not load the dependency build specification used by the cache key.' }
+            if ($env:DEPENDENCY_CACHE_HIT -eq 'true') {
+              'DEPENDENCY_CACHE_MODE=exact-hit'
+            } else {
+            $stage = 'OpenSSL build'
+            Remove-Item -LiteralPath $opensslPrefix, $libsshPrefix -Recurse -Force -ErrorAction SilentlyContinue
             $opensslArchive = Join-Path $env:DEPENDENCY_ROOT "openssl-$opensslVersion.tar.gz"
             $opensslUrl = "https://github.com/openssl/openssl/releases/download/openssl-$opensslVersion/openssl-$opensslVersion.tar.gz"
             Invoke-WebRequest $opensslUrl -OutFile $opensslArchive
@@ -216,11 +345,13 @@ jobs:
             $opensslSrcDir = Join-Path $opensslSource "openssl-$opensslVersion"
             Push-Location $opensslSrcDir
             try {
-              perl Configure VC-WIN64A no-asm no-shared no-tests "--prefix=$opensslPrefix" "--openssldir=$opensslPrefix\ssl"
+              $opensslConfigureArgs = @($buildSpec.openssl.configure) + @("--prefix=$opensslPrefix", "--openssldir=$opensslPrefix\ssl")
+              & perl Configure @opensslConfigureArgs
               if ($LASTEXITCODE -ne 0) { throw 'OpenSSL Configure failed.' }
               nmake
               if ($LASTEXITCODE -ne 0) { throw 'OpenSSL build failed.' }
-              nmake install_sw
+              $opensslInstallTargets = @($buildSpec.openssl.installTargets)
+              & nmake @opensslInstallTargets
               if ($LASTEXITCODE -ne 0) { throw 'OpenSSL install failed.' }
             } finally { Pop-Location }
             & (Join-Path $opensslPrefix 'bin\openssl.exe') version -a
@@ -336,28 +467,92 @@ jobs:
 
             $libsshPrefix = Join-Path $env:DEPENDENCY_ROOT 'libssh-install'
             $libsshBuild = Join-Path $env:BUILD_ROOT 'libssh'
-            cmake -S $libsshSource -B $libsshBuild -G 'Visual Studio 17 2022' -A x64 -T v142 `
-              -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$libsshPrefix" `
-              "-DOPENSSL_ROOT_DIR=$opensslPrefix" -DOPENSSL_USE_STATIC_LIBS=ON `
-              -DBUILD_SHARED_LIBS=ON -DWITH_GSSAPI=OFF -DWITH_SFTP=ON `
-              -DWITH_SERVER=OFF -DWITH_EXAMPLES=OFF -DWITH_NACL=OFF `
-              -DWITH_ZLIB=OFF -DWITH_PCAP=OFF -DWITH_EXEC=OFF `
-              -DWITH_SYMBOL_VERSIONING=OFF -DUNIT_TESTING=OFF `
-              -DCLIENT_TESTING=OFF -DSERVER_TESTING=OFF
+            $libsshCmakeArgs = @(
+              '-S', $libsshSource, '-B', $libsshBuild,
+              '-G', [string]$buildSpec.libssh.generator,
+              '-A', [string]$buildSpec.libssh.architecture,
+              '-T', [string]$buildSpec.libssh.toolset,
+              "-DCMAKE_INSTALL_PREFIX=$libsshPrefix",
+              "-DOPENSSL_ROOT_DIR=$opensslPrefix")
+            foreach ($definitionName in $buildSpec.libssh.definitions.Keys) {
+              $libsshCmakeArgs += "-D$definitionName=$($buildSpec.libssh.definitions[$definitionName])"
+            }
+            & cmake @libsshCmakeArgs
             if ($LASTEXITCODE -ne 0) { throw 'libssh configure failed.' }
-            cmake --build $libsshBuild --config Release --parallel
+            cmake --build $libsshBuild --config $buildSpec.libssh.configuration --parallel
             if ($LASTEXITCODE -ne 0) { throw 'libssh build failed.' }
-            cmake --install $libsshBuild --config Release
+            cmake --install $libsshBuild --config $buildSpec.libssh.configuration
             if ($LASTEXITCODE -ne 0) { throw 'libssh install failed.' }
             Get-Content (Join-Path $libsshPrefix 'include\libssh\libssh_version.h') | Select-String 'LIBSSH_VERSION_(MAJOR|MINOR|MICRO)'
+            }
+
+            $stage = 'Dependency verification'
+            $opensslManifest = Join-Path $opensslPrefix 'windterm-cache-key.txt'
+            $libsshManifest = Join-Path $libsshPrefix 'windterm-cache-key.txt'
+            $opensslVersionExe = Join-Path $opensslPrefix 'bin\openssl.exe'
+            $opensslHeader = Join-Path $opensslPrefix 'include\openssl\opensslv.h'
+            $opensslCryptoLib = Join-Path $opensslPrefix 'lib\libcrypto.lib'
+            $opensslSslLib = Join-Path $opensslPrefix 'lib\libssl.lib'
+            foreach ($requiredFile in @($opensslVersionExe, $opensslHeader, $opensslCryptoLib, $opensslSslLib)) {
+              if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) { throw "OpenSSL install is missing required file: $requiredFile" }
+            }
+            $libsshVersionHeader = Join-Path $libsshPrefix 'include\libssh\libssh_version.h'
+            $libsshSftpHeader = Join-Path $libsshPrefix 'include\libssh\sftp.h'
+            $libsshImportLib = Join-Path $libsshPrefix 'lib\ssh.lib'
+            $libsshRuntimeDll = Join-Path $libsshPrefix 'bin\ssh.dll'
+            $libsshConfigDir = Join-Path $libsshPrefix 'lib\cmake\libssh'
+            foreach ($requiredFile in @($libsshVersionHeader, $libsshSftpHeader, $libsshImportLib, $libsshRuntimeDll)) {
+              if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) { throw "libssh install is missing required file: $requiredFile" }
+            }
+            $libsshConfigFiles = @()
+            if (Test-Path -LiteralPath $libsshConfigDir -PathType Container) {
+              $libsshConfigFiles = @(Get-ChildItem -LiteralPath $libsshConfigDir -Filter '*config.cmake' -File)
+            }
+            if ($libsshConfigFiles.Count -eq 0) {
+              throw "libssh install is missing its CMake package config under: $libsshConfigDir"
+            }
+            $opensslVersionText = (& $opensslVersionExe version) -join ''
+            if ($LASTEXITCODE -ne 0 -or $opensslVersionText -notmatch '^OpenSSL 3\.5\.10(?:\s|$)') {
+              throw "Cached/built OpenSSL version validation failed: '$opensslVersionText'."
+            }
+            "OPENSSL_VERIFIED=$($opensslVersionText.Trim())"
+            $versionHeaderText = Get-Content -LiteralPath $libsshVersionHeader -Raw
+            $libsshVersionParts = @('MAJOR', 'MINOR', 'MICRO') | ForEach-Object {
+              $match = [regex]::Match($versionHeaderText, "#define\s+LIBSSH_VERSION_$_\s+(\d+)")
+              if (-not $match.Success) { throw "Could not read LIBSSH_VERSION_$_ from the installed header." }
+              $match.Groups[1].Value
+            }
+            $installedLibsshVersion = $libsshVersionParts -join '.'
+            if ($installedLibsshVersion -ne $libsshVersion) { throw "Expected libssh $libsshVersion, got $installedLibsshVersion." }
+            "LIBSSH_VERIFIED=$installedLibsshVersion"
+            if ($env:DEPENDENCY_CACHE_HIT -eq 'true') {
+              foreach ($manifest in @($opensslManifest, $libsshManifest)) {
+                if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Cache hit is missing dependency fingerprint file: $manifest" }
+                if ((Get-Content -LiteralPath $manifest -Raw).Trim() -ne $env:DEPENDENCY_CACHE_KEY) {
+                  throw "Cache hit dependency fingerprint mismatch in '$manifest'."
+                }
+              }
+              'DEPENDENCY_CACHE_FINGERPRINT=verified'
+            } else {
+              Set-Content -LiteralPath $opensslManifest -Value $env:DEPENDENCY_CACHE_KEY -NoNewline
+              Set-Content -LiteralPath $libsshManifest -Value $env:DEPENDENCY_CACHE_KEY -NoNewline
+              'DEPENDENCY_CACHE_FINGERPRINT=written'
+            }
 
             $stage = 'Application configure'
             $libsshConfig = Join-Path $libsshPrefix 'lib\cmake\libssh'
             $appBuild = Join-Path $env:BUILD_ROOT 'application'
-            cmake -S $env:GITHUB_WORKSPACE -B $appBuild -G 'Visual Studio 17 2022' -A x64 -T v142 `
-              "-DCMAKE_PREFIX_PATH=$env:QT_ROOT;$libsshPrefix" "-Dlibssh_DIR=$libsshConfig" -DBUILD_TESTING=ON
+            $appCmakeArgs = @(
+              '-S', $env:GITHUB_WORKSPACE, '-B', $appBuild,
+              '-G', [string]$buildSpec.libssh.generator,
+              '-A', [string]$buildSpec.libssh.architecture,
+              '-T', [string]$buildSpec.libssh.toolset,
+              "-DCMAKE_PREFIX_PATH=$env:QT_ROOT;$libsshPrefix",
+              "-Dlibssh_DIR=$libsshConfig",
+              '-DBUILD_TESTING=ON')
+            & cmake @appCmakeArgs
             if ($LASTEXITCODE -ne 0) { throw 'Application configure failed.' }
-            $ctestListing = ctest --test-dir $appBuild -C Release -N
+            $ctestListing = ctest --test-dir $appBuild -C $buildSpec.libssh.configuration -N
             if ($LASTEXITCODE -ne 0) { throw 'Listing configured CTest targets failed.' }
             $registeredTests = @($ctestListing | Select-String '^\s*Test\s+#\d+:')
             $registeredTestNames = @($registeredTests | ForEach-Object { ($_ -split ':\s*', 2)[1] })
@@ -376,15 +571,48 @@ jobs:
               throw 'Windows CTest registration differs from the nine expected platform-supported targets, including ConPTY diagnostics and integration.'
             }
 
-            $stage = 'Application build'
-            cmake --build $appBuild --config Release --parallel
+            $stage = 'Dependency verification and application configure complete'
+            'DEPENDENCIES_AND_APP_CONFIGURE=PASS'
+          } catch {
+            "ACTUAL_FAILURE_STAGE=$stage"
+            "FAILURE=$($_.Exception.Message)"
+            throw
+          } finally {
+            Stop-Transcript
+          }
+
+      - name: Save verified OpenSSL and libssh installation prefixes
+        if: success() && steps.dependency-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # actions/cache v4.2.4
+        with:
+          path: |
+            ${{ runner.temp }}\deps\openssl-install
+            ${{ runner.temp }}\deps\libssh-install
+          key: ${{ steps.dependency-toolchain.outputs.dependency-cache-key }}
+
+      - name: Build application and run CTest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:QT_ROOT = Join-Path $env:RUNNER_TEMP 'Qt\5.15.2\msvc2019_64'
+          Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
+          $stage = 'Application build'
+          try {
+            $buildSpec = ConvertFrom-Json -InputObject $env:DEPENDENCY_BUILD_SPEC_JSON -AsHashtable
+            $vsDevCmd = Join-Path $env:VS_ROOT 'Common7\Tools\VsDevCmd.bat'
+            $vsEnv = & $env:ComSpec /d /s /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -vcvars_ver=14.29 >nul && set"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not load the x64 MSVC v142 environment for application build.' }
+            foreach ($line in $vsEnv) {
+              if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
+            }
+            $env:PATH = "$(Join-Path $env:QT_ROOT 'bin');$(Join-Path $env:LIBSSH_PREFIX 'bin');$env:PATH"
+            cmake --build $env:APP_BUILD --config $buildSpec.libssh.configuration --parallel
             if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
 
             $stage = 'CTest'
-            $env:PATH = "$(Join-Path $env:QT_ROOT 'bin');$(Join-Path $libsshPrefix 'bin');$env:PATH"
-            ctest --test-dir $appBuild -C Release --output-on-failure
+            ctest --test-dir $env:APP_BUILD -C $buildSpec.libssh.configuration --output-on-failure
             $ctestExitCode = $LASTEXITCODE
-            $lastTestLog = Join-Path $appBuild 'Testing\Temporary\LastTest.log'
+            $lastTestLog = Join-Path $env:APP_BUILD 'Testing\Temporary\LastTest.log'
             $savedLastTestLog = Join-Path $env:LOG_ROOT 'ctest-LastTest.log'
             $lastTestLogCopyError = $null
             if (Test-Path -LiteralPath $lastTestLog -PathType Leaf) {
@@ -408,16 +636,12 @@ jobs:
             if ($null -ne $lastTestLogCopyError) {
               throw "CTest succeeded but its LastTest.log could not be preserved: $lastTestLogCopyError"
             }
-
-            $stage = 'Complete'
-            "RESULT=PASS"
+            'RESULT=PASS'
           } catch {
             "ACTUAL_FAILURE_STAGE=$stage"
             "FAILURE=$($_.Exception.Message)"
             throw
-          } finally {
-            Stop-Transcript
-          }
+          } finally { Stop-Transcript }
 
       - name: Preserve run evidence
         if: always()
