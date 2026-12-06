@@ -62,9 +62,10 @@ of shell exit.
 
 Run #18 on Windows compiled both test executables and passed 7/9 CTest; the
 diagnostic and production ConPTY integration tests failed. In the diagnostic,
-the control child's stdin/stdout/stderr handles were object-identical to the
-parent runner's stdin/stdout handles. Its fixed stdout token was absent from
-the ConPTY capture while the `CONOUT$` token was present. The bounded input
+the control child's stdin handle was object-identical to parent stdin, and its
+stdout and stderr handles were each object-identical to parent stdout. The
+fixed stdout token was absent from the ConPTY capture while the `CONOUT$` token
+was present. The bounded input
 write succeeded for 23/23 bytes, but the child stdin read returned zero bytes
 with error 109. Production pwsh/cmd startup still failed its prompt checks.
 Both production and diagnostic `STARTUPINFOEX.StartupInfo.dwFlags` were zero.
