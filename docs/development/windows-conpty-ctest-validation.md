@@ -98,11 +98,13 @@ entries absent. The next candidate adds test-only
 through the same ConPTY path. At 300 ms, if each process remains alive, the
 harness sends `echo WT_CMD_PERSISTENCE_CANARY` through ConPTY input and records
 only write status and whether the fixed marker appears in captured output; raw
-shell output is not logged. Comparing baseline, `/K`, and `/D /K` distinguishes
-explicit persistence behavior from AutoRun suppression while avoiding the
-quoted startup-command confound in run #19. The product cmd profile candidate
-adds `/K` to keep the command processor available for interactive use, but the
-Windows runtime result remains pending.
+shell output is not logged. Comparing baseline, `/K`, and `/D /K` measures
+cmd persistence behavior in this runner environment while avoiding the quoted
+startup-command confound in run #19. Because both AutoRun registry entries were
+absent in run #19, this comparison does not test AutoRun execution; that would
+require supplying a controlled temporary AutoRun entry. The product cmd
+profile candidate adds `/K` to keep the command processor available for
+interactive use, but the Windows runtime result remains pending.
 
 The corrected diagnostic assertion is test-only. The current candidate also
 adds the cmd probe and product `/K` argument; it has not been compiled or run
