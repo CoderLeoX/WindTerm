@@ -277,16 +277,16 @@ candidate also allowed a COMSPEC-only override when the original differed from
 the resolved executable; Run #27 found them equal and skipped that case.
 The diagnostic target has a 240-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for up to ten diagnostic scenarios is:
+budget for up to eleven diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to seven shell cases (two pwsh, four fixed cmd cases, one conditional COMSPEC case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 135.8s |
-| **Maximum bounded waits** |  | **197.9s** |
+| Up to eight shell cases (two pwsh, five fixed cmd cases, one conditional COMSPEC case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 155.2s |
+| **Maximum bounded waits** |  | **217.3s** |
 
-The 240-second target timeout leaves about 42 seconds beyond those per-scenario
+The 240-second target timeout leaves about 22.7 seconds beyond those per-scenario
 waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
 wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
@@ -322,24 +322,31 @@ reached Connected, then exited before the prompt with code 1 and no TX; its
 captured output included “The system cannot find the path specified.” The cause
 remains unknown.
 
-Run #28 will keep the existing `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%` case with
-the full 207-variable QProcess environment block and add an adjacent pair using
-the same cmd executable, argument vector, temporary cwd, ConPTY, Job, startup
-flags, and capture logic. The added case changes only the environment block
-contents: it filters the production snapshot to required `COMSPEC`, `SYSTEMROOT`,
-`PATH`, `TEMP`, `TMP`, `TERM`, and `WT_CONPTY_DIAGNOSTIC_CANARY`, plus `WINDIR`,
-`SYSTEMDRIVE`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, and `PROMPT` when present.
-It uses the same QProcess-derived sorting and UTF-16/double-NUL serialization
-rules; included variable names/count and optional omissions are logged,
-never variable values. Both `/C` cases require child exit code 0 and a decoded
-fixed marker in capture; they do not require survival or input-canary writes.
-If the minimal-block case succeeds while the full-block case fails, some omitted
-environment item or combination participates, without identifying which one.
-If both fail, this curated reduction did not change the result; it does not prove
-environment content irrelevant or establish a CreateProcess parameter fault.
-The two cases are diagnostic-only; production startup is unchanged. Run #28 has
-not yet been compiled or run on Windows. Linux CTest does not compile or execute
-the Windows-only probe and cannot provide MSVC/ConPTY evidence.
+Run #28 on Windows Server 2022/MSVC built successfully and passed 7/9 CTest;
+`windows-conpty-launch-diagnostic` and `windows-local-shell-conpty-integration`
+failed. The `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%` full-environment case used
+207 variables, exited 1, and did not capture the fixed marker. Its paired
+13-variable minimal-environment case also exited 1 but did capture the marker.
+The production integration exited 1 with “The system cannot find the path
+specified.” before a prompt and accepted no TX. The cause remains unknown: marker
+capture and process exit status are separate observations, and a marker does not
+mean the child completed successfully.
+
+Run #29 will keep the full-environment `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%`
+case and add one comparison case that removes only all environment names matching
+the exact ASCII form `=X:` (for example, a per-drive current-directory entry).
+The executable, command line, cwd, environment values for all retained names,
+ConPTY, Job, startup flags, and capture logic remain the same. The preflight and
+scenario log only the removed names and count, never their values. If no such
+entries exist, the probe is skipped and explicitly provides no causal evidence.
+If filtering these entries changes marker capture, that implicates this entry
+class in the output difference; it does not identify a value or explain a
+nonzero exit. Both marker and exit code remain separate, and `/C` still requires
+exit code 0 plus the fixed captured marker to pass. This diagnostic-only probe
+does not change production startup. With one added scenario the maximum bounded
+wait budget is 217.3 seconds under the existing 240-second timeout. Linux CTest
+does not compile or execute the Windows-only probe and cannot provide MSVC or
+ConPTY evidence.
 
 ## Acceptance levels
 

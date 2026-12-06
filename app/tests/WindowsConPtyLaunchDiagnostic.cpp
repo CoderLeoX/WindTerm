@@ -396,6 +396,41 @@ EnvironmentSnapshot minimalCmdEnvironmentSnapshot(const EnvironmentSnapshot &sou
     return snapshot;
 }
 
+bool isDriveCurrentDirectoryVariableName(const QString &name)
+{
+    if (name.size() != 3 || name.at(0) != QLatin1Char('=')
+        || name.at(2) != QLatin1Char(':'))
+        return false;
+    const ushort letter = name.at(1).unicode();
+    return (letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z');
+}
+
+EnvironmentSnapshot withoutDriveCurrentDirectoryEntries(const EnvironmentSnapshot &source,
+                                                          QStringList &removedNames)
+{
+    EnvironmentSnapshot snapshot = source;
+    if (!source.valid) {
+        snapshot.valid = false;
+        snapshot.error = QStringLiteral("Production environment snapshot is invalid");
+        return snapshot;
+    }
+
+    snapshot.names.clear();
+    for (const QString &name : source.names) {
+        if (isDriveCurrentDirectoryVariableName(name)) {
+            removedNames.append(name);
+            snapshot.variables.remove(name.toUpper());
+        } else {
+            snapshot.names.append(name);
+        }
+    }
+    removedNames = sortedEnvironmentVariableNames(removedNames);
+    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
+    if (!rebuildEnvironmentBlock(snapshot))
+        return snapshot;
+    return snapshot;
+}
+
 EnvironmentSnapshot environmentSnapshotWithOverride(const EnvironmentSnapshot &source,
                                                      const QString &name,
                                                      const QString &value)
@@ -436,6 +471,22 @@ bool environmentSnapshotsEqualExcept(const EnvironmentSnapshot &left,
     const QString normalizedName = excludedName.toUpper();
     leftValues.remove(normalizedName);
     rightValues.remove(normalizedName);
+    return leftValues == rightValues;
+}
+
+bool environmentSnapshotsEqualExceptNames(const EnvironmentSnapshot &left,
+                                          const EnvironmentSnapshot &right,
+                                          const QStringList &excludedNames)
+{
+    if (!left.valid || !right.valid)
+        return false;
+    QMap<QString, QString> leftValues = left.variables;
+    QMap<QString, QString> rightValues = right.variables;
+    for (const QString &name : excludedNames) {
+        const QString normalizedName = name.toUpper();
+        leftValues.remove(normalizedName);
+        rightValues.remove(normalizedName);
+    }
     return leftValues == rightValues;
 }
 
@@ -553,6 +604,7 @@ struct Scenario {
     QString environmentOverrideValue;
     bool cmdStartupResultMarker = false;
     bool minimalCmdEnvironment = false;
+    bool excludeDriveCurrentDirectoryEntries = false;
 };
 
 enum ControlStatusField : size_t {
@@ -1145,6 +1197,35 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             .arg(launchEnvironment.error));
         if (!launchEnvironment.valid) {
             recordFailure(QStringLiteral("scenario-minimal-environment-validation"), ERROR_INVALID_DATA);
+            cleanupBeforePumps();
+            printResult();
+            return false;
+        }
+    } else if (scenario.excludeDriveCurrentDirectoryEntries) {
+        QStringList removedNames;
+        launchEnvironment = withoutDriveCurrentDirectoryEntries(productionEnvironment,
+                                                                removedNames);
+        bool removedNamesAbsent = !removedNames.isEmpty();
+        for (const QString &name : removedNames) {
+            if (!isDriveCurrentDirectoryVariableName(name)
+                || launchEnvironment.variables.contains(name.toUpper()))
+                removedNamesAbsent = false;
+        }
+        const bool otherValuesEqual = environmentSnapshotsEqualExceptNames(
+            productionEnvironment, launchEnvironment, removedNames);
+        launchEnvironmentOverridePassed = launchEnvironment.valid && removedNamesAbsent
+            && otherValuesEqual;
+        events->add(QStringLiteral("scenario-environment mode=production-block-with-drive-current-directory-entries-removed "
+                                   "variable-count=%1 removed-count=%2 removed-names=%3 "
+                                   "other-values-equal=%4 values-logged=0 block=sorted-UTF16-double-NUL")
+            .arg(launchEnvironment.names.size())
+            .arg(removedNames.size())
+            .arg(removedNames.isEmpty() ? QStringLiteral("(none)")
+                                        : removedNames.join(QLatin1Char(',')))
+            .arg(otherValuesEqual ? 1 : 0));
+        if (!launchEnvironmentOverridePassed) {
+            recordFailure(QStringLiteral("scenario-drive-current-directory-environment-validation"),
+                          ERROR_INVALID_DATA);
             cleanupBeforePumps();
             printResult();
             return false;
@@ -1820,6 +1901,32 @@ int main(int argc, char **argv)
             "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job");
         cmdCommandMarkerMinimalEnvironment.minimalCmdEnvironment = true;
         scenarios.push_back(cmdCommandMarkerMinimalEnvironment);
+
+        QStringList driveCurrentDirectoryNames;
+        const EnvironmentSnapshot withoutDriveCurrentDirectory =
+            withoutDriveCurrentDirectoryEntries(productionEnvironment,
+                                                driveCurrentDirectoryNames);
+        if (!withoutDriveCurrentDirectory.valid) {
+            std::cerr << "FAIL: could not build drive-current-directory filtered environment: "
+                      << withoutDriveCurrentDirectory.error.toUtf8().constData() << '\n';
+            return 1;
+        }
+        std::cout << "cmd-drive-current-directory-preflight count="
+                  << driveCurrentDirectoryNames.size()
+                  << " names=" << (driveCurrentDirectoryNames.isEmpty()
+                          ? "(none)" : driveCurrentDirectoryNames.join(QLatin1Char(',')).toUtf8().constData())
+                  << " causal-probe=" << (driveCurrentDirectoryNames.isEmpty() ? "none" : "added")
+                  << " values-logged=0\n";
+        if (!driveCurrentDirectoryNames.isEmpty()) {
+            Scenario cmdWithoutDriveCurrentDirectory = cmdCommandMarker;
+            cmdWithoutDriveCurrentDirectory.label = QStringLiteral(
+                "cmd/conpty/command-vector-cmd-c-echo-marker/no-drive-current-directory-env/job");
+            cmdWithoutDriveCurrentDirectory.excludeDriveCurrentDirectoryEntries = true;
+            scenarios.push_back(cmdWithoutDriveCurrentDirectory);
+        } else {
+            std::cout << "SKIP: no =X: drive-current-directory environment entries; "
+                         "this run provides no causal evidence for that class\n";
+        }
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;
