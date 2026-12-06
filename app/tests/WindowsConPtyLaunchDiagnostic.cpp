@@ -829,7 +829,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     events->add(QStringLiteral("cwd=%1").arg(QDir::toNativeSeparators(workingDirectory)));
 
     EnvironmentSnapshot productionEnvironment;
-    const wchar_t *environmentPointer = nullptr;
+    std::vector<wchar_t> explicitParentEnvironmentBlock;
+    wchar_t *environmentPointer = nullptr;
     const EnvironmentSnapshot currentParentEnvironment = captureParentEnvironment();
     const bool parentSnapshotEqual = environmentSnapshotsEqual(parentEnvironment,
                                                                currentParentEnvironment);
@@ -872,8 +873,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     }
     if (scenario.environmentMode == ScenarioEnvironmentMode::InheritParent)
         environmentPointer = nullptr;
-    else if (scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot)
-        environmentPointer = parentEnvironment.block.data();
+    else if (scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot) {
+        explicitParentEnvironmentBlock = parentEnvironment.block;
+        environmentPointer = explicitParentEnvironmentBlock.data();
+    }
     else
         environmentPointer = productionEnvironment.block.data();
     const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
