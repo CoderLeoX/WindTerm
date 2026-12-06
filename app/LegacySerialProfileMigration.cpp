@@ -34,9 +34,7 @@ int readLegacyInteger(const QVariantMap &settings, const QString &key, int fallb
 
 bool validBaud(int baud)
 {
-    return baud == 1200 || baud == 2400 || baud == 4800 || baud == 9600
-        || baud == 19200 || baud == 38400 || baud == 57600 || baud == 115200
-        || baud == 230400;
+    return baud > 0;
 }
 
 QString parityName(int value)

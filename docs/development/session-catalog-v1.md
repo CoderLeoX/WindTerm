@@ -28,8 +28,11 @@ migrated or overwritten. Migration preserves every profile ID and selection.
 The file is limited to 1 MiB and 100 profiles. Profile names are limited to 128
 UTF-8 bytes; serial port names to 256; hosts to 255; SSH usernames to 256; and
 key paths to 4096. Network ports are 1–65535 when connecting (drafts may be
-incomplete); supported serial baud, data-bit, parity, stop-bit, and flow-control
-values are validated before use. Duplicate UUIDs and case-insensitive duplicate
+incomplete); serial baud rates must be positive signed 32-bit integers, while
+data-bit, parity, stop-bit, and flow-control values use validated enums. The
+host platform, adapter, or driver may reject a positive baud rate when opening
+the port; the application reports that failure rather than substituting another
+rate. Duplicate UUIDs and case-insensitive duplicate
 names are rejected. Unknown fields, enum values, malformed JSON, bad versions,
 oversized files, and a catalog file symlink are errors. On any parse/open error,
 the existing bytes are retained and connection is disabled; the app does not
@@ -61,10 +64,11 @@ Migration failures print the specific open/read, ACL, backup, or commit error.
 Existing QSettings values are read but never rewritten or removed. On first
 catalog creation, legacy serial fields seed a Serial profile. Each supported
 value is imported independently. Missing values use the product defaults;
-unsupported baud/framing values use the corresponding defaults, and an invalid
-port name becomes empty. The status bar and connection summary identify each
-unsupported legacy field, state the defaults were used, and direct the user to
-edit the profile. The original QSettings values remain unchanged. Migration
+nonpositive or malformed baud values and unsupported framing values use the
+corresponding defaults, and an invalid port name becomes empty. The status bar
+and connection summary identify each unsupported legacy field, state the
+defaults were used, and direct the user to edit the profile. The original
+QSettings values remain unchanged. Migration
 cannot block catalog creation or the profile manager because one old serial
 field is invalid.
 

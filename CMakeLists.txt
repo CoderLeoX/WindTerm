@@ -145,6 +145,7 @@ add_executable(serial-session
     app/SftpWorkspaceOperationGate.h
     app/SessionProfile.cpp
     app/SessionProfile.h
+    app/SerialBaudRateOptions.h
     app/LegacySerialProfileMigration.cpp
     app/LegacySerialProfileMigration.h
     app/SessionCatalogStore.cpp
@@ -237,6 +238,16 @@ if(BUILD_TESTING)
     target_link_libraries(session-catalog-tests PRIVATE Qt5::Core Qt5::SerialPort)
     configure_windows_application_target(session-catalog-tests)
     add_test(NAME session-catalog-vectors COMMAND session-catalog-tests)
+
+    add_executable(serial-baud-options-tests
+        app/tests/SerialBaudRateOptionsTests.cpp
+        app/SerialBaudRateOptions.h
+    )
+    target_link_libraries(serial-baud-options-tests PRIVATE Qt5::Widgets)
+    configure_windows_application_target(serial-baud-options-tests)
+    add_test(NAME serial-baud-options-vectors COMMAND serial-baud-options-tests)
+    set_tests_properties(serial-baud-options-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(serial-hex-payload-tests
         app/tests/SerialHexPayloadTests.cpp

@@ -172,7 +172,7 @@ void legacySerialMigrationVectors()
 {
     QVariantMap valid;
     valid.insert(QStringLiteral("serial/port"), QStringLiteral("COM7"));
-    valid.insert(QStringLiteral("serial/baud"), QStringLiteral("57600"));
+    valid.insert(QStringLiteral("serial/baud"), QStringLiteral("921600"));
     valid.insert(QStringLiteral("serial/dataBits"), 7);
     valid.insert(QStringLiteral("serial/parity"), static_cast<int>(QSerialPort::EvenParity));
     valid.insert(QStringLiteral("serial/stopBits"), static_cast<int>(QSerialPort::TwoStop));
@@ -181,7 +181,7 @@ void legacySerialMigrationVectors()
     expect(imported.defaultedFields.isEmpty(), "supported legacy serial values import without defaults");
     expect(imported.profile.name == QStringLiteral("Imported Serial")
                && imported.profile.portName == QStringLiteral("COM7")
-               && imported.profile.baudRate == 57600 && imported.profile.dataBits == 7
+               && imported.profile.baudRate == 921600 && imported.profile.dataBits == 7
                && imported.profile.parity == QStringLiteral("even")
                && imported.profile.stopBits == QStringLiteral("2")
                && imported.profile.flowControl == QStringLiteral("hardware"),
@@ -283,6 +283,27 @@ void strictParsingAndBounds()
     incomplete.transport = SessionTransport::RawTcp;
     expect(validateSessionProfile(incomplete, &error, false), "allow incomplete network draft profile");
     expect(!validateSessionProfile(incomplete, &error, true), "reject incomplete draft at connect time");
+
+    SessionProfile highSpeed = serialProfile(QStringLiteral("High speed"));
+    highSpeed.baudRate = 921600;
+    expect(validateSessionProfile(highSpeed, &error),
+           "accept a positive signed 32-bit high-speed serial baud rate");
+    highSpeed.baudRate = 0;
+    expect(!validateSessionProfile(highSpeed, &error), "reject zero baud rate");
+    highSpeed.baudRate = -1;
+    expect(!validateSessionProfile(highSpeed, &error), "reject negative baud rate");
+
+    SessionCatalogData highSpeedCatalog;
+    highSpeed = serialProfile(QStringLiteral("Persisted high speed"));
+    highSpeed.baudRate = 921600;
+    highSpeedCatalog.profiles.append(highSpeed);
+    highSpeedCatalog.selectedProfileId = highSpeed.id;
+    const QByteArray highSpeedBytes = SessionCatalogStore::encode(highSpeedCatalog, &error);
+    SessionCatalogData highSpeedDecoded;
+    expect(!highSpeedBytes.isEmpty()
+               && SessionCatalogStore::decode(highSpeedBytes, &highSpeedDecoded, &error)
+               && highSpeedDecoded.profiles.first().baudRate == 921600,
+           "persist and reload a custom high-speed baud rate");
 }
 
 void schemaV1MigrationPreservesBackupAndFailureBytes()

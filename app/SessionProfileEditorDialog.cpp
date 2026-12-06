@@ -1,4 +1,5 @@
 #include "SessionProfileEditorDialog.h"
+#include "SerialBaudRateOptions.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -30,8 +31,8 @@ SessionProfileEditorDialog::SessionProfileEditorDialog(const SessionProfile &pro
         m_portName = new QLineEdit(profile.portName, this);
         m_portName->setObjectName(QStringLiteral("profileSerialPort"));
         m_baud = new QComboBox(this);
-        for (int baud : {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400})
-            m_baud->addItem(QString::number(baud), baud);
+        SerialBaudRateOptions::configure(m_baud);
+        m_baud->setObjectName(QStringLiteral("profileSerialBaudRate"));
         m_dataBits = new QComboBox(this);
         for (int bits : {5, 6, 7, 8})
             m_dataBits->addItem(QString::number(bits), bits);
@@ -50,7 +51,7 @@ SessionProfileEditorDialog::SessionProfileEditorDialog(const SessionProfile &pro
         m_flowControl->addItem(QStringLiteral("None"), QStringLiteral("none"));
         m_flowControl->addItem(QStringLiteral("Hardware"), QStringLiteral("hardware"));
         m_flowControl->addItem(QStringLiteral("Software"), QStringLiteral("software"));
-        m_baud->setCurrentIndex(m_baud->findData(profile.baudRate));
+        SerialBaudRateOptions::select(m_baud, profile.baudRate);
         m_dataBits->setCurrentIndex(m_dataBits->findData(profile.dataBits));
         m_parity->setCurrentIndex(m_parity->findData(profile.parity));
         m_stopBits->setCurrentIndex(m_stopBits->findData(profile.stopBits));
@@ -152,7 +153,7 @@ SessionProfile SessionProfileEditorDialog::profile() const
     result.name = m_name->text().trimmed();
     if (result.transport == SessionTransport::Serial) {
         result.portName = m_portName->text();
-        result.baudRate = m_baud->currentData().toInt();
+        result.baudRate = SerialBaudRateOptions::value(m_baud);
         result.dataBits = m_dataBits->currentData().toInt();
         result.parity = m_parity->currentData().toString();
         result.stopBits = m_stopBits->currentData().toString();

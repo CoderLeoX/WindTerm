@@ -204,10 +204,10 @@ void testInvalidDeviceThenConnect()
         ++failures;
         return;
     }
-    expect(session.connectPort(pair.slaveName, 115200, QSerialPort::Data8,
+    expect(session.connectPort(pair.slaveName, 921600, QSerialPort::Data8,
                                QSerialPort::NoParity, QSerialPort::OneStop,
                                QSerialPort::NoFlowControl),
-           "valid PTY reconnect request is queued after open error");
+           "valid PTY opens at 921600 baud after the missing-device error");
     expect(waitForState(session, QStringLiteral("Connected")),
            "valid PTY reaches Connected after open error");
     expect(session.ioWorkerAffinityValid(), "serial I/O worker owns its QSerialPort thread");
@@ -229,7 +229,7 @@ void testInvalidDeviceThenConnect()
                && hexPeerBytes == QByteArray::fromHex("00ff8041"),
            "the PTY peer receives the exact binary hex payload without an added newline");
 
-    exchange(session, pair.master, 11, "first serial generation");
+    exchange(session, pair.master, 11, "first serial generation configured at 921600 baud");
     session.disconnectPort();
     expect(waitForState(session, QStringLiteral("Disconnected")),
            "first serial generation closes within the bounded wait");

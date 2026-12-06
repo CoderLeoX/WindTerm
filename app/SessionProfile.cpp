@@ -125,10 +125,7 @@ bool validateSessionProfile(const SessionProfile &profile, QString *error, bool 
             if (error) *error = QStringLiteral("Serial port name exceeds 256 UTF-8 bytes or contains controls.");
             return false;
         }
-        const bool baudOk = profile.baudRate == 1200 || profile.baudRate == 2400
-            || profile.baudRate == 4800 || profile.baudRate == 9600 || profile.baudRate == 19200
-            || profile.baudRate == 38400 || profile.baudRate == 57600 || profile.baudRate == 115200
-            || profile.baudRate == 230400;
+        const bool baudOk = profile.baudRate > 0;
         if (!baudOk || profile.dataBits < 5 || profile.dataBits > 8
             || (profile.parity != QStringLiteral("none") && profile.parity != QStringLiteral("even")
                 && profile.parity != QStringLiteral("odd") && profile.parity != QStringLiteral("space")

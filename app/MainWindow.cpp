@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "LegacySerialProfileMigration.h"
+#include "SerialBaudRateOptions.h"
 #include "SerialHexPayload.h"
 #include "SessionCatalogDialog.h"
 #include "SftpBrowserDialog.h"
@@ -181,9 +182,8 @@ MainWindow::MainWindow(QWidget *parent)
     form->addRow(QStringLiteral("Port"), portRow);
 
     m_baud = new QComboBox(m_serialConfig);
-    for (const int baud : {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400})
-        m_baud->addItem(QString::number(baud), baud);
-    m_baud->setCurrentIndex(m_baud->findData(115200));
+    SerialBaudRateOptions::configure(m_baud);
+    SerialBaudRateOptions::select(m_baud, 115200);
 
     m_dataBits = new QComboBox(m_serialConfig);
     for (const int bits : {5, 6, 7, 8})
@@ -392,6 +392,7 @@ MainWindow::MainWindow(QWidget *parent)
     const auto updateSummary = [this] { markProfileDirty(); };
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
         connect(box, qOverload<int>(&QComboBox::currentIndexChanged), this, updateSummary);
+    connect(m_baud->lineEdit(), &QLineEdit::textChanged, this, updateSummary);
     m_rxDrainTimer = new QTimer(this);
     m_rxDrainTimer->setInterval(16);
     connect(m_rxDrainTimer, &QTimer::timeout, this, &MainWindow::drainWorkspaceTabs);
@@ -930,7 +931,7 @@ void MainWindow::applyProfileToForm(const SessionProfile &profile)
         if (!profile.portName.isEmpty() && m_port->findData(profile.portName) < 0)
             m_port->addItem(QStringLiteral("%1 (unavailable)").arg(profile.portName), profile.portName);
         setComboData(m_port, profile.portName);
-        setComboData(m_baud, profile.baudRate);
+        SerialBaudRateOptions::select(m_baud, profile.baudRate);
         setComboData(m_dataBits, profile.dataBits);
         setComboData(m_parity, parityValue(profile.parity));
         setComboData(m_stopBits, stopBitsValue(profile.stopBits));
@@ -985,7 +986,7 @@ SessionProfile MainWindow::profileFromForm() const
         profile = *selected;
     if (profile.transport == SessionTransport::Serial) {
         profile.portName = m_port->currentData().toString();
-        profile.baudRate = m_baud->currentData().toInt();
+        profile.baudRate = SerialBaudRateOptions::value(m_baud);
         profile.dataBits = m_dataBits->currentData().toInt();
         profile.parity = parityName(m_parity->currentData().toInt());
         profile.stopBits = stopBitsName(m_stopBits->currentData().toInt());
