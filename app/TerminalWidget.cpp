@@ -8,6 +8,7 @@
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
 #include <QResizeEvent>
@@ -23,6 +24,7 @@ TerminalWidget::TerminalWidget(std::shared_ptr<SessionWorkspacePolicy::PausedFra
     }), m_frameBudget(std::move(frameBudget))
 {
     setFocusPolicy(Qt::StrongFocus);
+    setToolTip(tr("Drag to select text; press Ctrl+Shift+C to copy."));
     setAttribute(Qt::WA_InputMethodEnabled, true);
     setAutoFillBackground(true);
     setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -46,6 +48,7 @@ void TerminalWidget::feedBytes(const QByteArray &bytes)
 {
     if (bytes.isEmpty())
         return;
+    clearSelection();
     const quint64 previousScreenEpoch = m_model.screenEpoch();
     m_parser.feed(bytes);
     if (previousScreenEpoch != m_model.screenEpoch()) {
@@ -58,6 +61,7 @@ void TerminalWidget::feedBytes(const QByteArray &bytes)
 
 void TerminalWidget::finishInput()
 {
+    clearSelection();
     m_parser.finish();
     update();
     emit parserCountersChanged();
@@ -65,6 +69,7 @@ void TerminalWidget::finishInput()
 
 void TerminalWidget::resetSession()
 {
+    clearSelection();
     m_model.reset();
     m_wheelAngleRemainder = 0;
     m_wheelPixelRemainder = 0;
@@ -76,6 +81,7 @@ void TerminalWidget::resetSession()
 
 void TerminalWidget::clearScreen()
 {
+    clearSelection();
     m_model.clear();
     releasePausedFrame();
     update();
@@ -103,6 +109,7 @@ bool TerminalWidget::setAutoScrollEnabled(bool enabled)
             * imageSize.height() * bytesPerPixel;
         if (!m_frameBudget->reserve(this, expectedBytes))
             return false;
+        clearSelection();
         QImage snapshot(imageSize, QImage::Format_ARGB32_Premultiplied);
         if (snapshot.isNull()) {
             m_frameBudget->reserve(this, 0);
@@ -126,6 +133,7 @@ bool TerminalWidget::setAutoScrollEnabled(bool enabled)
         releasePausedFrame();
     }
     m_autoScroll = enabled;
+    clearSelection();
     m_wheelAngleRemainder = 0;
     m_wheelPixelRemainder = 0;
     update();
@@ -211,6 +219,10 @@ void TerminalWidget::paintEvent(QPaintEvent *)
             QColor background = resolveColor(cell.rendition.background, false);
             if (cell.rendition.inverse)
                 std::swap(foreground, background);
+            if (selectionOverlaps(row, column, cell.width)) {
+                foreground = palette().color(QPalette::HighlightedText);
+                background = palette().color(QPalette::Highlight);
+            }
             const int x = m_padding + column * m_cellWidth;
             const int y = m_padding + row * m_cellHeight;
             const int cellWidth = m_cellWidth * (cell.width == 2 ? 2 : 1);
@@ -230,6 +242,95 @@ void TerminalWidget::paintEvent(QPaintEvent *)
         painter.setPen(palette().color(QPalette::Highlight));
         painter.drawRect(QRect(x, y, m_cellWidth - 1, m_cellHeight - 1));
     }
+}
+
+void TerminalWidget::clearSelection()
+{
+    m_selectionAnchor = -1;
+    m_selectionEnd = -1;
+    m_selecting = false;
+    m_hasSelection = false;
+}
+
+int TerminalWidget::cellAtPosition(const QPoint &position) const
+{
+    const int column = qBound(0, (position.x() - m_padding) / m_cellWidth, m_columns - 1);
+    const int row = qBound(0, (position.y() - m_padding) / m_cellHeight, m_rows - 1);
+    return row * m_columns + column;
+}
+
+bool TerminalWidget::selectionOverlaps(int row, int column, int width) const
+{
+    if (!m_hasSelection)
+        return false;
+    const int first = qMin(m_selectionAnchor, m_selectionEnd);
+    const int last = qMax(m_selectionAnchor, m_selectionEnd);
+    const int start = row * m_columns + column;
+    return start <= last && start + qMax(1, width) - 1 >= first;
+}
+
+QString TerminalWidget::selectedText() const
+{
+    if (!m_hasSelection)
+        return {};
+    const int first = qMin(m_selectionAnchor, m_selectionEnd);
+    const int last = qMax(m_selectionAnchor, m_selectionEnd);
+    QString result;
+    for (int row = first / m_columns; row <= last / m_columns; ++row) {
+        if (row != first / m_columns)
+            result += QLatin1Char('\n');
+        int start = row == first / m_columns ? first % m_columns : 0;
+        const int end = row == last / m_columns ? last % m_columns : m_columns - 1;
+        if (start > 0 && m_model.displayCell(start, row).width == 0)
+            --start;
+        for (int column = start; column <= end; ++column) {
+            const TerminalCell cell = m_model.displayCell(column, row);
+            if (cell.width != 0)
+                result += cell.text.isEmpty() ? QStringLiteral(" ") : cell.text;
+        }
+    }
+    return result;
+}
+
+void TerminalWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton || !m_autoScroll) {
+        event->ignore();
+        return;
+    }
+    clearSelection();
+    m_selectionAnchor = m_selectionEnd = cellAtPosition(event->pos());
+    m_selectionPressPosition = event->pos();
+    m_selecting = true;
+    update();
+    event->accept();
+}
+
+void TerminalWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    if (!m_selecting || !(event->buttons() & Qt::LeftButton)) {
+        event->ignore();
+        return;
+    }
+    m_selectionEnd = cellAtPosition(event->pos());
+    if ((event->pos() - m_selectionPressPosition).manhattanLength() >= QApplication::startDragDistance())
+        m_hasSelection = true;
+    update();
+    event->accept();
+}
+
+void TerminalWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton || !m_selecting) {
+        event->ignore();
+        return;
+    }
+    m_selectionEnd = cellAtPosition(event->pos());
+    if ((event->pos() - m_selectionPressPosition).manhattanLength() >= QApplication::startDragDistance())
+        m_hasSelection = true;
+    m_selecting = false;
+    update();
+    event->accept();
 }
 
 void TerminalWidget::wheelEvent(QWheelEvent *event)
@@ -253,6 +354,7 @@ void TerminalWidget::wheelEvent(QWheelEvent *event)
         m_wheelAngleRemainder %= 120;
     }
     if (lines != 0) {
+        clearSelection();
         m_model.scrollHistory(lines);
         update();
     }
@@ -262,6 +364,7 @@ void TerminalWidget::wheelEvent(QWheelEvent *event)
 void TerminalWidget::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
+    clearSelection();
     resizeModelToViewport();
     update();
 }
@@ -297,6 +400,12 @@ void TerminalWidget::sendPasteText(const QString &text)
 void TerminalWidget::keyPressEvent(QKeyEvent *event)
 {
     const Qt::KeyboardModifiers modifiers = event->modifiers();
+    if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && event->key() == Qt::Key_C) {
+        if (m_hasSelection)
+            QApplication::clipboard()->setText(selectedText());
+        event->accept();
+        return;
+    }
     if (modifiers & Qt::KeypadModifier) {
         event->accept();
         return;

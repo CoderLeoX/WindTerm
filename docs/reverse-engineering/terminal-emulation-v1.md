@@ -67,6 +67,7 @@ v1 不执行、不解析语义也不显示任何 OSC/DCS/SOS/PM/APC payload，�
 - `finishInput()` 只结束本次输入流：对未完成 UTF-8 scalar 输出规定的 U+FFFD 并计数，对未完成 parser 状态按前述 EOF 规则计数，然后清空 decoder/parser 暂存；它不清除 cell model。断开后最后画面保持可查看。
 - 每个新连接 generation，以及切换 active transport 后，在该 generation 的第一批 RX 字节进入 parser 前，必须 reset parser 与 model。reset 覆盖 primary/alternate screens、当前与保存游标、rendition、scroll region、各私有模式、tab stops、pending wrap 及 parser/decoder 状态，禁止上一连接状态泄漏。切换后仍按当前 viewport 几何初始化/调整 model。
 - UI 的 Clear Screen 命令仅清除当前 active screen 并将该 screen 的当前游标移到 home；不清除 inactive screen，不改变保存游标、rendition、scroll region、模式、tab stops、parser 或 transport 状态。它不同于 ESC `c` 全复位。
+- 鼠标左键拖动选取当前可见网格，选区含两端 cell、跨行使用换行分隔，宽字符续格不重复复制；Ctrl+Shift+C 将选区写入剪贴板，Ctrl+C 始终发送 0x03。输入数据、滚动、窗口尺寸变化和屏幕切换会清除选区；暂停显示快照时不支持选区。选区限于可见网格，不自动跨视口滚动。
 - **本切片实现事实**：连接开始和 transport 切换时，UI 在新输入前 reset parser/model；断开 `finishInput()` 保留最后屏幕；Clear Screen 只清活动 screen 并 home 活动游标。ESC 序列有 32-byte 上限与 discard 恢复，CSI 有独立 256-byte 与 32-parameter 限额，超限参数立即 discard；组合 Mark 判定使用固定 Unicode 13.0 数据；畸形 SGR 扩展色组不改该颜色，并从首个空/坏字段继续解析独立参数。
 - **未完成验收**：上述契约目前有核心向量覆盖，但尚未通过 GUI/设备/协议互操作或 Windows/macOS 原生运行验收；高层验收计划中其余 cell、屏幕、线程、键盘与 transport 项仍需按平台逐项执行。
 

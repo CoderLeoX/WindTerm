@@ -12,6 +12,7 @@ class QKeyEvent;
 class QPaintEvent;
 class QResizeEvent;
 class QWheelEvent;
+class QMouseEvent;
 
 class TerminalWidget final : public QWidget
 {
@@ -44,6 +45,9 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
 
@@ -53,6 +57,10 @@ private:
     void sendPasteText(const QString &text);
     QColor resolveColor(const TerminalColor &color, bool foreground) const;
     void releasePausedFrame();
+    void clearSelection();
+    int cellAtPosition(const QPoint &position) const;
+    QString selectedText() const;
+    bool selectionOverlaps(int row, int column, int width) const;
 
     TerminalModel m_model;
     TerminalParser m_parser;
@@ -68,4 +76,9 @@ private:
     int m_padding = 8;
     int m_wheelAngleRemainder = 0;
     int m_wheelPixelRemainder = 0;
+    int m_selectionAnchor = -1;
+    int m_selectionEnd = -1;
+    QPoint m_selectionPressPosition;
+    bool m_selecting = false;
+    bool m_hasSelection = false;
 };
