@@ -632,6 +632,10 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
 
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
+    // Without this flag, console process creation can duplicate a redirected
+    // parent's standard handles into the child even though ConPTY is attached.
+    // Leave hStdInput/Output/Error null so the pseudoconsole supplies them.
+    startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
     PROCESS_INFORMATION processInfo{};
     recordWindowsStage(backend, QStringLiteral("create-process:start suspended=1 inheritHandles=0"));

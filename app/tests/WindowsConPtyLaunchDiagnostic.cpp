@@ -334,6 +334,8 @@ struct HandleIdentityResult {
     bool sameAsStdin = false;
     bool comparedStdout = false;
     bool sameAsStdout = false;
+    bool comparedStderr = false;
+    bool sameAsStderr = false;
 };
 
 using CompareObjectHandlesFn = BOOL(WINAPI *)(HANDLE, HANDLE);
@@ -355,7 +357,7 @@ CompareObjectHandlesFn compareObjectHandlesFunction()
 
 HandleIdentityResult compareChildHandleIdentity(HANDLE childProcess, quint64 childHandleValue,
                                                  HANDLE parentStdin, HANDLE parentStdout,
-                                                 CompareObjectHandlesFn compare)
+                                                 HANDLE parentStderr, CompareObjectHandlesFn compare)
 {
     HandleIdentityResult result;
     if (!childProcess || childHandleValue == 0
@@ -381,6 +383,10 @@ HandleIdentityResult compareChildHandleIdentity(HANDLE childProcess, quint64 chi
             result.sameAsStdout = compare(duplicate, parentStdout) != 0;
             result.comparedStdout = true;
         }
+        if (parentStderr && parentStderr != INVALID_HANDLE_VALUE) {
+            result.sameAsStderr = compare(duplicate, parentStderr) != 0;
+            result.comparedStderr = true;
+        }
     }
     CloseHandle(duplicate);
     return result;
@@ -405,6 +411,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     std::thread closeThread;
     QString sideChannelPath;
     bool failed = false;
+    bool childHandleIdentityCheckPassed = false;
+    bool childStartupFlagsCheckPassed = false;
 
     const auto recordFailure = [&](const QString &stage, DWORD error) {
         events->add(QStringLiteral("%1:failed winerr=%2").arg(stage).arg(error));
@@ -449,6 +457,15 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
             QFile::remove(sideChannelPath);
         }
         const ControlWriteStatus writeStatus = controlWriteStatus(sideChannelRecord);
+        childStartupFlagsCheckPassed = writeStatus.present
+            && (writeStatus.fields[StartupFlags] & STARTF_USESTDHANDLES) != 0
+            && writeStatus.fields[StartupStdInHandle] == 0
+            && writeStatus.fields[StartupStdOutHandle] == 0
+            && writeStatus.fields[StartupStdErrHandle] == 0;
+        if (scenario.controlChild) {
+            events->add(QStringLiteral("child-startup-use-std-handles-with-null-handles=%1")
+                .arg(childStartupFlagsCheckPassed ? 1 : 0));
+        }
         const bool inputProbePassed = !scenario.inputProbe || (writeStatus.present
             && writeStatus.fields[InputReadAttempted] == 1
             && writeStatus.fields[InputReadCompleted] == 1
@@ -491,6 +508,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
         return !scenario.controlChild || (markerFound && sideChannelFileRead && writeStatus.present
+            && childStartupFlagsCheckPassed
+            && childHandleIdentityCheckPassed
             && writeStatus.fields[StdOutWriteAttempted] == 1
             && writeStatus.fields[StdOutWriteOk] == 1
             && writeStatus.fields[StdOutWritten] == writeStatus.fields[StdOutExpected]
@@ -601,8 +620,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         .arg(builtNames));
     const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
     const HANDLE parentStdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+    const HANDLE parentStderrHandle = GetStdHandle(STD_ERROR_HANDLE);
     const NativeHandleProbe parentStdin = probeHandle(parentStdinHandle);
     const NativeHandleProbe parentStdout = probeHandle(parentStdoutHandle);
+    const NativeHandleProbe parentStderr = probeHandle(parentStderrHandle);
     events->add(QStringLiteral("parent-stdin-handle=%1 null=%2 invalid=%3 file-type=%4 file-type-error=%5")
         .arg(parentStdin.value)
         .arg(parentStdin.isNull ? 1 : 0)
@@ -618,13 +639,24 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         .arg(parentStdout.fileTypeError)
         .arg(parentStdout.consoleModeOk ? 1 : 0)
         .arg(parentStdout.consoleModeError));
+    events->add(QStringLiteral("parent-stderr-handle=%1 null=%2 invalid=%3 file-type=%4 file-type-error=%5")
+        .arg(parentStderr.value)
+        .arg(parentStderr.isNull ? 1 : 0)
+        .arg(parentStderr.isInvalid ? 1 : 0)
+        .arg(parentStderr.fileType)
+        .arg(parentStderr.fileTypeError));
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
+    // Keep the standard handles null but explicitly prevent console startup
+    // from copying redirected parent std handles into this ConPTY child.
+    startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
     PROCESS_INFORMATION processInfo{};
     std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
     mutableCommand.push_back(L'\0');
-    events->add(QStringLiteral("CreateProcessW:start suspended=1 inheritHandles=0"));
+    events->add(QStringLiteral("CreateProcessW:start suspended=1 inheritHandles=0 "
+                              "startup-dwFlags=%1 std-handles=null")
+        .arg(startup.StartupInfo.dwFlags));
     const BOOL processCreated = CreateProcessW(scenario.executable.toStdWString().c_str(),
         mutableCommand.data(), nullptr, nullptr, FALSE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
@@ -728,6 +760,15 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                 - statusWaitStarted).count()));
         if (childAliveForComparison) {
             const CompareObjectHandlesFn compare = compareObjectHandlesFunction();
+            const bool parentStdinComparable = parentStdinHandle
+                && parentStdinHandle != INVALID_HANDLE_VALUE;
+            const bool parentStdoutComparable = parentStdoutHandle
+                && parentStdoutHandle != INVALID_HANDLE_VALUE;
+            const bool parentStderrComparable = parentStderrHandle
+                && parentStderrHandle != INVALID_HANDLE_VALUE;
+            bool comparisonsComplete = compare != nullptr
+                && (parentStdinComparable || parentStdoutComparable || parentStderrComparable);
+            bool aliasesParentHandle = false;
             events->add(QStringLiteral("CompareObjectHandles-available=%1")
                 .arg(compare ? 1 : 0));
             const std::array<std::pair<const char *, size_t>, 3> childHandles{{
@@ -736,18 +777,37 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
             for (const auto &entry : childHandles) {
                 const HandleIdentityResult identity = compareChildHandleIdentity(
                     process, aliveStatus.fields[entry.second], parentStdinHandle,
-                    parentStdoutHandle, compare);
+                    parentStdoutHandle, parentStderrHandle, compare);
+                comparisonsComplete = comparisonsComplete && identity.duplicateOk
+                    && (!parentStdinComparable || identity.comparedStdin)
+                    && (!parentStdoutComparable || identity.comparedStdout)
+                    && (!parentStderrComparable || identity.comparedStderr);
+                aliasesParentHandle = aliasesParentHandle || identity.sameAsStdin
+                    || identity.sameAsStdout || identity.sameAsStderr;
                 events->add(QStringLiteral("handle-identity child=%1 duplicate-ok=%2 duplicate-error=%3 "
                                            "compared-parent-stdin=%4 same-as-parent-stdin=%5 "
-                                           "compared-parent-stdout=%6 same-as-parent-stdout=%7")
+                                           "compared-parent-stdout=%6 same-as-parent-stdout=%7 "
+                                           "compared-parent-stderr=%8 same-as-parent-stderr=%9")
                     .arg(QString::fromLatin1(entry.first))
                     .arg(identity.duplicateOk ? 1 : 0)
                     .arg(identity.duplicateError)
                     .arg(identity.comparedStdin ? 1 : 0)
                     .arg(identity.sameAsStdin ? 1 : 0)
                     .arg(identity.comparedStdout ? 1 : 0)
-                    .arg(identity.sameAsStdout ? 1 : 0));
+                    .arg(identity.sameAsStdout ? 1 : 0)
+                    .arg(identity.comparedStderr ? 1 : 0)
+                    .arg(identity.sameAsStderr ? 1 : 0));
             }
+            childHandleIdentityCheckPassed = comparisonsComplete && !aliasesParentHandle;
+            events->add(QStringLiteral("CONTROL-%1:child-std-handles-%2")
+                .arg(childHandleIdentityCheckPassed ? QStringLiteral("PASS")
+                                                    : QStringLiteral("FAIL"))
+                .arg(aliasesParentHandle ? QStringLiteral("alias-parent-standard-handle")
+                                         : (comparisonsComplete
+                                             ? QStringLiteral("distinct-from-parent-standard-handles")
+                                             : QStringLiteral("identity-comparison-incomplete"))));
+            if (!childHandleIdentityCheckPassed)
+                failed = true;
         } else {
             events->add(QStringLiteral("handle-identity:skipped reason=child-not-confirmed-alive-with-status"));
         }

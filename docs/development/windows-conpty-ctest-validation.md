@@ -60,11 +60,33 @@ before prompt with zero input. These results establish different observed
 stdout and console-buffer paths, but not the identity of the pipe or the cause
 of shell exit.
 
-The run #18 isolated candidate adds live child-handle duplication and
-`CompareObjectHandles` checks against parent stdin/stdout, plus a separate
-bounded fixed-byte stdin probe through the ConPTY input pipe. It has not yet
-been compiled or run on Windows; input routing and object identity remain
-unverified.
+Run #18 on Windows compiled both test executables and passed 7/9 CTest; the
+diagnostic and production ConPTY integration tests failed. In the diagnostic,
+the control child's stdin/stdout/stderr handles were object-identical to the
+parent runner's stdin/stdout handles. Its fixed stdout token was absent from
+the ConPTY capture while the `CONOUT$` token was present. The bounded input
+write succeeded for 23/23 bytes, but the child stdin read returned zero bytes
+with error 109. Production pwsh/cmd startup still failed its prompt checks.
+Both production and diagnostic `STARTUPINFOEX.StartupInfo.dwFlags` were zero.
+This strongly supports a standard-handle setup problem; the cause still needs
+confirmation by a native rerun.
+
+The next isolated candidate sets `STARTF_USESTDHANDLES` in both production and
+diagnostic `STARTUPINFOEX`, leaving `hStdInput`, `hStdOutput`, and `hStdError`
+null. Control assertions now require the flag and null startup handles, require
+successful object-identity comparisons against all valid parent standard
+handles, and fail if any child standard handle aliases one of them. Existing
+fixed stdout/`CONOUT$` marker and stdin-token checks remain required. This
+candidate has not yet been compiled or run on Windows; Linux CTest does not
+compile or execute the Windows-only code.
+
+The hypothesis is supported by the redirected-parent behavior discussed in
+[Microsoft Terminal issue #11276](https://github.com/microsoft/terminal/issues/11276)
+and by the current [ConptyConnection startup code](https://github.com/microsoft/terminal/blob/main/src/cascadia/TerminalConnection/ConptyConnection.cpp),
+which sets `STARTF_USESTDHANDLES`. The [official ConPTY walkthrough](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)
+documents the pseudoconsole process-creation path. These references support
+the experiment; only the pending native rerun can establish that it resolves
+this application's observed failures.
 
 ## Target and coverage
 
@@ -156,12 +178,13 @@ waits for setup, logging, and cleanup. The Windows workflow prints the same
 180-second diagnostic timeout; the job-level 120-minute timeout is unchanged.
 
 The Windows workflow registers nine CTest tests when the SDK ConPTY compile
-check is available. Run #17 is partial native evidence: Windows compilation
-succeeded, seven tests passed, and both ConPTY tests failed. The run #18
-isolated candidate adds object-identity and bounded stdin probes; it has not
-been compiled or run on Windows. Linux CTest only validates the platform-
-independent targets and does not compile or execute this Windows-only probe.
-Linux cannot provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
+check is available. Run #18 is partial native evidence: Windows compilation
+succeeded, seven tests passed, and both ConPTY tests failed. The current
+isolated candidate adds explicit null standard handles with
+`STARTF_USESTDHANDLES` and parent-handle non-alias assertions; it has not been
+compiled or run on Windows. Linux CTest only validates platform-independent
+targets and does not compile or execute this Windows-only probe. Linux cannot
+provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 
