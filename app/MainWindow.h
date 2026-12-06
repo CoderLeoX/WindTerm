@@ -39,6 +39,7 @@ protected:
 private:
     void refreshPorts();
     void connectOrDisconnect();
+    void sendSerialHexPayload();
     void togglePayloadLog(bool enabled);
     void updateCounters();
     void updateConnectionSummary();
@@ -79,6 +80,9 @@ private:
     QComboBox *m_localShell = nullptr;
     QLineEdit *m_localWorkingDirectory = nullptr;
     QLineEdit *m_host = nullptr;
+    QLineEdit *m_serialHexInput = nullptr;
+    QPushButton *m_serialHexSend = nullptr;
+    QWidget *m_serialHexControls = nullptr;
     QSpinBox *m_tcpPort = nullptr;
     QLineEdit *m_sshUsername = nullptr;
     QComboBox *m_sshAuthMode = nullptr;

@@ -1,4 +1,5 @@
 #include "../ByteSession.h"
+#include "../SerialHexPayload.h"
 #include "../SerialSession.h"
 
 #include <QCoreApplication>
@@ -212,6 +213,21 @@ void testInvalidDeviceThenConnect()
     expect(session.ioWorkerAffinityValid(), "serial I/O worker owns its QSerialPort thread");
     if (!session.isConnected())
         return;
+
+    QByteArray parsedHex;
+    QString hexError;
+    qsizetype queuedHexBytes = 0;
+    expect(SerialHexPayload::parse(QStringLiteral("00 ff 80 41"), &parsedHex, &hexError)
+               && parsedHex == QByteArray::fromHex("00ff8041"),
+           "the UI hex payload grammar produces the intended bytes");
+    expect(SerialHexPayload::send(&session, QStringLiteral("00 ff 80 41"),
+                                  &queuedHexBytes, &hexError)
+               && queuedHexBytes == 4,
+           "the production hex-send path queues exactly four bytes");
+    QByteArray hexPeerBytes;
+    expect(readExactly(pair.master, 4, hexPeerBytes, 5000)
+               && hexPeerBytes == QByteArray::fromHex("00ff8041"),
+           "the PTY peer receives the exact binary hex payload without an added newline");
 
     exchange(session, pair.master, 11, "first serial generation");
     session.disconnectPort();
