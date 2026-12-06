@@ -1,4 +1,5 @@
 #include "../SessionWorkspacePolicy.h"
+#include "../EnvironmentVariableNames.h"
 
 #include <QCoreApplication>
 #include <iostream>
@@ -133,6 +134,15 @@ void testCloseRaces()
     expect(SessionWorkspacePolicy::mayRetire(true, 0),
            "tab retires only after all workers stop");
 }
+
+void testEnvironmentVariablePrefixOrdering()
+{
+    const QStringList sorted = sortedEnvironmentVariableNames({
+        QStringLiteral("ProgramFiles(x86)"), QStringLiteral("ProgramFiles")});
+    expect(sorted == QStringList{QStringLiteral("ProgramFiles"),
+                                 QStringLiteral("ProgramFiles(x86)")},
+           "environment names sort by key before a parenthesized prefix extension");
+}
 }
 
 int main(int argc, char **argv)
@@ -144,5 +154,6 @@ int main(int argc, char **argv)
     testPausedFrameBudget();
     testProfileRetentionAndResponseOwnership();
     testCloseRaces();
+    testEnvironmentVariablePrefixOrdering();
     return failures == 0 ? 0 : 1;
 }

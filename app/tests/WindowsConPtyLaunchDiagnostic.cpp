@@ -3,11 +3,14 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMap>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QTemporaryFile>
 #include <QTemporaryDir>
+
+#include "../EnvironmentVariableNames.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -81,53 +85,223 @@ std::wstring quoteArgument(const std::wstring &value)
     return result;
 }
 
-std::wstring makeCommandLine(const QString &executable, const QStringList &arguments,
-                             bool cmdSwitchesUnquoted)
+std::wstring makeCommandLine(const QString &executable, const QStringList &arguments)
 {
+    // Mirror LocalShellWorker's quoteWindowsArgument() for the product argv.
     std::wstring result = quoteArgument(executable.toStdWString());
     for (const QString &argument : arguments) {
         result.push_back(L' ');
-        const bool isCmdSwitch = argument == QStringLiteral("/D")
-            || argument == QStringLiteral("/K");
-        if (cmdSwitchesUnquoted && isCmdSwitch)
-            result += argument.toStdWString();
-        else
-            result += quoteArgument(argument.toStdWString());
+        result += quoteArgument(argument.toStdWString());
     }
     return result;
 }
 
-QString environmentNames(const QStringList &names)
+enum class ScenarioEnvironmentMode {
+    ProductionQProcessBlock,
+    InheritParent,
+    ExplicitParentSnapshot
+};
+
+struct EnvironmentSnapshot {
+    std::vector<wchar_t> block;
+    QStringList names;
+    QMap<QString, QString> variables;
+    bool valid = false;
+    QString error;
+};
+
+EnvironmentSnapshot captureParentEnvironment()
 {
-    QStringList sorted = names;
-    std::sort(sorted.begin(), sorted.end(), [](const QString &a, const QString &b) {
-        return QString::compare(a, b, Qt::CaseInsensitive) < 0;
-    });
-    return sorted.join(QLatin1Char(','));
+    EnvironmentSnapshot snapshot;
+    LPWCH raw = GetEnvironmentStringsW();
+    if (!raw) {
+        snapshot.error = QStringLiteral("GetEnvironmentStringsW failed (%1)").arg(GetLastError());
+        return snapshot;
+    }
+
+    size_t totalCharacters = 0;
+    const wchar_t *entry = raw;
+    while (*entry != L'\0') {
+        const size_t length = std::wcslen(entry);
+        if (length + 2 > 32767 || totalCharacters > 32767 - (length + 2)) {
+            snapshot.error = QStringLiteral("Parent environment block exceeds CreateProcessW limit");
+            break;
+        }
+        const QString line = QString::fromWCharArray(entry, static_cast<int>(length));
+        const int equals = line.startsWith(QLatin1Char('='))
+            ? line.indexOf(QLatin1Char('='), 1) : line.indexOf(QLatin1Char('='));
+        if (equals <= 0) {
+            snapshot.error = QStringLiteral("Parent environment contains a malformed entry");
+            break;
+        }
+        const QString name = line.left(equals);
+        const QString normalizedName = name.toUpper();
+        if (snapshot.variables.contains(normalizedName)) {
+            snapshot.error = QStringLiteral("Parent environment contains duplicate variable names");
+            break;
+        }
+        snapshot.names.append(name);
+        snapshot.variables.insert(normalizedName, line.mid(equals + 1));
+        snapshot.block.insert(snapshot.block.end(), entry, entry + length);
+        snapshot.block.push_back(L'\0');
+        totalCharacters += length + 1;
+        entry += length + 1;
+    }
+    FreeEnvironmentStringsW(raw);
+
+    if (!snapshot.error.isEmpty())
+        return snapshot;
+    if (snapshot.block.empty())
+        snapshot.block.push_back(L'\0');
+    snapshot.block.push_back(L'\0');
+
+    snapshot.valid = true;
+    return snapshot;
 }
 
-std::vector<wchar_t> makeApplicationEnvironmentBlock(QString *nameSummary)
+bool environmentSnapshotsEqual(const EnvironmentSnapshot &left,
+                               const EnvironmentSnapshot &right)
 {
+    return left.valid && right.valid && left.names.size() == right.names.size()
+        && left.variables == right.variables;
+}
+
+bool criticalEnvironmentValuesEqual(const EnvironmentSnapshot &left,
+                                    const EnvironmentSnapshot &right)
+{
+    static const QStringList criticalNames{
+        QStringLiteral("COMSPEC"), QStringLiteral("SYSTEMROOT"), QStringLiteral("WINDIR"),
+        QStringLiteral("PATH"), QStringLiteral("TEMP"), QStringLiteral("TMP"),
+        QStringLiteral("USERPROFILE"), QStringLiteral("PROMPT"),
+        QStringLiteral("WT_CONPTY_DIAGNOSTIC_CANARY")
+    };
+    for (const QString &name : criticalNames) {
+        const QString normalizedName = name.toUpper();
+        const bool leftPresent = left.variables.contains(normalizedName);
+        const bool rightPresent = right.variables.contains(normalizedName);
+        if (leftPresent != rightPresent)
+            return false;
+        if (leftPresent && left.variables.value(normalizedName) != right.variables.value(normalizedName))
+            return false;
+    }
+    return true;
+}
+
+QString criticalEnvironmentNames()
+{
+    return QStringLiteral("COMSPEC,SYSTEMROOT,WINDIR,PATH,TEMP,TMP,USERPROFILE,PROMPT,"
+                          "WT_CONPTY_DIAGNOSTIC_CANARY");
+}
+
+class ScopedDiagnosticEnvironment {
+public:
+    ScopedDiagnosticEnvironment()
+    {
+        m_valid = overrideVariable(L"TERM", L"dumb")
+            && overrideVariable(L"WT_CONPTY_DIAGNOSTIC_CANARY", L"WT_CMD_PERSISTENCE_CANARY");
+    }
+
+    ~ScopedDiagnosticEnvironment()
+    {
+        restore();
+    }
+
+    bool isValid() const { return m_valid; }
+
+    bool restore()
+    {
+        if (m_restored)
+            return m_restoreOk;
+        for (auto it = m_saved.rbegin(); it != m_saved.rend(); ++it) {
+            if (!SetEnvironmentVariableW(it->name.c_str(),
+                                         it->wasSet ? it->value.c_str() : nullptr))
+                m_restoreOk = false;
+        }
+        m_restored = true;
+        return m_restoreOk;
+    }
+
+private:
+    struct SavedValue {
+        std::wstring name;
+        bool wasSet = false;
+        std::wstring value;
+    };
+
+    bool overrideVariable(const wchar_t *name, const wchar_t *value)
+    {
+        SavedValue saved;
+        saved.name = name;
+        SetLastError(ERROR_SUCCESS);
+        const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+        const DWORD readError = GetLastError();
+        if (required == 0) {
+            if (readError == ERROR_ENVVAR_NOT_FOUND) {
+                saved.wasSet = false;
+            } else if (readError == ERROR_SUCCESS) {
+                saved.wasSet = true;
+            } else {
+                return false;
+            }
+        } else {
+            std::vector<wchar_t> previous(required);
+            const DWORD copied = GetEnvironmentVariableW(name, previous.data(), required);
+            if (copied >= required)
+                return false;
+            saved.wasSet = true;
+            saved.value.assign(previous.data(), copied);
+        }
+        m_saved.push_back(std::move(saved));
+        return SetEnvironmentVariableW(name, value) != 0;
+    }
+
+    std::vector<SavedValue> m_saved;
+    bool m_valid = false;
+    bool m_restored = false;
+    bool m_restoreOk = true;
+};
+
+EnvironmentSnapshot makeProductionQProcessEnvironmentSnapshot()
+{
+    EnvironmentSnapshot snapshot;
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("TERM"), QStringLiteral("dumb"));
     environment.insert(QStringLiteral("WT_CONPTY_DIAGNOSTIC_CANARY"),
                        QStringLiteral("WT_CMD_PERSISTENCE_CANARY"));
     QStringList lines;
-    QStringList names = environment.keys();
+    QStringList names = sortedEnvironmentVariableNames(environment.keys());
     for (const QString &key : names)
         lines.append(key + QLatin1Char('=') + environment.value(key));
-    std::sort(lines.begin(), lines.end(), [](const QString &a, const QString &b) {
-        return QString::compare(a, b, Qt::CaseInsensitive) < 0;
-    });
-    std::vector<wchar_t> block;
+    size_t totalCharacters = 0;
     for (const QString &line : lines) {
+        const int equals = line.startsWith(QLatin1Char('='))
+            ? line.indexOf(QLatin1Char('='), 1) : line.indexOf(QLatin1Char('='));
+        if (equals <= 0) {
+            snapshot.error = QStringLiteral("QProcessEnvironment produced a malformed entry");
+            return snapshot;
+        }
+        const QString name = line.left(equals);
+        const QString normalizedName = name.toUpper();
+        if (snapshot.variables.contains(normalizedName)) {
+            snapshot.error = QStringLiteral("QProcessEnvironment produced duplicate variable names");
+            return snapshot;
+        }
+        snapshot.names.append(name);
+        snapshot.variables.insert(normalizedName, line.mid(equals + 1));
         const std::wstring wide = line.toStdWString();
-        block.insert(block.end(), wide.begin(), wide.end());
-        block.push_back(L'\0');
+        if (wide.size() + 2 > 32767 || totalCharacters > 32767 - (wide.size() + 2)) {
+            snapshot.error = QStringLiteral("QProcessEnvironment block exceeds CreateProcessW limit");
+            return snapshot;
+        }
+        snapshot.block.insert(snapshot.block.end(), wide.begin(), wide.end());
+        snapshot.block.push_back(L'\0');
+        totalCharacters += wide.size() + 1;
     }
-    block.push_back(L'\0');
-    *nameSummary = environmentNames(names);
-    return block;
+    if (snapshot.block.empty())
+        snapshot.block.push_back(L'\0');
+    snapshot.block.push_back(L'\0');
+    snapshot.valid = true;
+    return snapshot;
 }
 
 QString registryAutoRunPresence(HKEY hive, const wchar_t *hiveName)
@@ -207,7 +381,8 @@ struct Scenario {
     bool inputProbe = false;
     bool cmdInputCanary = false;
     bool cmdCanaryMustPass = true;
-    bool cmdSwitchesUnquoted = false;
+    ScenarioEnvironmentMode environmentMode = ScenarioEnvironmentMode::ProductionQProcessBlock;
+    bool requireProductionEnvironmentEquality = false;
 };
 
 enum ControlStatusField : size_t {
@@ -403,7 +578,8 @@ HandleIdentityResult compareChildHandleIdentity(HANDLE childProcess, quint64 chi
     return result;
 }
 
-bool runScenario(const Scenario &scenario, const QString &workingDirectory)
+bool runScenario(const Scenario &scenario, const QString &workingDirectory,
+                const EnvironmentSnapshot &parentEnvironment)
 {
     auto events = std::make_shared<EventLog>();
     auto capture = std::make_shared<Capture>();
@@ -640,25 +816,66 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         if (scenario.inputProbe)
             arguments << QStringLiteral("--diagnostic-input-probe");
     }
-    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments,
-                                                      scenario.cmdSwitchesUnquoted);
+    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
     events->add(QStringLiteral("executable=%1")
         .arg(QDir::toNativeSeparators(scenario.executable)));
     events->add(QStringLiteral("arguments=%1")
         .arg(arguments.join(QLatin1Char(' '))));
     events->add(QStringLiteral("command-line=%1").arg(wideString(commandLine)));
     if (scenario.cmdInputCanary)
-        events->add(QStringLiteral("cmd-switch-quoting=%1 canary-assertion=%2")
-            .arg(scenario.cmdSwitchesUnquoted ? QStringLiteral("cmd-compatible-unquoted")
-                                             : QStringLiteral("current-quoted"))
+        events->add(QStringLiteral("cmd-switch-serialization=product-quoted canary-assertion=%1")
             .arg(scenario.cmdCanaryMustPass ? QStringLiteral("required")
                                            : QStringLiteral("observational")));
     events->add(QStringLiteral("cwd=%1").arg(QDir::toNativeSeparators(workingDirectory)));
 
-    QString builtNames;
-    std::vector<wchar_t> environmentBlock = makeApplicationEnvironmentBlock(&builtNames);
-    events->add(QStringLiteral("environment-mode=app-compatible-built-block variable-names=%1")
-        .arg(builtNames));
+    EnvironmentSnapshot productionEnvironment;
+    const wchar_t *environmentPointer = nullptr;
+    const EnvironmentSnapshot currentParentEnvironment = captureParentEnvironment();
+    const bool parentSnapshotEqual = environmentSnapshotsEqual(parentEnvironment,
+                                                               currentParentEnvironment);
+    const bool criticalEqual = criticalEnvironmentValuesEqual(parentEnvironment,
+                                                               currentParentEnvironment);
+    productionEnvironment = makeProductionQProcessEnvironmentSnapshot();
+    const bool productionMapEqual = environmentSnapshotsEqual(currentParentEnvironment,
+                                                              productionEnvironment);
+    const bool requiresProductionBlock = scenario.environmentMode
+        == ScenarioEnvironmentMode::ProductionQProcessBlock;
+    const bool requireProductionEnvironmentEquality = requiresProductionBlock
+        || scenario.requireProductionEnvironmentEquality;
+    const bool environmentCheckPassed = parentSnapshotEqual && criticalEqual
+        && (!requireProductionEnvironmentEquality || productionMapEqual);
+    const QString modeName = scenario.environmentMode == ScenarioEnvironmentMode::InheritParent
+        ? QStringLiteral("inherit")
+        : scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot
+            ? QStringLiteral("explicit-parent-snapshot")
+            : QStringLiteral("production-qprocessenvironment-block");
+    const QString lpEnvironmentMode = scenario.environmentMode == ScenarioEnvironmentMode::InheritParent
+        ? QStringLiteral("nullptr")
+        : scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot
+            ? QStringLiteral("parent-snapshot-block") : QStringLiteral("qprocess-block");
+    events->add(QStringLiteral("environment-ab mode=%1 lpEnvironment=%2 "
+                               "reference-variable-count=%3 current-variable-count=%4 "
+                               "parent-map-equal=%5 critical-variable-names=%6 "
+                               "critical-values-equal=%7 production-map-equal=%8")
+        .arg(modeName, lpEnvironmentMode)
+        .arg(parentEnvironment.names.size())
+        .arg(currentParentEnvironment.names.size())
+        .arg(parentSnapshotEqual ? 1 : 0)
+        .arg(criticalEnvironmentNames())
+        .arg(criticalEqual ? 1 : 0)
+        .arg(productionMapEqual ? 1 : 0));
+    if (!environmentCheckPassed) {
+        recordFailure(QStringLiteral("environment-equivalence-check"), ERROR_INVALID_DATA);
+        cleanupBeforePumps();
+        printResult();
+        return false;
+    }
+    if (scenario.environmentMode == ScenarioEnvironmentMode::InheritParent)
+        environmentPointer = nullptr;
+    else if (scenario.environmentMode == ScenarioEnvironmentMode::ExplicitParentSnapshot)
+        environmentPointer = parentEnvironment.block.data();
+    else
+        environmentPointer = productionEnvironment.block.data();
     const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
     const HANDLE parentStdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
     const HANDLE parentStderrHandle = GetStdHandle(STD_ERROR_HANDLE);
@@ -711,7 +928,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     const BOOL processCreated = CreateProcessW(scenario.executable.toStdWString().c_str(),
         mutableCommand.data(), nullptr, nullptr, FALSE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
-        environmentBlock.data(),
+        environmentPointer,
         workingDirectory.toStdWString().c_str(), &startup.StartupInfo, &processInfo);
     DeleteProcThreadAttributeList(attributes);
     attributes = nullptr;
@@ -1164,6 +1381,17 @@ int main(int argc, char **argv)
         return 1;
     }
     const QString diagnosticCwd = temp.path();
+    ScopedDiagnosticEnvironment diagnosticEnvironment;
+    if (!diagnosticEnvironment.isValid()) {
+        std::cerr << "FAIL: could not prepare fixed diagnostic-only environment values\n";
+        return 1;
+    }
+    const EnvironmentSnapshot parentEnvironment = captureParentEnvironment();
+    if (!parentEnvironment.valid) {
+        std::cerr << "FAIL: could not snapshot parent environment: "
+                  << parentEnvironment.error.toUtf8().constData() << '\n';
+        return 1;
+    }
     std::vector<Scenario> scenarios;
     scenarios.push_back({QStringLiteral("control-child/no-job"), self, {}, true, false, 800});
     scenarios.push_back({QStringLiteral("control-child/job"), self, {}, true, true, 800});
@@ -1177,17 +1405,24 @@ int main(int argc, char **argv)
         std::cout << "SKIP: pwsh.exe not installed; PowerShell scenarios unavailable\n";
     }
     if (!cmd.isEmpty()) {
-        scenarios.push_back({QStringLiteral("cmd/current/job/built-env"), cmd, {}, false, true, 1400});
-        scenarios.push_back({QStringLiteral("cmd/keep-open/quoted-switch/job/built-env"), cmd,
-                             {QStringLiteral("/K")}, false, true, 1400, false, true, false, false});
-        scenarios.push_back({QStringLiteral("cmd/keep-open/unquoted-switch/job/built-env"), cmd,
-                             {QStringLiteral("/K")}, false, true, 1400, false, true, true, true});
-        scenarios.push_back({QStringLiteral("cmd/disable-autorun-keep-open/quoted-switch/job/built-env"), cmd,
+        scenarios.push_back({QStringLiteral("cmd/no-args/job/production-qprocess-block"), cmd, {}, false, true, 1400});
+        Scenario inheritedEnvironment{QStringLiteral("cmd/environment-ab/inherit/quoted-product-keep-open/job"),
+            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true, true};
+        inheritedEnvironment.environmentMode = ScenarioEnvironmentMode::InheritParent;
+        inheritedEnvironment.requireProductionEnvironmentEquality = true;
+        scenarios.push_back(inheritedEnvironment);
+        Scenario explicitEnvironment{QStringLiteral("cmd/environment-ab/explicit-parent-snapshot/quoted-product-keep-open/job"),
+            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true, true};
+        explicitEnvironment.environmentMode = ScenarioEnvironmentMode::ExplicitParentSnapshot;
+        explicitEnvironment.requireProductionEnvironmentEquality = true;
+        scenarios.push_back(explicitEnvironment);
+        Scenario productionBlock{QStringLiteral("cmd/environment-ab/production-qprocess-block/quoted-product-keep-open/job"),
+            cmd, {QStringLiteral("/K")}, false, true, 1400, false, true, true};
+        productionBlock.environmentMode = ScenarioEnvironmentMode::ProductionQProcessBlock;
+        scenarios.push_back(productionBlock);
+        scenarios.push_back({QStringLiteral("cmd/disable-autorun/quoted-product-switch/job/qprocess-block"), cmd,
                              {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400,
-                             false, true, false, false});
-        scenarios.push_back({QStringLiteral("cmd/disable-autorun-keep-open/unquoted-switch/job/built-env"), cmd,
-                             {QStringLiteral("/D"), QStringLiteral("/K")}, false, true, 1400,
-                             false, true, true, true});
+                             false, true, false});
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;
@@ -1196,11 +1431,15 @@ int main(int argc, char **argv)
     bool allControlsPassed = true;
     bool allHarnessRunsPassed = true;
     for (const Scenario &scenario : scenarios) {
-        const bool passed = runScenario(scenario, diagnosticCwd);
+        const bool passed = runScenario(scenario, diagnosticCwd, parentEnvironment);
         if (!passed)
             allHarnessRunsPassed = false;
         if (scenario.controlChild && !passed)
             allControlsPassed = false;
+    }
+    if (!diagnosticEnvironment.restore()) {
+        std::cerr << "FAIL: could not restore diagnostic-only environment overrides\n";
+        allHarnessRunsPassed = false;
     }
     if (!allHarnessRunsPassed) {
         std::cerr << "FAIL: one or more ConPTY diagnostic scenarios failed to create, drain, or close cleanly\n";

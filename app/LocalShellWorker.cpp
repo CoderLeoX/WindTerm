@@ -1,4 +1,5 @@
 #include "LocalShellWorker.h"
+#include "EnvironmentVariableNames.h"
 #include "NativeHandleTransfer.h"
 
 #include <QDir>
@@ -617,12 +618,9 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("TERM"), QStringLiteral("dumb"));
     QStringList environmentLines;
-    for (const QString &key : environment.keys())
+    const QStringList environmentKeys = sortedEnvironmentVariableNames(environment.keys());
+    for (const QString &key : environmentKeys)
         environmentLines.append(key + QLatin1Char('=') + environment.value(key));
-    std::sort(environmentLines.begin(), environmentLines.end(),
-              [](const QString &lhs, const QString &rhs) {
-        return QString::compare(lhs, rhs, Qt::CaseInsensitive) < 0;
-    });
     std::vector<wchar_t> environmentBlock;
     for (const QString &entry : environmentLines) {
         const std::wstring wideEntry = entry.toStdWString();
