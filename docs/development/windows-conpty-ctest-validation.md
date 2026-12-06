@@ -46,6 +46,26 @@ appeared in the outer CTest log but not in the harness's 109-byte
 before a prompt, with no input submitted. These observations do not identify
 the pipe or root cause; both remain unknown.
 
+Run #17 (`936a079`) also compiled successfully on Windows and passed 7/9
+CTest; the diagnostic and shell integration tests failed. All six diagnostic
+scenarios completed. In both control-child cases the `GetStartupInfoW` flags
+and `hStdInput`/`hStdOutput`/`hStdError` values were zero, while
+`GetStdHandle` returned 8/12/16 for stdin/stdout/stderr. All three reported
+`GetFileType=3` and `GetConsoleMode` error 6. The two stdout markers were
+visible in the outer CTest log but absent from `outputRead`; both `CONOUT$`
+markers were captured by `outputRead`. `CONOUT$` opened as file type 2, accepted
+`GetConsoleMode`, and wrote 24/24 bytes. The parent harness stdout was also a
+pipe with `GetConsoleMode` error 6. The production pwsh/cmd shells still exited
+before prompt with zero input. These results establish different observed
+stdout and console-buffer paths, but not the identity of the pipe or the cause
+of shell exit.
+
+The run #18 isolated candidate adds live child-handle duplication and
+`CompareObjectHandles` checks against parent stdin/stdout, plus a separate
+bounded fixed-byte stdin probe through the ConPTY input pipe. It has not yet
+been compiled or run on Windows; input routing and object identity remain
+unverified.
+
 ## Target and coverage
 
 Windows CMake now registers nine tests when the SDK ConPTY compile check is
@@ -106,25 +126,42 @@ standard handles, plus `CONOUT$` open result/error and the same handle probes.
 It also records attempted/success/written/expected/error fields for the
 stdout and `CONOUT$` marker writes. Parent stdout handle/type/error is logged
 as numeric diagnostics. No arbitrary shell output or environment values are
-written. The run #17 candidate has not yet been compiled or run on Windows;
-the probe's findings are pending. This distinguishes marker presence in the
-captured stream from handle metadata and write results without asserting a
-handle-routing cause. Event sequence numbers
+written. Run #17 observed stdout markers only in the outer CTest log and
+`CONOUT$` markers in the ConPTY capture; run #18 adds identity and stdin probes
+to distinguish their routes. Neither candidate claims a specific pipe
+identity or shell-exit cause. Event sequence numbers
 and elapsed milliseconds are assigned under one shared lock;
 `ClosePseudoConsole` start/return, child exit and output EOF therefore have an
-auditable total order. Shell outcomes are observations, not pass/fail fixes;
-only failure of the waiting-child control or a harness API operation fails
-this diagnostic target. The environment comparison between the constructed
-block and `lpEnvironment == nullptr` remains a later experiment.
-The diagnostic target also has a 120-second CTest timeout; its budget is
-separate from the 120-second integration-test timeout.
+auditable total order. Shell outcomes are observations, not pass/fail fixes.
+Each control scenario fails unless its waiting child survives, the fixed stdout
+and `CONOUT$` markers are both found in the harness capture, and the status
+record confirms both writes completed with the expected byte counts. The
+stdin-probe control additionally fails unless the child completes its bounded
+read and the fixed input token matches. Harness/API failures also fail the
+scenario. The environment comparison between the constructed block and
+`lpEnvironment == nullptr` remains a later experiment.
+The diagnostic target has a 180-second CTest timeout; the integration test
+retains its separate 120-second timeout. A conservative serial worst-case
+budget for the seven diagnostic scenarios is:
+
+| Scenarios | Per-scenario bounded waits | Subtotal |
+| --- | --- | ---: |
+| Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
+| One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
+| Four shell variants | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 77.6s |
+| **Total bounded waits** |  | **139.7s** |
+
+The 180-second target timeout leaves about 40 seconds beyond those per-scenario
+waits for setup, logging, and cleanup. The Windows workflow prints the same
+180-second diagnostic timeout; the job-level 120-minute timeout is unchanged.
 
 The Windows workflow registers nine CTest tests when the SDK ConPTY compile
-check is available. Run #16 is partial native evidence: Windows compilation
-succeeded, seven tests passed, and both ConPTY tests failed. The run #17
-isolated candidate adds startup/standard-handle metadata and a `CONOUT$` marker
-probe; it has not been compiled or run on Windows. Linux cannot provide
-MSVC/Windows SDK compilation or ConPTY runtime evidence.
+check is available. Run #17 is partial native evidence: Windows compilation
+succeeded, seven tests passed, and both ConPTY tests failed. The run #18
+isolated candidate adds object-identity and bounded stdin probes; it has not
+been compiled or run on Windows. Linux CTest only validates the platform-
+independent targets and does not compile or execute this Windows-only probe.
+Linux cannot provide MSVC/Windows SDK compilation or ConPTY runtime evidence.
 
 ## Acceptance levels
 

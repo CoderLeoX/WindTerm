@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -195,6 +196,7 @@ struct Scenario {
     bool controlChild = false;
     bool withJob = true;
     int observeMs = 1400;
+    bool inputProbe = false;
 };
 
 enum ControlStatusField : size_t {
@@ -211,6 +213,8 @@ enum ControlStatusField : size_t {
     ConOutOpenOk, ConOutOpenError, ConOutHandle, ConOutNull, ConOutInvalid,
     ConOutFileType, ConOutFileTypeError, ConOutConsoleModeOk, ConOutConsoleModeError,
     ConOutWriteAttempted, ConOutWriteOk, ConOutWritten, ConOutExpected, ConOutWriteError,
+    InputReadAttempted, InputReadCompleted, InputReadOk, InputReadBytes, InputReadExpected,
+    InputReadError, InputTokenMatch,
     ControlStatusFieldCount
 };
 
@@ -227,7 +231,9 @@ constexpr const char *ControlStatusFieldNames[] = {
     "stdoutWriteAttempted", "stdoutWriteOk", "stdoutWritten", "stdoutExpected", "stdoutWriteError",
     "conoutOpenOk", "conoutOpenError", "conoutHandle", "conoutNull", "conoutInvalid",
     "conoutFileType", "conoutFileTypeError", "conoutConsoleModeOk", "conoutConsoleModeError",
-    "conoutWriteAttempted", "conoutWriteOk", "conoutWritten", "conoutExpected", "conoutWriteError"
+    "conoutWriteAttempted", "conoutWriteOk", "conoutWritten", "conoutExpected", "conoutWriteError",
+    "inputReadAttempted", "inputReadCompleted", "inputReadOk", "inputReadBytes", "inputReadExpected",
+    "inputReadError", "inputTokenMatch"
 };
 static_assert(sizeof(ControlStatusFieldNames) / sizeof(ControlStatusFieldNames[0])
               == ControlStatusFieldCount);
@@ -277,6 +283,107 @@ ControlWriteStatus controlWriteStatus(const QByteArray &record)
     }
     status.present = true;
     return status;
+}
+
+ControlWriteStatus readControlStatusFile(const QString &path)
+{
+    QFile statusFile(path);
+    if (!statusFile.open(QIODevice::ReadOnly))
+        return {};
+    const QByteArray bytes = statusFile.readAll();
+    const bool readOk = statusFile.error() == QFileDevice::NoError;
+    statusFile.close();
+    return readOk ? controlWriteStatus(bytes) : ControlWriteStatus{};
+}
+
+bool writeControlStatusRecord(const QString &path,
+                              const std::array<quint64, ControlStatusFieldCount> &fields)
+{
+    HANDLE file = CreateFileW(path.toStdWString().c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+
+    LARGE_INTEGER zero{};
+    const bool positioned = SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) != 0;
+    const bool truncated = positioned && SetEndOfFile(file) != 0;
+    bool writtenFully = false;
+    if (truncated) {
+        std::string record;
+        for (size_t index = 0; index < fields.size(); ++index) {
+            if (index != 0)
+                record.push_back(',');
+            record += std::to_string(fields[index]);
+        }
+        record += "\r\n";
+        DWORD written = 0;
+        const BOOL writeOk = WriteFile(file, record.data(),
+            static_cast<DWORD>(record.size()), &written, nullptr);
+        writtenFully = writeOk && written == static_cast<DWORD>(record.size());
+        if (writtenFully)
+            FlushFileBuffers(file);
+    }
+    CloseHandle(file);
+    return writtenFully;
+}
+
+struct HandleIdentityResult {
+    bool duplicateOk = false;
+    DWORD duplicateError = ERROR_SUCCESS;
+    bool comparedStdin = false;
+    bool sameAsStdin = false;
+    bool comparedStdout = false;
+    bool sameAsStdout = false;
+};
+
+using CompareObjectHandlesFn = BOOL(WINAPI *)(HANDLE, HANDLE);
+
+CompareObjectHandlesFn compareObjectHandlesFunction()
+{
+    const HMODULE modules[] = {GetModuleHandleW(L"kernelbase.dll"),
+                               GetModuleHandleW(L"kernel32.dll")};
+    for (HMODULE module : modules) {
+        if (module) {
+            const auto function = reinterpret_cast<CompareObjectHandlesFn>(
+                GetProcAddress(module, "CompareObjectHandles"));
+            if (function)
+                return function;
+        }
+    }
+    return nullptr;
+}
+
+HandleIdentityResult compareChildHandleIdentity(HANDLE childProcess, quint64 childHandleValue,
+                                                 HANDLE parentStdin, HANDLE parentStdout,
+                                                 CompareObjectHandlesFn compare)
+{
+    HandleIdentityResult result;
+    if (!childProcess || childHandleValue == 0
+        || childHandleValue == static_cast<quint64>(reinterpret_cast<quintptr>(INVALID_HANDLE_VALUE))) {
+        result.duplicateError = ERROR_INVALID_HANDLE;
+        return result;
+    }
+
+    HANDLE duplicate = nullptr;
+    const HANDLE remoteHandle = reinterpret_cast<HANDLE>(static_cast<quintptr>(childHandleValue));
+    if (!DuplicateHandle(childProcess, remoteHandle, GetCurrentProcess(), &duplicate,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        result.duplicateError = GetLastError();
+        return result;
+    }
+    result.duplicateOk = true;
+    if (compare) {
+        if (parentStdin && parentStdin != INVALID_HANDLE_VALUE) {
+            result.sameAsStdin = compare(duplicate, parentStdin) != 0;
+            result.comparedStdin = true;
+        }
+        if (parentStdout && parentStdout != INVALID_HANDLE_VALUE) {
+            result.sameAsStdout = compare(duplicate, parentStdout) != 0;
+            result.comparedStdout = true;
+        }
+    }
+    CloseHandle(duplicate);
+    return result;
 }
 
 bool runScenario(const Scenario &scenario, const QString &workingDirectory)
@@ -342,6 +449,12 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
             QFile::remove(sideChannelPath);
         }
         const ControlWriteStatus writeStatus = controlWriteStatus(sideChannelRecord);
+        const bool inputProbePassed = !scenario.inputProbe || (writeStatus.present
+            && writeStatus.fields[InputReadAttempted] == 1
+            && writeStatus.fields[InputReadCompleted] == 1
+            && writeStatus.fields[InputReadOk] == 1
+            && writeStatus.fields[InputReadBytes] > 0
+            && writeStatus.fields[InputTokenMatch] == 1);
         if (scenario.controlChild) {
             QStringList statusFields;
             if (writeStatus.present) {
@@ -372,6 +485,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
                   << (scenario.controlChild ? (markerFound ? "matched" : "not-matched") : "not-applicable")
                   << " conout-control-marker="
                   << (scenario.controlChild ? (conOutMarkerFound ? "matched" : "not-matched") : "not-applicable")
+                  << " input-probe="
+                  << (scenario.inputProbe ? (inputProbePassed ? "passed" : "failed-or-incomplete") : "not-applicable")
                   << " status-file-read=" << (sideChannelFileRead ? "yes" : "no")
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
@@ -384,7 +499,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
             && writeStatus.fields[ConOutWriteAttempted] == 1
             && writeStatus.fields[ConOutWriteOk] == 1
             && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
-            && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS);
+            && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS
+            && inputProbePassed);
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -468,6 +584,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     if (scenario.controlChild) {
         arguments << QStringLiteral("--diagnostic-hold-ms") << QStringLiteral("5000")
                   << QStringLiteral("--diagnostic-status-file") << sideChannelPath;
+        if (scenario.inputProbe)
+            arguments << QStringLiteral("--diagnostic-input-probe");
     }
     const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
     events->add(QStringLiteral("executable=%1")
@@ -481,7 +599,16 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
     std::vector<wchar_t> environmentBlock = makeApplicationEnvironmentBlock(&builtNames);
     events->add(QStringLiteral("environment-mode=app-compatible-built-block variable-names=%1")
         .arg(builtNames));
-    const NativeHandleProbe parentStdout = probeHandle(GetStdHandle(STD_OUTPUT_HANDLE));
+    const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+    const HANDLE parentStdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+    const NativeHandleProbe parentStdin = probeHandle(parentStdinHandle);
+    const NativeHandleProbe parentStdout = probeHandle(parentStdoutHandle);
+    events->add(QStringLiteral("parent-stdin-handle=%1 null=%2 invalid=%3 file-type=%4 file-type-error=%5")
+        .arg(parentStdin.value)
+        .arg(parentStdin.isNull ? 1 : 0)
+        .arg(parentStdin.isInvalid ? 1 : 0)
+        .arg(parentStdin.fileType)
+        .arg(parentStdin.fileTypeError));
     events->add(QStringLiteral("parent-stdout-handle=%1 null=%2 invalid=%3 file-type=%4 file-type-error=%5 "
                                "console-mode-ok=%6 console-mode-error=%7")
         .arg(parentStdout.value)
@@ -578,6 +705,88 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory)
         *outputHandle = INVALID_HANDLE_VALUE;
         events->add(QStringLiteral("output-pump:done"));
     });
+
+    if (scenario.controlChild) {
+        const auto statusWaitStarted = Clock::now();
+        ControlWriteStatus aliveStatus;
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()
+                   - statusWaitStarted).count() < 1500) {
+            aliveStatus = readControlStatusFile(sideChannelPath);
+            if (aliveStatus.present && WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+                break;
+            if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+                break;
+            Sleep(10);
+        }
+
+        const bool childAliveForComparison = aliveStatus.present
+            && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        events->add(QStringLiteral("live-handle-snapshot present=%1 child-alive=%2 elapsed-ms=%3")
+            .arg(aliveStatus.present ? 1 : 0)
+            .arg(childAliveForComparison ? 1 : 0)
+            .arg(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()
+                - statusWaitStarted).count()));
+        if (childAliveForComparison) {
+            const CompareObjectHandlesFn compare = compareObjectHandlesFunction();
+            events->add(QStringLiteral("CompareObjectHandles-available=%1")
+                .arg(compare ? 1 : 0));
+            const std::array<std::pair<const char *, size_t>, 3> childHandles{{
+                {"stdin", StdInHandle}, {"stdout", StdOutHandle}, {"stderr", StdErrHandle}
+            }};
+            for (const auto &entry : childHandles) {
+                const HandleIdentityResult identity = compareChildHandleIdentity(
+                    process, aliveStatus.fields[entry.second], parentStdinHandle,
+                    parentStdoutHandle, compare);
+                events->add(QStringLiteral("handle-identity child=%1 duplicate-ok=%2 duplicate-error=%3 "
+                                           "compared-parent-stdin=%4 same-as-parent-stdin=%5 "
+                                           "compared-parent-stdout=%6 same-as-parent-stdout=%7")
+                    .arg(QString::fromLatin1(entry.first))
+                    .arg(identity.duplicateOk ? 1 : 0)
+                    .arg(identity.duplicateError)
+                    .arg(identity.comparedStdin ? 1 : 0)
+                    .arg(identity.sameAsStdin ? 1 : 0)
+                    .arg(identity.comparedStdout ? 1 : 0)
+                    .arg(identity.sameAsStdout ? 1 : 0));
+            }
+        } else {
+            events->add(QStringLiteral("handle-identity:skipped reason=child-not-confirmed-alive-with-status"));
+        }
+
+        if (scenario.inputProbe && childAliveForComparison) {
+            constexpr char inputToken[] = "WT_CONPTY_STDIN_PROBE\r\n";
+            DWORD inputWritten = 0;
+            SetLastError(ERROR_SUCCESS);
+            const BOOL inputWriteOk = WriteFile(inputWrite, inputToken,
+                sizeof(inputToken) - 1, &inputWritten, nullptr);
+            const DWORD inputWriteError = inputWriteOk ? ERROR_SUCCESS : GetLastError();
+            events->add(QStringLiteral("pty-input-write ok=%1 written=%2 expected=%3 error=%4")
+                .arg(inputWriteOk ? 1 : 0)
+                .arg(inputWritten)
+                .arg(sizeof(inputToken) - 1)
+                .arg(inputWriteError));
+            if (!inputWriteOk || inputWritten != sizeof(inputToken) - 1)
+                failed = true;
+
+            const auto inputWaitStarted = Clock::now();
+            ControlWriteStatus inputStatus = aliveStatus;
+            while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()
+                       - inputWaitStarted).count() < 1200) {
+                const ControlWriteStatus candidate = readControlStatusFile(sideChannelPath);
+                if (candidate.present)
+                    inputStatus = candidate;
+                if (inputStatus.present && inputStatus.fields[InputReadCompleted] == 1)
+                    break;
+                if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+                    break;
+                Sleep(10);
+            }
+            events->add(QStringLiteral("stdin-probe-completion=%1 elapsed-ms=%2")
+                .arg(inputStatus.present && inputStatus.fields[InputReadCompleted] == 1
+                    ? QStringLiteral("complete") : QStringLiteral("pending-or-no-result"))
+                .arg(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()
+                    - inputWaitStarted).count()));
+        }
+    }
 
     const auto observeStarted = Clock::now();
     bool reportedAlive = false;
@@ -694,13 +903,16 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     const QStringList applicationArguments = app.arguments();
-    if (applicationArguments.size() == 5
+    if ((applicationArguments.size() == 5 || applicationArguments.size() == 6)
         && applicationArguments.at(1) == QStringLiteral("--diagnostic-hold-ms")
         && applicationArguments.at(3) == QStringLiteral("--diagnostic-status-file")) {
         const int duration = std::max(1, applicationArguments.at(2).toInt());
         const QString statusPath = applicationArguments.at(4);
+        const bool inputProbe = applicationArguments.size() == 6
+            && applicationArguments.at(5) == QStringLiteral("--diagnostic-input-probe");
         constexpr char stdoutMarker[] = "WT_CONPTY_WAIT_CONTROL_STARTED\r\n";
         constexpr char conOutMarker[] = "WT_CONPTY_CONOUT_PROBE\r\n";
+        constexpr char inputToken[] = "WT_CONPTY_STDIN_PROBE";
         STARTUPINFOW startupInfo{};
         GetStartupInfoW(&startupInfo);
         const HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
@@ -767,26 +979,32 @@ int main(int argc, char **argv)
         statusFields[ConOutWritten] = conOutWritten;
         statusFields[ConOutExpected] = sizeof(conOutMarker) - 1;
         statusFields[ConOutWriteError] = conOutWriteError;
+        statusFields[InputReadAttempted] = inputProbe ? 1 : 0;
+        statusFields[InputReadExpected] = inputProbe ? sizeof(inputToken) - 1 : 0;
         if (conOutHandle != INVALID_HANDLE_VALUE && conOutHandle != nullptr)
             CloseHandle(conOutHandle);
 
-        std::string statusRecord;
-        for (size_t index = 0; index < statusFields.size(); ++index) {
-            if (index != 0)
-                statusRecord.push_back(',');
-            statusRecord += std::to_string(statusFields[index]);
+        if (!writeControlStatusRecord(statusPath, statusFields)) {
+            Sleep(static_cast<DWORD>(duration));
+            return 2;
         }
-        statusRecord += "\r\n";
-        if (!statusRecord.empty()) {
-            HANDLE resultFile = CreateFileW(statusPath.toStdWString().c_str(), GENERIC_WRITE,
-                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-            if (resultFile != INVALID_HANDLE_VALUE) {
-                DWORD statusWritten = 0;
-                const BOOL statusOk = WriteFile(resultFile, statusRecord.data(),
-                    static_cast<DWORD>(statusRecord.size()), &statusWritten, nullptr);
-                if (statusOk && statusWritten == static_cast<DWORD>(statusRecord.size()))
-                    FlushFileBuffers(resultFile);
-                CloseHandle(resultFile);
+
+        if (inputProbe) {
+            char inputBuffer[128]{};
+            DWORD inputBytes = 0;
+            SetLastError(ERROR_SUCCESS);
+            const BOOL inputReadOk = ReadFile(stdinHandle, inputBuffer,
+                sizeof(inputBuffer), &inputBytes, nullptr);
+            const DWORD inputReadError = inputReadOk ? ERROR_SUCCESS : GetLastError();
+            statusFields[InputReadCompleted] = 1;
+            statusFields[InputReadOk] = inputReadOk ? 1 : 0;
+            statusFields[InputReadBytes] = inputBytes;
+            statusFields[InputReadError] = inputReadError;
+            statusFields[InputTokenMatch] = inputReadOk
+                && QByteArray(inputBuffer, static_cast<int>(inputBytes)).contains(inputToken) ? 1 : 0;
+            if (!writeControlStatusRecord(statusPath, statusFields)) {
+                Sleep(static_cast<DWORD>(duration));
+                return 3;
             }
         }
         Sleep(static_cast<DWORD>(duration));
@@ -816,6 +1034,7 @@ int main(int argc, char **argv)
     std::vector<Scenario> scenarios;
     scenarios.push_back({QStringLiteral("control-child/no-job"), self, {}, true, false, 800});
     scenarios.push_back({QStringLiteral("control-child/job"), self, {}, true, true, 800});
+    scenarios.push_back({QStringLiteral("control-child/stdin-probe"), self, {}, true, true, 800, true});
     if (!pwsh.isEmpty()) {
         scenarios.push_back({QStringLiteral("pwsh/current/job/built-env"), pwsh,
                              {QStringLiteral("-NoLogo"), QStringLiteral("-NoExit")}, false, true, 1400});
