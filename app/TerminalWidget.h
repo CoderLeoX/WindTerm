@@ -11,6 +11,7 @@
 class QKeyEvent;
 class QPaintEvent;
 class QResizeEvent;
+class QWheelEvent;
 
 class TerminalWidget final : public QWidget
 {
@@ -29,6 +30,7 @@ public:
     void setInputActive(bool enabled) { m_inputActive = enabled; }
     int cellColumns() const { return m_columns; }
     int cellRows() const { return m_rows; }
+    int historyOffset() const { return m_model.historyOffset(); }
     const TerminalParser::Counters &parserCounters() const { return m_parser.counters(); }
     quint64 discardedCombiningMarks() const { return m_model.discardedCombiningMarks(); }
 
@@ -41,6 +43,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
 
@@ -63,4 +66,6 @@ private:
     int m_columns = 80;
     int m_rows = 24;
     int m_padding = 8;
+    int m_wheelAngleRemainder = 0;
+    int m_wheelPixelRemainder = 0;
 };

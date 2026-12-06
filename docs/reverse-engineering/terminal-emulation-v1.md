@@ -39,7 +39,7 @@
 | C0 `BEL BS HT LF VT FF CR` | BEL 消耗但不发声；BS 左移一列并夹紧；HT 到下一个 8 列制表位，若没有则到最后一列；LF/VT/FF 向下索引一行并保留列；CR 移到第 1 列。索引越过滚动区底端时滚动该区。 |
 | ESC `D E H M 7 8 c` | D=index；E=下一行并回列 1；H=设置当前列制表位；M=反向索引；7/8 保存并恢复游标及 rendition；c=全复位两屏、模式、制表位、滚动区、游标及 rendition。 |
 | CSI `A B C D E F G H f` | 游标上/下/右/左、下/上行并回列、绝对列、绝对行列；坐标对外 1-based。列移动夹在 viewport 内；默认模式下垂直移动夹在 viewport 内。Origin mode 开启时，A/B/E/F 相对垂直移动夹在滚动区内；H/f 地址行相对滚动区顶部并夹在该区内。DSR 6 的 row 相对滚动区顶部并夹在 1..滚动区高度内。H/f 的 row、column 缺省、空字段或数值 0 均映射为 1；例如 `CSI H` 到 (1,1)，`CSI ;5H` 到 (1,5)。未使用的额外参数忽略。 |
-| CSI `J K X` | 擦除屏/行/字符，参数缺省 0；J/K 接受 0=游标至末端、1=起始至游标、2=全部。J 参数 3 按全屏清除处理（无历史缓冲）。X 缺省 1，从游标擦除指定数量。擦除写入当前背景色的空 cell，不移动游标。 |
+| CSI `J K X` | 擦除屏/行/字符，参数缺省 0；J/K 接受 0=游标至末端、1=起始至游标、2=全部。J 参数 3 清除主屏历史（备用屏不受影响）。X 缺省 1，从游标擦除指定数量。擦除写入当前背景色的空 cell，不移动游标。 |
 | CSI `m` | SGR 缺省/空参数等同 0；0 恢复默认 rendition。1/3/4/7 分别开启 bold/italic/underline/inverse；22/23/24/27 分别关闭对应属性。30–37/90–97 选 8 色/亮前景，40–47/100–107 选 8 色/亮背景；39/49 分别恢复主题默认前景/背景。`38/48;5;n` 选择索引色，n 夹至 0–255；`38/48;2;r;g;b` 选择 RGB，各分量夹至 0–255。未知独立参数忽略。selector 为 5 时扩展色组由 selector 加 1 个分量构成，selector 为 2 时由 selector 加 3 个分量构成；缺分量、空字段或结构非法时整组原子忽略，不改变该组目标颜色。坏组只消费 38/48、selector 及其前面的有效分量；遇到第一个缺失/空/非法分量时，从该字段位置恢复独立参数解析，不吞掉后续参数。例如 `38;2;1;;31;4m` 不把 31 当蓝分量；空字段按普通 SGR 空参数=0 处理，随后 31、4 独立生效，且这些重新解析的独立参数会照常修改 rendition（该空字段执行 SGR 0 会复位 rendition）。未知/缺失 selector 时仅跳过 38/48 与 selector（若存在），后续参数继续独立解析并照常生效。默认 rendition 是无属性、主题默认前景和背景；擦除生成当前背景色的空 cell，全复位恢复同一默认 rendition。 |
 | CSI `r S T @ P L M` | `r` 设置滚动区，默认 1..viewport rows，必须满足 top < bottom，否则忽略；设置后游标归位。S/T 在滚动区向上/下滚动，缺省 1。@/P 在当前行插入/删除字符，X 为擦除字符；L/M 在滚动区插入/删除行。数量缺省 1，夹至可影响范围，新增 cell 为空白。 |
 | CSI `s u` | 保存/恢复游标与 rendition；恢复后游标夹紧到当前 viewport/滚动区。 |
@@ -56,10 +56,10 @@ v1 不执行、不解析语义也不显示任何 OSC/DCS/SOS/PM/APC payload，�
 
 ## Cell、游标、滚动与尺寸语义
 
-- Terminal Model 创建时初始 viewport 为 80 列 × 24 行。UI 字体和布局就绪后，以实际可见 cell 几何 resize；有效尺寸范围为 1..500 列、1..200 行。串口连接不触发也不发送远端 resize。每个主/备用屏各一个网格；外部坐标 1-based，内部需保持一致映射。v1 无 scrollback，不提供回流。
+- Terminal Model 创建时初始 viewport 为 80 列 × 24 行。UI 字体和布局就绪后，以实际可见 cell 几何 resize；有效尺寸范围为 1..500 列、1..200 行。串口连接不触发也不发送远端 resize。每个主/备用屏各一个网格；外部坐标 1-based，内部需保持一致映射。主屏保存最多 10,000 行且最多 200,000 个逻辑 cell 的滚屏历史；这不是字节上限。滚轮可回看，持续输出时保持查看位置，滚回底部恢复跟随。备用屏不写入历史，也不响应历史滚轮。
 - 自动换行默认开，采用 delayed wrap：写到最后一列后只置 pending-wrap；下一可显示 scalar 到来时先换行/必要时滚动。autowrap 关闭时继续覆盖最后一列。宽度为 2 的 scalar 若在多于 1 列的 viewport 最后一列且 autowrap 开则先换行；若 autowrap 关则在最后 cell 写 U+FFFD（宽度 1），不产生越界半个字符。viewport 只有 1 列时，宽度为 2 的 scalar 无法在换行后容纳，统一在唯一 cell 写 U+FFFD（宽度 1），autowrap 开关均如此。
 - 按 Unicode scalar 写字符，并将组合标记附着到前一个有效 spacing cell。有效 base 必须是非 continuation、包含 spacing scalar 的 cell；未写入的空 cell 不是 base，擦除产生的普通空格 cell 是有效 base。若没有有效 base（例如空屏上先经 CSI C 移动再收到组合标记），写成 U+25CC dotted circle 加该标记，作为一个可见 cell；每 cell 的组合序列最多 64 UTF-8 bytes，超出的标记丢弃并计数，不另建 dotted-circle cell。不实现 emoji ZWJ grapheme；ZWJ 按零宽 scalar 处理，不触发 grapheme 合并。Unicode 13 East_Asian_Width 的 W/F 为双列，Ambiguous 按窄列，其余可显示 scalar 为单列；组合标记宽度为零。
-- Resize 限制到硬上限。缩小时主屏和备用屏各保留底部最近行，裁掉右侧列，游标及保存游标夹紧；滚动区重置为全屏。扩大时在右侧补列、底部补空白行；不 reflow，不生成 scrollback。tab stop 保留仍在范围内的项，新列按每 8 列默认规则补充。
+- Resize 限制到硬上限。缩小时主屏和备用屏各保留底部最近行，主屏有输出时被裁掉的顶部行进入历史；裁掉右侧列，游标及保存游标夹紧；滚动区重置为全屏。扩大时在右侧补列、底部补空白行；历史按原宽度保存，显示时截断或补空白，不 reflow。tab stop 保留仍在范围内的项，新列按每 8 列默认规则补充。
 - 全屏/行/字符擦除只改 viewport cell；滚动、插入/删除行列只影响规定的滚动区或当前行。双列 cell 被部分擦除/裁切时，残留半格改为空白，禁止显示孤立宽字符尾格。主屏与备用屏内容分别保留；两屏共享当前 viewport 尺寸，并在 resize 时各自按上述规则裁剪或补空白。备用屏首次进入时清空，退出返回之前的主屏内容。
 
 ### 连接生命周期、清屏与当前实现状态
@@ -117,7 +117,7 @@ v1 只响应 DSR：
 6. 精确核对键盘映射、Ctrl/NUL（包括 Control|Shift 的 Ctrl+@ 事件输入路径）、Alt 文本、粘贴换行规范化和 bracketed-paste 包围字节；核对 DSR 5/6 响应字节、带正负号的 malformed DSR 无响应、其他查询无响应。断言 parser/model/sendBytes 在 UI 线程，所有 worker 只在所属线程操作设备/socket/libssh，RX 仅由 active session 的 UI `takeReceivedBytes()` 路径消费，超限计数可见。
 7. 按 Serial、Raw TCP、Telnet、SSH 分别验收共享 parser 和 sendBytes 路径；核对 Serial/Raw TCP 不发送远端 resize、Telnet 发送 NAWS 但不声明 TTYPE、SSH 仍声明 `TERM=dumb` 且更新 PTY 尺寸。随后逐平台使用获授权的虚拟串口/网络/PTY 对端核对固定字节与 resize。当前串口虚拟回环、协议互操作以及 Windows/macOS 原生验收均未完成。
 
-当前 `app/tests/TerminalCoreTests.cpp` 实现并运行了上述第 1–5 项中的核心向量子集：D93b 边界字节逐字节喂入、截断 UTF-8 EOF、ESC 0x30–0x3F final/32–33 byte、CSI 256–257 byte 与 32–33 参数/H/f 默认值、CSI 参数/长度 discard 和字符串 discard 上 CAN/SUB 恢复及恰好一次 abort 计数、坏 SGR 颜色组恢复、OSC 8192–8193/pending ESC EOF、Unicode 13 Mark 固定性、parser/model reset，以及清空备用屏后主屏游标不变。Linux `ctest` 中该向量目标通过。本轮未运行 GUI、目标 vttest、WindTerm 样本或协议对端；表中其余验收项仍是待执行计划，且不复制完整第三方测试集。
+当前 `app/tests/TerminalCoreTests.cpp` 实现并运行了上述第 1–5 项中的核心向量子集：D93b 边界字节逐字节喂入、截断 UTF-8 EOF、ESC 0x30–0x3F final/32–33 byte、CSI 256–257 byte 与 32–33 参数/H/f 默认值、CSI 参数/长度 discard 和字符串 discard 上 CAN/SUB 恢复及恰好一次 abort 计数、坏 SGR 颜色组恢复、OSC 8192–8193/pending ESC EOF、Unicode 13 Mark 固定性、parser/model reset，以及清空备用屏后主屏游标不变。新增向量覆盖历史容量及淘汰、回看锚定、宽字符裁剪、部分滚动区、备用屏与 resize；`terminal-widget-scroll-vectors` 在 Qt offscreen 环境发送滚轮事件，覆盖角度与像素增量及模式切换。Linux 定向 CTest 通过；offscreen 事件不代表桌面视觉或物理触控板验收。本轮未运行目标 vttest、WindTerm 样本或协议对端；表中其余验收项仍是待执行计划，且不复制完整第三方测试集。
 
 ## 参考路径与标准
 

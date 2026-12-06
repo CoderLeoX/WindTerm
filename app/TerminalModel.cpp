@@ -75,8 +75,55 @@ const QVector<TerminalCell> &TerminalModel::cells() const
     return screen().cells;
 }
 
+void TerminalModel::scrollHistory(int lines)
+{
+    if (!m_alternate)
+        m_historyOffset = qBound(0, m_historyOffset + lines, m_history.size());
+}
+
+TerminalCell TerminalModel::displayCell(int column, int row) const
+{
+    if (column < 0 || column >= m_columns || row < 0 || row >= m_rows)
+        return TerminalCell{};
+    const int absoluteRow = m_history.size() - historyOffset() + row;
+    if (!m_alternate && absoluteRow < m_history.size()) {
+        const auto &line = m_history.at(absoluteRow);
+        if (column >= line.size())
+            return TerminalCell{};
+        TerminalCell cell = line.at(column);
+        if (cell.width == 2 && column + 1 >= m_columns)
+            return TerminalCell{};
+        return cell;
+    }
+    const int screenRow = m_alternate ? row : absoluteRow - m_history.size();
+    return screen().cells.at(index(column, screenRow));
+}
+
+void TerminalModel::rememberMainRow(int row)
+{
+    constexpr int MaxHistoryRows = 10000;
+    constexpr int MaxHistoryCells = 200000;
+    QVector<TerminalCell> line;
+    line.reserve(m_columns);
+    for (int col = 0; col < m_columns; ++col)
+        line.append(m_main.cells.at(index(col, row)));
+    m_historyCells += line.size();
+    m_history.append(std::move(line));
+    if (m_historyOffset > 0)
+        ++m_historyOffset;
+    while (m_history.size() > MaxHistoryRows || m_historyCells > MaxHistoryCells) {
+        m_historyCells -= m_history.first().size();
+        m_history.removeFirst();
+    }
+    m_historyOffset = qMin(m_historyOffset, m_history.size());
+}
+
 void TerminalModel::reset()
 {
+    m_history.clear();
+    m_historyCells = 0;
+    m_historyOffset = 0;
+    m_mainHasOutput = false;
     m_main = Screen{};
     m_alternateScreen = Screen{};
     m_main.marginBottom = m_rows - 1;
@@ -103,6 +150,11 @@ void TerminalModel::resize(int columns, int rows)
     rows = qBound(1, rows, MaxRows);
     if (columns == m_columns && rows == m_rows)
         return;
+
+    if (rows < m_rows && m_mainHasOutput) {
+        for (int row = 0; row < m_rows - rows; ++row)
+            rememberMainRow(row);
+    }
 
     auto resizeScreen = [this, columns, rows](Screen &target) {
         QVector<TerminalCell> old = target.cells;
@@ -253,6 +305,8 @@ int TerminalModel::scalarWidth(uint scalar)
 
 void TerminalModel::putScalar(uint scalar)
 {
+    if (!m_alternate)
+        m_mainHasOutput = true;
     if (scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff))
         scalar = 0xfffd;
     const QString text = QString::fromUcs4(&scalar, 1);
@@ -336,6 +390,8 @@ void TerminalModel::putScalar(uint scalar)
 
 void TerminalModel::lineFeed()
 {
+    if (!m_alternate)
+        m_mainHasOutput = true;
     m_pendingWrap = false;
     if (screen().cursorRow == screen().marginBottom)
         scrollUp(screen().marginTop, screen().marginBottom, 1);
@@ -392,6 +448,9 @@ void TerminalModel::scrollUp(int top, int bottom, int count)
     bottom = qBound(top, bottom, m_rows - 1);
     count = qBound(1, count, bottom - top + 1);
     auto &grid = screen().cells;
+    if (!m_alternate && top == 0 && bottom == m_rows - 1)
+        for (int row = 0; row < count; ++row)
+            rememberMainRow(row);
     for (int row = top; row <= bottom - count; ++row)
         for (int col = 0; col < m_columns; ++col)
             grid[index(col, row)] = grid[index(col, row + count)];
@@ -455,6 +514,14 @@ void TerminalModel::setMargins(int top, int bottom)
 
 void TerminalModel::eraseDisplay(int mode)
 {
+    if (mode == 3) {
+        if (!m_alternate) {
+            m_history.clear();
+            m_historyCells = 0;
+            m_historyOffset = 0;
+        }
+        return;
+    }
     const int cursorIndex = index(screen().cursorColumn, screen().cursorRow);
     if (mode == 0) {
         for (int i = cursorIndex; i < screen().cells.size(); ++i)
@@ -462,7 +529,7 @@ void TerminalModel::eraseDisplay(int mode)
     } else if (mode == 1) {
         for (int i = 0; i <= cursorIndex; ++i)
             clearCell(i % m_columns, i / m_columns);
-    } else if (mode == 2 || mode == 3) {
+    } else if (mode == 2) {
         for (int row = 0; row < m_rows; ++row)
             for (int column = 0; column < m_columns; ++column)
                 clearCell(column, row);
@@ -626,6 +693,7 @@ void TerminalModel::setAlternateScreen(bool enabled)
 {
     if (m_alternate == enabled)
         return;
+    ++m_screenEpoch;
     if (enabled) {
         saveCursor();
         m_alternate = true;

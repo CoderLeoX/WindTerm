@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QPalette>
 #include <QResizeEvent>
+#include <QWheelEvent>
 #include <QtMath>
 #include <algorithm>
 #include <utility>
@@ -45,7 +46,12 @@ void TerminalWidget::feedBytes(const QByteArray &bytes)
 {
     if (bytes.isEmpty())
         return;
+    const quint64 previousScreenEpoch = m_model.screenEpoch();
     m_parser.feed(bytes);
+    if (previousScreenEpoch != m_model.screenEpoch()) {
+        m_wheelAngleRemainder = 0;
+        m_wheelPixelRemainder = 0;
+    }
     update();
     emit parserCountersChanged();
 }
@@ -60,6 +66,8 @@ void TerminalWidget::finishInput()
 void TerminalWidget::resetSession()
 {
     m_model.reset();
+    m_wheelAngleRemainder = 0;
+    m_wheelPixelRemainder = 0;
     m_parser.reset();
     releasePausedFrame();
     update();
@@ -118,6 +126,8 @@ bool TerminalWidget::setAutoScrollEnabled(bool enabled)
         releasePausedFrame();
     }
     m_autoScroll = enabled;
+    m_wheelAngleRemainder = 0;
+    m_wheelPixelRemainder = 0;
     update();
     return true;
 }
@@ -192,10 +202,9 @@ void TerminalWidget::paintEvent(QPaintEvent *)
         styledFonts[flags].setItalic(flags & 2);
         styledFonts[flags].setUnderline(flags & 4);
     }
-    const QVector<TerminalCell> &cells = m_model.cells();
     for (int row = 0; row < m_model.rows(); ++row) {
         for (int column = 0; column < m_model.columns(); ++column) {
-            const TerminalCell &cell = cells.at(row * m_model.columns() + column);
+            const TerminalCell cell = m_model.displayCell(column, row);
             if (cell.width == 0)
                 continue;
             QColor foreground = resolveColor(cell.rendition.foreground, true);
@@ -215,12 +224,39 @@ void TerminalWidget::paintEvent(QPaintEvent *)
                              cell.text.isEmpty() ? QStringLiteral(" ") : cell.text);
         }
     }
-    if (m_model.cursorVisible()) {
+    if (m_model.cursorVisible() && m_model.historyOffset() == 0) {
         const int x = m_padding + m_model.cursorColumn() * m_cellWidth;
         const int y = m_padding + m_model.cursorRow() * m_cellHeight;
         painter.setPen(palette().color(QPalette::Highlight));
         painter.drawRect(QRect(x, y, m_cellWidth - 1, m_cellHeight - 1));
     }
+}
+
+void TerminalWidget::wheelEvent(QWheelEvent *event)
+{
+    if (!m_autoScroll || m_model.alternateScreen()) {
+        m_wheelAngleRemainder = 0;
+        m_wheelPixelRemainder = 0;
+        event->ignore();
+        return;
+    }
+    int lines = 0;
+    if (event->pixelDelta().y() != 0) {
+        m_wheelAngleRemainder = 0;
+        m_wheelPixelRemainder += event->pixelDelta().y();
+        lines = m_wheelPixelRemainder / m_cellHeight;
+        m_wheelPixelRemainder %= m_cellHeight;
+    } else {
+        m_wheelPixelRemainder = 0;
+        m_wheelAngleRemainder += event->angleDelta().y();
+        lines = (m_wheelAngleRemainder / 120) * 3;
+        m_wheelAngleRemainder %= 120;
+    }
+    if (lines != 0) {
+        m_model.scrollHistory(lines);
+        update();
+    }
+    event->accept();
 }
 
 void TerminalWidget::resizeEvent(QResizeEvent *event)

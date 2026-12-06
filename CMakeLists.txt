@@ -259,6 +259,16 @@ if(BUILD_TESTING)
     target_link_libraries(terminal-core-tests PRIVATE Qt5::Core)
     add_test(NAME terminal-core-vectors COMMAND terminal-core-tests)
 
+    add_executable(terminal-widget-scroll-tests
+        app/tests/TerminalWidgetScrollTests.cpp
+        app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalModel.cpp app/TerminalModel.h
+        app/TerminalParser.cpp app/TerminalParser.h)
+    target_link_libraries(terminal-widget-scroll-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    add_test(NAME terminal-widget-scroll-vectors COMMAND terminal-widget-scroll-tests)
+    set_tests_properties(terminal-widget-scroll-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(sftp-transfer-api-tests
         app/tests/SftpTransferApiTests.cpp
         app/SftpTransferPaths.cpp

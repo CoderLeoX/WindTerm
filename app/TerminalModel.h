@@ -44,11 +44,16 @@ public:
     bool applicationCursorKeys() const { return m_applicationCursorKeys; }
     bool bracketedPaste() const { return m_bracketedPaste; }
     bool alternateScreen() const { return m_alternate; }
+    quint64 screenEpoch() const { return m_screenEpoch; }
     bool originMode() const { return m_originMode; }
     int marginTop() const { return screen().marginTop; }
     int marginBottom() const { return screen().marginBottom; }
     quint64 discardedCombiningMarks() const { return m_discardedCombiningMarks; }
     const QVector<TerminalCell> &cells() const;
+    int historyRows() const { return m_history.size(); }
+    int historyOffset() const { return m_alternate ? 0 : m_historyOffset; }
+    void scrollHistory(int lines);
+    TerminalCell displayCell(int column, int row) const;
     const TerminalRendition &rendition() const { return m_rendition; }
 
     void resize(int columns, int rows);
@@ -86,6 +91,7 @@ private:
     void clearWidePair(int column, int row);
     void normalizeWideCells(int row);
     void scrollUp(int top, int bottom, int count);
+    void rememberMainRow(int row);
     void scrollDown(int top, int bottom, int count);
     void lineFeed();
     void reverseIndex();
@@ -113,7 +119,12 @@ private:
     int m_rows = 24;
     Screen m_main;
     Screen m_alternateScreen;
+    QVector<QVector<TerminalCell>> m_history;
+    int m_historyOffset = 0;
+    int m_historyCells = 0;
+    bool m_mainHasOutput = false;
     bool m_alternate = false;
+    quint64 m_screenEpoch = 0;
     bool m_originMode = false;
     bool m_autoWrap = true;
     bool m_cursorVisible = true;

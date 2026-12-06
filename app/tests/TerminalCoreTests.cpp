@@ -376,6 +376,72 @@ void testResetAndClear()
     expect(parser.counters().parserAbort == 0 && parser.counters().invalidUtf8 == 0,
            "new session reset clears parser counters");
 }
+
+void testScrollback()
+{
+    TerminalModel model;
+    model.resize(4, 2);
+    TerminalParser parser(&model);
+    parser.feed("A\r\nB\r\nC");
+    expect(model.historyRows() == 1 && model.historyOffset() == 0,
+           "full-screen scrolling saves history while following output");
+    model.scrollHistory(1);
+    expect(model.displayCell(0, 0).text == QStringLiteral("A"), "history row displayed");
+    parser.feed("\r\nD");
+    expect(model.historyOffset() == 2 && model.displayCell(0, 0).text == QStringLiteral("A"),
+           "new output keeps historical viewport anchored");
+    model.scrollHistory(-100);
+    expect(model.historyOffset() == 0 && model.displayCell(0, 1).text == QStringLiteral("D"),
+           "scrolling to bottom resumes live output");
+    const int beforeAlternate = model.historyRows();
+    parser.feed("\x1b[?1049hX\r\nY\r\nZ");
+    expect(model.historyRows() == beforeAlternate && model.historyOffset() == 0,
+           "alternate screen does not enter history");
+    parser.feed("\x1b[3J");
+    expect(model.historyRows() == beforeAlternate && model.cells().at(4).text == QStringLiteral("Z"),
+           "erase saved lines leaves alternate screen and main history untouched");
+    parser.feed("\x1b[?1049l");
+    model.scrollHistory(100);
+    expect(model.displayCell(0, 0).text == QStringLiteral("A"), "main history survives alternate screen");
+    model.resize(3, 1);
+    expect(model.displayCell(0, 0).text == QStringLiteral("A"), "resize preserves history anchor");
+    model.reset();
+    expect(model.historyRows() == 0 && model.historyOffset() == 0, "reset clears history");
+    for (int i = 0; i < 11000; ++i)
+        parser.feed("x\r\n");
+    expect(model.historyRows() <= 10000, "history row bound enforced");
+    parser.feed("\x1b[3J");
+    expect(model.historyRows() == 0, "erase saved lines clears history");
+
+    model.reset();
+    model.resize(500, 2);
+    parser.feed(QByteArray::fromHex("e4b8ad") + "\r\nX\r\nY");
+    model.scrollHistory(1);
+    expect(model.displayCell(0, 0).width == 2 && model.displayCell(1, 0).width == 0,
+           "wide cell and continuation survive in history");
+    model.resize(1, 2);
+    expect(model.displayCell(0, 0).width == 1 && model.displayCell(0, 0).text.isEmpty(),
+           "clipped wide history cell is blank");
+
+    model.reset();
+    model.resize(500, 2);
+    parser.feed("A\r\nB\r\n");
+    for (int i = 0; i < 398; ++i)
+        parser.feed("x\r\n");
+    parser.feed("y\r\n");
+    expect(model.historyRows() == 400, "history capacity enforces 200000 cell limit");
+    model.scrollHistory(10000);
+    expect(model.displayCell(0, 0).text == QStringLiteral("A"), "oldest retained row is A");
+    parser.feed("z\r\n");
+    expect(model.historyRows() == 400 && model.historyOffset() == 400
+           && model.displayCell(0, 0).text == QStringLiteral("B"),
+           "oldest A is evicted and viewport clamps to B");
+
+    model.reset();
+    model.resize(4, 3);
+    parser.feed("\x1b[2;3r\x1b[3;1Hq\r\nr");
+    expect(model.historyRows() == 0, "partial scrolling region is excluded from history");
+}
 }
 
 int main(int argc, char **argv)
@@ -389,5 +455,6 @@ int main(int argc, char **argv)
     testDiscardAbortCounts();
     testIncompleteParserEof();
     testResetAndClear();
+    testScrollback();
     return failures == 0 ? 0 : 1;
 }
