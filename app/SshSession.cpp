@@ -1,5 +1,6 @@
 #include "SshSession.h"
 #include "SshWorker.h"
+#include "SshLocalForwardPolicy.h"
 
 #include <QDir>
 #include <QMetaObject>
@@ -45,6 +46,38 @@ SshSession::SshSession(QObject *parent)
         m_rxSealed = true;
         m_incompleteRx = m_incompleteRx || incomplete;
         emit rxSealedChanged(m_incompleteRx);
+    });
+    connect(m_worker, &SshWorker::localForwardStarted, this,
+            [this](quint64, quint64 forwardId, quint16 port) {
+        if (forwardId != m_forwardId)
+            return;
+        m_forwardPending = false;
+        m_forwardActive = true;
+        m_forwardLocalPort = port;
+        emit localForwardStarted(forwardId, port);
+    });
+    connect(m_worker, &SshWorker::localForwardStopped, this,
+            [this](quint64, quint64 forwardId) {
+        if (forwardId != m_forwardId)
+            return;
+        m_forwardPending = false;
+        m_forwardActive = false;
+        m_forwardLocalPort = 0;
+        emit localForwardStopped(forwardId);
+    });
+    connect(m_worker, &SshWorker::localForwardChannelOpened, this,
+            [this](quint64, quint64 forwardId) {
+        if (forwardId == m_forwardId) emit localForwardChannelOpened(forwardId);
+    });
+    connect(m_worker, &SshWorker::localForwardError, this,
+            [this](quint64, quint64 forwardId, const QString &message) {
+        if (forwardId == m_forwardId) {
+            // A direct-tcpip refusal or connection-cap notice is scoped to one
+            // local client; the listener remains active and can be stopped.
+            if (!m_forwardActive)
+                m_forwardPending = false;
+            emit localForwardError(forwardId, message);
+        }
     });
     connect(&m_ioThread, &QThread::finished, this, [this] {
         m_worker = nullptr;
@@ -163,6 +196,82 @@ bool SshSession::setWindowSize(int columns, int rows)
         }, Qt::QueuedConnection);
 }
 
+bool SshSession::startLocalForward(quint16 localPort, const QString &remoteHost,
+                                   quint16 remotePort)
+{
+    if (m_shutdownRequested || !isConnected() || !m_worker) {
+        emit localForwardError(m_forwardId,
+            QStringLiteral("Connect the SSH shell before starting a local forward."));
+        return false;
+    }
+    if (m_forwardActive) {
+        emit localForwardError(m_forwardId,
+            QStringLiteral("This SSH tab already has an active local forward."));
+        return false;
+    }
+    if (!SshLocalForwardPolicy::validEndpoint(remoteHost, remotePort)) {
+        emit localForwardError(m_forwardId,
+            QStringLiteral("Enter a valid SSH-reachable destination host and port."));
+        return false;
+    }
+    const quint64 forwardId = ++m_forwardId;
+    const quint64 requestId = m_requestId;
+    const QString host = remoteHost.trimmed();
+    const bool queued = QMetaObject::invokeMethod(m_worker,
+        [worker = m_worker, requestId, forwardId, localPort, host, remotePort] {
+            worker->startLocalForward(requestId, forwardId, localPort, host, remotePort);
+        }, Qt::QueuedConnection);
+    if (!queued) {
+        emit localForwardError(forwardId,
+            QStringLiteral("Could not schedule the SSH local forward."));
+        return false;
+    }
+    m_forwardPending = true;
+    return true;
+}
+
+void SshSession::stopLocalForward()
+{
+    if ((!m_forwardActive && !m_forwardPending) || !m_worker)
+        return;
+    const quint64 forwardId = m_forwardId;
+    const quint64 requestId = m_requestId;
+    QMetaObject::invokeMethod(m_worker,
+        [worker = m_worker, requestId, forwardId] {
+            worker->stopLocalForward(requestId, forwardId);
+        }, Qt::QueuedConnection);
+}
+
+int SshSession::localForwardBufferedBytes() const
+{
+    return m_worker ? m_worker->localForwardBufferedBytes() : 0;
+}
+
+int SshSession::localForwardBufferedBytesPeak() const
+{
+    return m_worker ? m_worker->localForwardBufferedBytesPeak() : 0;
+}
+
+quint64 SshSession::localForwardBackpressureEvents() const
+{
+    return m_worker ? m_worker->localForwardBackpressureEvents() : 0;
+}
+
+quint64 SshSession::localForwardRejectedConnections() const
+{
+    return m_worker ? m_worker->localForwardRejectedConnections() : 0;
+}
+
+int SshSession::localForwardPendingConnections() const
+{
+    return m_worker ? m_worker->localForwardPendingConnections() : 0;
+}
+
+int SshSession::localForwardPendingConnectionsHighWater() const
+{
+    return m_worker ? m_worker->localForwardPendingConnectionsHighWater() : 0;
+}
+
 void SshSession::disconnectSession()
 {
     if (m_state == QStringLiteral("Disconnected") || m_state == QStringLiteral("Error")
@@ -277,6 +386,34 @@ bool SshSession::ensureWorker()
     connect(m_worker, &SshWorker::errorOccurred, this, [this](quint64 id, const QString &message) {
         if (id == m_requestId)
             emit errorOccurred(message);
+    });
+    connect(m_worker, &SshWorker::localForwardStarted, this,
+            [this](quint64, quint64 forwardId, quint16 port) {
+        if (forwardId != m_forwardId) return;
+        m_forwardPending = false;
+        m_forwardActive = true;
+        m_forwardLocalPort = port;
+        emit localForwardStarted(forwardId, port);
+    });
+    connect(m_worker, &SshWorker::localForwardStopped, this,
+            [this](quint64, quint64 forwardId) {
+        if (forwardId != m_forwardId) return;
+        m_forwardPending = false;
+        m_forwardActive = false;
+        m_forwardLocalPort = 0;
+        emit localForwardStopped(forwardId);
+    });
+    connect(m_worker, &SshWorker::localForwardChannelOpened, this,
+            [this](quint64, quint64 forwardId) {
+        if (forwardId == m_forwardId) emit localForwardChannelOpened(forwardId);
+    });
+    connect(m_worker, &SshWorker::localForwardError, this,
+            [this](quint64, quint64 forwardId, const QString &message) {
+        if (forwardId == m_forwardId) {
+            if (!m_forwardActive)
+                m_forwardPending = false;
+            emit localForwardError(forwardId, message);
+        }
     });
     connect(m_worker, &SshWorker::rxSealed, this, [this](quint64 id, bool incomplete) {
         if (id != m_requestId)

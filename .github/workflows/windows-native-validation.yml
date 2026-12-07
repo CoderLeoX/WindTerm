@@ -587,11 +587,12 @@ jobs:
               'terminal-widget-find-vectors',
               'sftp-transfer-api-vectors', 'native-handle-transfer-vectors',
               'session-lifecycle-vectors', 'session-workspace-policy-vectors',
+              'ssh-local-forward-policy-vectors',
               'session-workspace-sftp-integration', 'windows-conpty-launch-diagnostic',
               'windows-local-shell-conpty-integration')
             if ($registeredTestNames.Count -ne $expectedWindowsTests.Count -or
                 (Compare-Object $expectedWindowsTests $registeredTestNames)) {
-              throw 'Windows CTest registration differs from the 18 expected platform-supported targets, including cross-platform vectors and ConPTY diagnostics/integration.'
+              throw 'Windows CTest registration differs from the 19 expected platform-supported targets, including cross-platform vectors and ConPTY diagnostics/integration.'
             }
 
             $stage = 'Dependency verification and application configure complete'

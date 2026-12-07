@@ -42,7 +42,7 @@ endif()
 function(configure_windows_application_target target)
     if(WIN32)
         target_compile_definitions(${target} PRIVATE NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
-        target_link_libraries(${target} PRIVATE Advapi32)
+        target_link_libraries(${target} PRIVATE Advapi32 ws2_32)
     endif()
 endfunction()
 
@@ -190,6 +190,9 @@ add_executable(serial-session
     app/SshSession.h
     app/SshWorker.cpp
     app/SshWorker.h
+    app/SshLocalForwardSocket.cpp
+    app/SshLocalForwardSocket.h
+    app/SshLocalForwardPolicy.h
     app/SftpSession.cpp
     app/SftpSession.h
     app/SftpWorker.cpp
@@ -420,6 +423,35 @@ if(BUILD_TESTING)
     configure_windows_application_target(session-workspace-policy-tests)
     add_test(NAME session-workspace-policy-vectors COMMAND session-workspace-policy-tests)
 
+    add_executable(ssh-local-forward-policy-tests app/tests/SshLocalForwardPolicyTests.cpp)
+    target_link_libraries(ssh-local-forward-policy-tests PRIVATE Qt5::Core)
+    configure_windows_application_target(ssh-local-forward-policy-tests)
+    add_test(NAME ssh-local-forward-policy-vectors COMMAND ssh-local-forward-policy-tests)
+
+    if(UNIX AND NOT APPLE)
+        find_program(LOCAL_FORWARD_SSHD_EXECUTABLE NAMES sshd)
+        find_program(LOCAL_FORWARD_SSH_KEYGEN_EXECUTABLE NAMES ssh-keygen)
+        if(LOCAL_FORWARD_SSHD_EXECUTABLE AND LOCAL_FORWARD_SSH_KEYGEN_EXECUTABLE)
+            add_executable(ssh-local-forward-integration-tests
+                app/tests/SshLocalForwardIntegrationTests.cpp
+                app/SshSession.cpp
+                app/SshSession.h
+                app/SshWorker.cpp
+                app/SshWorker.h
+                app/SshLocalForwardSocket.cpp
+                app/SshLocalForwardSocket.h
+                app/SshLocalForwardPolicy.h
+                app/ByteSession.h
+                app/GenerationSealNotifier.h)
+            target_link_libraries(ssh-local-forward-integration-tests PRIVATE
+                Qt5::Core Qt5::Network ssh Threads::Threads)
+            add_test(NAME ssh-local-forward-sshd-integration
+                COMMAND ssh-local-forward-integration-tests
+                    ${LOCAL_FORWARD_SSHD_EXECUTABLE} ${LOCAL_FORWARD_SSH_KEYGEN_EXECUTABLE})
+            set_tests_properties(ssh-local-forward-sshd-integration PROPERTIES TIMEOUT 60)
+        endif()
+    endif()
+
     add_executable(session-workspace-sftp-integration-tests
         app/tests/WorkspaceSftpIntegrationTests.cpp
         app/WorkspaceTab.cpp
@@ -462,6 +494,8 @@ if(BUILD_TESTING)
         app/SshSession.h
         app/SshWorker.cpp
         app/SshWorker.h
+        app/SshLocalForwardSocket.cpp
+        app/SshLocalForwardSocket.h
         app/SftpSession.cpp
         app/SftpSession.h
         app/SftpWorker.cpp

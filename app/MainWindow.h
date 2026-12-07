@@ -64,6 +64,8 @@ private:
     bool hasBusySession() const;
     QString describeProfile(const SessionProfile &profile) const;
     void openSftpBrowser();
+    void openLocalForwardDialog();
+    void updateLocalForwardButton();
     void beginAsyncClose();
     WorkspaceTab *createWorkspaceTab(const SessionProfile &profile);
     void setCurrentWorkspaceTab(int index);
@@ -115,6 +117,7 @@ private:
     QPushButton *m_connect = nullptr;
     QPushButton *m_cancel = nullptr;
     QPushButton *m_sftpButton = nullptr;
+    QPushButton *m_forwardButton = nullptr;
     QPushButton *m_clear = nullptr;
     QPushButton *m_manageProfiles = nullptr;
     QPushButton *m_saveProfile = nullptr;

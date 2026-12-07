@@ -16,6 +16,8 @@
 #include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QFileDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -299,6 +301,9 @@ MainWindow::MainWindow(QWidget *parent)
     m_sftpButton = new QPushButton(QStringLiteral("Open SFTP browser"), central);
     m_sftpButton->setEnabled(false);
     m_sftpButton->hide();
+    m_forwardButton = new QPushButton(QStringLiteral("Local Forward…"), central);
+    m_forwardButton->setEnabled(false);
+    m_forwardButton->hide();
     m_paste = new QPushButton(QStringLiteral("Paste…"), central);
     m_paste->setObjectName(QStringLiteral("pastePreviewButton"));
     m_paste->setEnabled(false);
@@ -306,6 +311,7 @@ MainWindow::MainWindow(QWidget *parent)
     connectionRow->addWidget(m_paste);
     connectionRow->addWidget(m_cancel);
     connectionRow->addWidget(m_sftpButton);
+    connectionRow->addWidget(m_forwardButton);
     layout->addLayout(connectionRow);
 
     m_terminalTabs = new QTabWidget(central);
@@ -441,6 +447,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_terminalTabs, &QTabWidget::tabCloseRequested,
             this, &MainWindow::closeWorkspaceTab);
     connect(m_sftpButton, &QPushButton::clicked, this, &MainWindow::openSftpBrowser);
+    connect(m_forwardButton, &QPushButton::clicked, this, &MainWindow::openLocalForwardDialog);
     connect(m_paste, &QPushButton::clicked, this, &MainWindow::openPasteDialog);
     connect(m_profiles, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &MainWindow::onProfileSelectionChanged);
@@ -543,6 +550,24 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
         drainWorkspaceTabs();
     });
     connect(tab, &WorkspaceTab::retired, this, &MainWindow::handleWorkspaceRetired);
+    if (SshSession *ssh = tab->sshSession()) {
+        connect(ssh, &SshSession::localForwardStarted, this,
+                [this, tab](quint64, quint16 port) {
+            if (tab == m_currentWorkspaceTab) updateLocalForwardButton();
+            statusBar()->showMessage(QStringLiteral("Local forward listening on 127.0.0.1:%1")
+                                         .arg(port), 10000);
+        });
+        connect(ssh, &SshSession::localForwardStopped, this,
+                [this, tab](quint64) {
+            if (tab == m_currentWorkspaceTab) updateLocalForwardButton();
+            statusBar()->showMessage(QStringLiteral("SSH local forward stopped."), 5000);
+        });
+        connect(ssh, &SshSession::localForwardError, this,
+                [this, tab](quint64, const QString &message) {
+            if (tab == m_currentWorkspaceTab) updateLocalForwardButton();
+            statusBar()->showMessage(QStringLiteral("SSH local forward: %1").arg(message), 12000);
+        });
+    }
     connect(tab->terminal(), &TerminalWidget::parserCountersChanged, this,
             [this, tab] { if (tab == m_currentWorkspaceTab) updateCounters(); });
     connect(tab->terminal(), &TerminalWidget::cellGeometryChanged, this,
@@ -647,6 +672,8 @@ void MainWindow::setCurrentWorkspaceTab(int index)
     const bool ssh = m_currentWorkspaceTab && m_currentWorkspaceTab->profile().transport == SessionTransport::Ssh;
     m_sftpButton->setVisible(ssh);
     m_sftpButton->setEnabled(ssh && m_currentWorkspaceTab->sshSession()->isConnected());
+    m_forwardButton->setVisible(ssh);
+    updateLocalForwardButton();
     m_paste->setEnabled(m_currentWorkspaceTab && m_currentWorkspaceTab->canAcceptUserInput()
                         && !m_workspaceCloseStarted);
     m_connect->setText(m_activeSession && m_activeSession->isConnected()
@@ -702,6 +729,7 @@ void MainWindow::handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, c
     m_cancel->setEnabled(state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling"));
     m_sftpButton->setEnabled(tab->profile().transport == SessionTransport::Ssh
                              && tab->sshSession()->isConnected());
+    updateLocalForwardButton();
     m_paste->setEnabled(tab == m_currentWorkspaceTab && tab->canAcceptUserInput()
                         && !m_workspaceCloseStarted);
     statusBar()->showMessage(QStringLiteral("%1 · %2").arg(tab->profile().name, state));
@@ -1257,6 +1285,63 @@ void MainWindow::openSftpBrowser()
                                    active.privateKeyPath, knownHosts);
     };
     m_sftpBindings.openBrowser(m_currentWorkspaceTab, connectSftp);
+}
+
+void MainWindow::updateLocalForwardButton()
+{
+    if (!m_forwardButton)
+        return;
+    SshSession *ssh = m_currentWorkspaceTab ? m_currentWorkspaceTab->sshSession() : nullptr;
+    const bool connected = ssh && ssh->isConnected() && !m_currentWorkspaceTab->isClosing()
+        && !m_workspaceCloseStarted;
+    if (ssh && ssh->hasLocalForward()) {
+        m_forwardButton->setText(ssh->localForwardActive()
+            ? QStringLiteral("Stop 127.0.0.1:%1").arg(ssh->localForwardPort())
+            : QStringLiteral("Starting local forward…"));
+        m_forwardButton->setEnabled(connected && ssh->localForwardActive());
+    } else {
+        m_forwardButton->setText(QStringLiteral("Local Forward…"));
+        m_forwardButton->setEnabled(connected);
+    }
+}
+
+void MainWindow::openLocalForwardDialog()
+{
+    WorkspaceTab *tab = m_currentWorkspaceTab;
+    SshSession *ssh = tab ? tab->sshSession() : nullptr;
+    if (!ssh || !ssh->isConnected() || tab->isClosing() || m_workspaceCloseStarted)
+        return;
+    if (ssh->hasLocalForward()) {
+        ssh->stopLocalForward();
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("SSH Local TCP Forward"));
+    auto *layout = new QFormLayout(&dialog);
+    auto *localPort = new QSpinBox(&dialog);
+    localPort->setRange(0, 65535);
+    localPort->setValue(0);
+    localPort->setSpecialValueText(QStringLiteral("Automatic (0)"));
+    auto *remoteHost = new QLineEdit(QStringLiteral("127.0.0.1"), &dialog);
+    remoteHost->setMaxLength(253);
+    auto *remotePort = new QSpinBox(&dialog);
+    remotePort->setRange(1, 65535);
+    remotePort->setValue(80);
+    layout->addRow(QStringLiteral("Local loopback port"), localPort);
+    layout->addRow(QStringLiteral("SSH-reachable host"), remoteHost);
+    layout->addRow(QStringLiteral("Remote port"), remotePort);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Start"));
+    layout->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted || tab != m_currentWorkspaceTab
+        || tab->isClosing() || !ssh->isConnected())
+        return;
+    ssh->startLocalForward(static_cast<quint16>(localPort->value()), remoteHost->text(),
+                           static_cast<quint16>(remotePort->value()));
+    updateLocalForwardButton();
 }
 
 void MainWindow::openPasteDialog()

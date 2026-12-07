@@ -23,6 +23,18 @@ public:
     void answerHostKey(quint64 requestId, HostKeyDecision decision);
     void provideSecret(quint64 requestId, QByteArray secret);
     bool setWindowSize(int columns, int rows);
+    bool startLocalForward(quint16 localPort, const QString &remoteHost, quint16 remotePort);
+    void stopLocalForward();
+    quint64 localForwardId() const { return m_forwardId; }
+    bool hasLocalForward() const { return m_forwardActive || m_forwardPending; }
+    bool localForwardActive() const { return m_forwardActive; }
+    quint16 localForwardPort() const { return m_forwardLocalPort; }
+    int localForwardBufferedBytes() const;
+    int localForwardBufferedBytesPeak() const;
+    quint64 localForwardBackpressureEvents() const;
+    quint64 localForwardRejectedConnections() const;
+    int localForwardPendingConnections() const;
+    int localForwardPendingConnectionsHighWater() const;
     quint64 requestId() const { return m_requestId; }
 
     void disconnectSession() override;
@@ -45,6 +57,10 @@ signals:
     void hostKeyVerificationRequested(quint64 requestId, const QString &host, quint16 port,
                                       const QString &keyType, const QString &fingerprint);
     void credentialsRequested(quint64 requestId, bool privateKey);
+    void localForwardStarted(quint64 forwardId, quint16 localPort);
+    void localForwardChannelOpened(quint64 forwardId);
+    void localForwardStopped(quint64 forwardId);
+    void localForwardError(quint64 forwardId, const QString &message);
 
 private:
     void setState(const QString &state);
@@ -59,4 +75,8 @@ private:
     bool m_rxSealed = true;
     bool m_incompleteRx = false;
     bool m_shutdownRequested = false;
+    quint64 m_forwardId = 0;
+    bool m_forwardActive = false;
+    bool m_forwardPending = false;
+    quint16 m_forwardLocalPort = 0;
 };

@@ -1,4 +1,5 @@
 #include "SshWorker.h"
+#include "SshLocalForwardPolicy.h"
 
 #include <QDir>
 #include <QFile>
@@ -8,6 +9,8 @@
 #include <QThread>
 
 #include <algorithm>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -632,6 +635,435 @@ void SshWorker::processConnected()
         else if (result != SSH_AGAIN)
             fail(QStringLiteral("Could not update the remote SSH terminal size."));
     }
+    processLocalForward();
+}
+
+void SshWorker::startLocalForward(quint64 requestId, quint64 forwardId,
+                                  quint16 localPort, const QString &remoteHost,
+                                  quint16 remotePort)
+{
+    if (!requestStillActive(requestId) || m_phase != Phase::Connected || m_forwardListener) {
+        emit localForwardError(requestId, forwardId,
+                               QStringLiteral("A local forward requires a connected SSH shell and no active forward."));
+        return;
+    }
+    if (!SshLocalForwardPolicy::validEndpoint(remoteHost, remotePort)) {
+        emit localForwardError(requestId, forwardId,
+                               QStringLiteral("Enter a valid SSH-reachable destination host and port."));
+        return;
+    }
+    auto *listener = new SshLocalForwardTcpServer;
+    if (!listener->listen(QHostAddress(QStringLiteral("127.0.0.1")), localPort)) {
+        const QString message = listener->errorString();
+        delete listener;
+        emit localForwardError(requestId, forwardId,
+                               QStringLiteral("Could not listen on 127.0.0.1: %1").arg(message));
+        return;
+    }
+    m_forwardListener = listener;
+    m_forwardId = forwardId;
+    m_forwardPort = listener->serverPort();
+    m_forwardHost = remoteHost.trimmed();
+    m_forwardRemotePort = remotePort;
+    m_forwardWritePending = false;
+    m_forwardRoundRobinStart = 0;
+    m_forwardBufferedBytes.store(0, std::memory_order_release);
+    m_forwardBufferedBytesPeak.store(0, std::memory_order_release);
+    m_forwardBackpressureEvents.store(0, std::memory_order_release);
+    m_forwardRejectedConnections.store(0, std::memory_order_release);
+    m_forwardPendingConnections.store(0, std::memory_order_release);
+    m_forwardPendingHighWater.store(0, std::memory_order_release);
+    m_forwardLastRejectedDescriptorCount = 0;
+    emit localForwardStarted(requestId, forwardId, m_forwardPort);
+}
+
+void SshWorker::stopLocalForward(quint64 requestId, quint64 forwardId)
+{
+    if (forwardId != m_forwardId || !m_forwardListener)
+        return;
+    if (requestId != m_activeRequestId && requestId != m_activeRequestId + 1)
+        return;
+    closeLocalForward(true);
+}
+
+void SshWorker::closeLocalForward(bool reportStopped)
+{
+    if (!m_forwardListener)
+        return;
+    const quint64 requestId = m_activeRequestId;
+    const quint64 forwardId = m_forwardId;
+    // Stop accepting before releasing any accepted socket or SSH channel.
+    m_forwardListener->close();
+    for (auto &client : m_forwardClients) {
+        client.socket.close();
+        if (client.channel) {
+            if (m_session && ssh_is_connected(m_session)) {
+                ssh_channel_send_eof(client.channel);
+                ssh_channel_close(client.channel);
+            }
+            ssh_channel_free(client.channel);
+        }
+    }
+    m_forwardClients.clear();
+    delete m_forwardListener;
+    m_forwardListener = nullptr;
+    m_forwardId = 0;
+    m_forwardPort = 0;
+    m_forwardHost.clear();
+    m_forwardRemotePort = 0;
+    m_forwardWritePending = false;
+    m_forwardPendingConnections.store(0, std::memory_order_release);
+    m_forwardBufferedBytes.store(0, std::memory_order_release);
+    if (reportStopped)
+        emit localForwardStopped(requestId, forwardId);
+}
+
+void SshWorker::processLocalForward()
+{
+    if (!m_forwardListener || !m_session || !ssh_is_connected(m_session))
+        return;
+    qintptr descriptor = -1;
+    while (m_forwardListener->takePendingDescriptor(&descriptor)) {
+        if (!SshLocalForwardPolicy::canAcceptConnection(
+                static_cast<int>(m_forwardClients.size()))) {
+            SshLocalForwardSocket::closeDescriptor(descriptor);
+            m_forwardRejectedConnections.fetch_add(1, std::memory_order_acq_rel);
+            emit localForwardError(m_activeRequestId, m_forwardId,
+                QStringLiteral("Local forward connection limit reached; the new loopback connection was rejected."));
+            continue;
+        }
+        ForwardClient client;
+        client.socket = SshLocalForwardSocket(descriptor);
+        client.channel = ssh_channel_new(m_session);
+        if (!client.channel) {
+            client.socket.close();
+            emit localForwardError(m_activeRequestId, m_forwardId,
+                                   QStringLiteral("Could not allocate an SSH forwarding channel."));
+            continue;
+        }
+        client.toRemote.reserve(SshLocalForwardPolicy::MaxBufferedBytesPerDirection);
+        client.toLocal.reserve(SshLocalForwardPolicy::MaxBufferedBytesPerDirection);
+        client.openingStarted.start();
+        m_forwardClients.push_back(std::move(client));
+    }
+    const quint64 rejectedNow = m_forwardListener->rejectedDescriptorCount();
+    if (rejectedNow > m_forwardLastRejectedDescriptorCount)
+        m_forwardRejectedConnections.fetch_add(rejectedNow - m_forwardLastRejectedDescriptorCount,
+                                            std::memory_order_acq_rel);
+    m_forwardLastRejectedDescriptorCount = rejectedNow;
+    m_forwardPendingConnections.store(m_forwardListener->pendingDescriptorCount(),
+                                      std::memory_order_release);
+    int pendingHigh = m_forwardPendingHighWater.load(std::memory_order_acquire);
+    while (m_forwardListener->pendingDescriptorHighWater() > pendingHigh
+           && !m_forwardPendingHighWater.compare_exchange_weak(
+               pendingHigh, m_forwardListener->pendingDescriptorHighWater(),
+               std::memory_order_acq_rel)) {
+    }
+
+    int tickBudget = SshLocalForwardPolicy::MaxBytesPerTick;
+    if (m_forwardClients.empty()) {
+        m_forwardRoundRobinStart = 0;
+        m_forwardBufferedBytes.store(0, std::memory_order_release);
+        return;
+    }
+    const size_t first = m_forwardRoundRobinStart % m_forwardClients.size();
+    size_t visited = 0;
+    size_t index = first;
+    while (visited < m_forwardClients.size() && tickBudget > 0) {
+        if (index >= m_forwardClients.size())
+            index = 0;
+        auto &client = m_forwardClients[index];
+        ++visited;
+        if (!client.socket.isValid()) {
+            if (client.channelWritePending) {
+                if (m_forwardWritePending) {
+                    const int flushed = ssh_blocking_flush(m_session, 0);
+                    if (flushed == SSH_OK) {
+                        m_forwardWritePending = false;
+                        client.channelWritePending = false;
+                    } else if (flushed == SSH_ERROR) {
+                        emit localForwardError(m_activeRequestId, m_forwardId,
+                            QStringLiteral("Flushing SSH forwarding data failed: %1")
+                                .arg(libsshError(m_session)));
+                        client.channelWritePending = false;
+                        m_forwardWritePending = false;
+                    }
+                }
+                if (client.channelWritePending) {
+                    ++index;
+                    continue;
+                }
+            }
+            if (client.channel) {
+                if (ssh_is_connected(m_session)) {
+                    ssh_channel_send_eof(client.channel);
+                    ssh_channel_close(client.channel);
+                }
+                ssh_channel_free(client.channel);
+            }
+            m_forwardClients.erase(m_forwardClients.begin() + static_cast<ptrdiff_t>(index));
+            --visited;
+            continue;
+        }
+
+        if (client.opening) {
+            if (client.openingStarted.elapsed() > 10000) {
+                client.socket.close();
+                ssh_channel_free(client.channel);
+                m_forwardClients.erase(m_forwardClients.begin() + static_cast<ptrdiff_t>(index));
+                --visited;
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("Opening the SSH forwarding channel timed out; the local connection was closed."));
+                continue;
+            }
+            const QByteArray host = m_forwardHost.toUtf8();
+            const QByteArray originHost = QByteArrayLiteral("127.0.0.1");
+            const int result = ssh_channel_open_forward(client.channel, host.constData(),
+                m_forwardRemotePort, originHost.constData(), client.socket.peerPort());
+            if (result == SSH_AGAIN) {
+                ++index;
+                continue;
+            }
+            if (result != SSH_OK) {
+                client.socket.close();
+                ssh_channel_free(client.channel);
+                m_forwardClients.erase(m_forwardClients.begin() + static_cast<ptrdiff_t>(index));
+                --visited;
+                // A refused destination belongs to this forwarding request, not the shell.
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("The SSH server refused the forwarding destination: %1")
+                        .arg(libsshError(m_session)));
+                continue;
+            }
+            client.opening = false;
+            client.lastRemoteWindow = ssh_channel_window_size(client.channel);
+            emit localForwardChannelOpened(m_activeRequestId, m_forwardId);
+        }
+
+        const uint32_t remoteWindow = ssh_channel_window_size(client.channel);
+        if (remoteWindow > client.lastRemoteWindow) {
+            const uint32_t adjustment = remoteWindow - client.lastRemoteWindow;
+            client.unacknowledgedRemoteBytes = qMax(0,
+                client.unacknowledgedRemoteBytes - static_cast<int>(qMin<uint32_t>(
+                    adjustment, static_cast<uint32_t>(std::numeric_limits<int>::max()))));
+        }
+        client.lastRemoteWindow = remoteWindow;
+
+        if (!client.localReadEof
+            && client.toRemote.size() < SshLocalForwardPolicy::MaxBufferedBytesPerDirection) {
+            const int allowance = SshLocalForwardPolicy::allowance(
+                client.toRemote.size(), tickBudget);
+            if (allowance > 0) {
+                char incoming[4096];
+                const int readCapacity = qMin(allowance, static_cast<int>(sizeof(incoming)));
+                const auto received = client.socket.read(incoming, readCapacity);
+                if (received.status == SshLocalForwardSocket::IoStatus::Progress) {
+                    client.toRemote.append(incoming, received.bytes);
+                    tickBudget -= received.bytes;
+                } else if (received.status == SshLocalForwardSocket::IoStatus::EndOfStream) {
+                    client.localReadEof = true;
+                } else if (received.status == SshLocalForwardSocket::IoStatus::Error) {
+                    emit localForwardError(m_activeRequestId, m_forwardId,
+                        QStringLiteral("Reading the loopback client socket failed (%1).")
+                            .arg(received.error));
+                    client.socket.close();
+                    client.localSocketFailed = true;
+                    client.localReadEof = true;
+                    client.toRemote.clear();
+                    client.toLocal.clear();
+                }
+            }
+        }
+        if (client.localSocketFailed) {
+            if (client.channelWritePending && m_forwardWritePending) {
+                const int flushed = ssh_blocking_flush(m_session, 0);
+                if (flushed == SSH_OK) {
+                    m_forwardWritePending = false;
+                    client.channelWritePending = false;
+                } else if (flushed == SSH_ERROR) {
+                    client.channelWritePending = false;
+                    m_forwardWritePending = false;
+                }
+            }
+            if (!client.channelWritePending) {
+                if (client.channel) {
+                    if (ssh_is_connected(m_session)) {
+                        ssh_channel_send_eof(client.channel);
+                        ssh_channel_close(client.channel);
+                    }
+                    ssh_channel_free(client.channel);
+                }
+                m_forwardClients.erase(m_forwardClients.begin() + static_cast<ptrdiff_t>(index));
+                --visited;
+                continue;
+            }
+            ++index;
+            continue;
+        }
+        const int amount = SshLocalForwardPolicy::channelWriteAllowance(
+            client.toRemote.size(), client.unacknowledgedRemoteBytes, tickBudget);
+        if (!client.localReadEof
+            && (client.toRemote.size() >= SshLocalForwardPolicy::MaxBufferedBytesPerDirection
+                || (!client.toRemote.isEmpty() && amount == 0
+                    && client.unacknowledgedRemoteBytes
+                        >= SshLocalForwardPolicy::MaxUnacknowledgedChannelBytes)))
+            m_forwardBackpressureEvents.fetch_add(1, std::memory_order_acq_rel);
+        if (!m_forwardWritePending && client.channel && !client.toRemote.isEmpty() && amount > 0) {
+            const int written = ssh_channel_write(client.channel, client.toRemote.constData(),
+                                                   static_cast<uint32_t>(amount));
+            if (written > 0) {
+                client.toRemote.remove(0, written);
+                tickBudget -= written;
+                client.unacknowledgedRemoteBytes += written;
+                m_forwardWritePending = true;
+                client.channelWritePending = true;
+                client.lastRemoteWindow = ssh_channel_window_size(client.channel);
+            } else if (written == SSH_ERROR) {
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("Writing to the SSH forwarding channel failed: %1")
+                        .arg(libsshError(m_session)));
+                client.socket.close();
+                client.localSocketFailed = true;
+                client.localReadEof = true;
+                client.toRemote.clear();
+                client.toLocal.clear();
+            }
+        }
+        if (m_forwardWritePending && client.channelWritePending) {
+            const int flushed = ssh_blocking_flush(m_session, 0);
+            if (flushed == SSH_OK) {
+                m_forwardWritePending = false;
+                client.channelWritePending = false;
+            }
+            else if (flushed == SSH_ERROR) {
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("Flushing SSH forwarding data failed: %1")
+                        .arg(libsshError(m_session)));
+                client.socket.close();
+                client.localSocketFailed = true;
+                client.localReadEof = true;
+                client.toRemote.clear();
+                client.toLocal.clear();
+                client.channelWritePending = false;
+                m_forwardWritePending = false;
+            }
+        }
+
+        if (client.localReadEof && client.toRemote.isEmpty()
+            && !client.channelWritePending && !m_forwardWritePending && !client.channelEofSent) {
+            const int eofResult = ssh_channel_send_eof(client.channel);
+            if (eofResult == SSH_OK)
+                client.channelEofSent = true;
+            else if (eofResult != SSH_AGAIN) {
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("Could not send EOF for the local forwarding channel."));
+                client.socket.close();
+            }
+        }
+
+        if (client.channel && !client.remoteEof && !client.localSocketFailed
+            && client.toLocal.size() < SshLocalForwardPolicy::MaxBufferedBytesPerDirection
+            && tickBudget > 0) {
+            char buffer[4096];
+            const int allowance = SshLocalForwardPolicy::allowance(
+                client.toLocal.size(), qMin(tickBudget, static_cast<int>(sizeof(buffer))));
+            if (allowance > 0) {
+                const int received = ssh_channel_read_nonblocking(client.channel, buffer,
+                    static_cast<uint32_t>(allowance), 0);
+                if (received > 0) {
+                    client.toLocal.append(buffer, received);
+                    tickBudget -= received;
+                } else if (received == SSH_EOF || ssh_channel_is_eof(client.channel)
+                           || ssh_channel_is_closed(client.channel)) {
+                    client.remoteEof = true;
+                } else if (received == SSH_ERROR) {
+                    emit localForwardError(m_activeRequestId, m_forwardId,
+                        QStringLiteral("Reading from the SSH forwarding channel failed: %1")
+                            .arg(libsshError(m_session)));
+                    client.socket.close();
+                }
+            }
+        }
+        if (!client.toLocal.isEmpty() && client.socket.isValid() && tickBudget > 0) {
+            const int amount = std::min({client.toLocal.size(), tickBudget,
+                                         SshLocalForwardPolicy::MaxChannelWriteBytes});
+            const auto sent = client.socket.write(client.toLocal.constData(), amount);
+            if (sent.status == SshLocalForwardSocket::IoStatus::Progress) {
+                client.toLocal.remove(0, sent.bytes);
+                tickBudget -= sent.bytes;
+            } else if (sent.status == SshLocalForwardSocket::IoStatus::Error) {
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("Writing to the loopback client socket failed (%1).")
+                        .arg(sent.error));
+                client.socket.close();
+                client.localSocketFailed = true;
+                client.localReadEof = true;
+                client.toRemote.clear();
+                client.toLocal.clear();
+            }
+        }
+        if (client.localSocketFailed) {
+            if (client.channelWritePending && m_forwardWritePending) {
+                const int flushed = ssh_blocking_flush(m_session, 0);
+                if (flushed == SSH_OK) {
+                    m_forwardWritePending = false;
+                    client.channelWritePending = false;
+                } else if (flushed == SSH_ERROR) {
+                    client.channelWritePending = false;
+                    m_forwardWritePending = false;
+                }
+            }
+            if (!client.channelWritePending) {
+                if (client.channel) {
+                    if (ssh_is_connected(m_session)) {
+                        ssh_channel_send_eof(client.channel);
+                        ssh_channel_close(client.channel);
+                    }
+                    ssh_channel_free(client.channel);
+                }
+                m_forwardClients.erase(m_forwardClients.begin() + static_cast<ptrdiff_t>(index));
+                --visited;
+                continue;
+            }
+            ++index;
+            continue;
+        }
+        if (client.remoteEof && client.toLocal.isEmpty() && client.socket.isValid()
+            && !client.localWriteShutdown) {
+            int error = 0;
+            if (client.socket.shutdownWrite(&error))
+                client.localWriteShutdown = true;
+            else {
+                emit localForwardError(m_activeRequestId, m_forwardId,
+                    QStringLiteral("Could not half-close the loopback client write side (%1).")
+                        .arg(error));
+                client.socket.close();
+            }
+        }
+        if (client.remoteEof && client.localReadEof && client.toLocal.isEmpty()
+            && client.toRemote.isEmpty() && !client.channelWritePending && client.socket.isValid()) {
+            client.socket.close();
+            if (client.channel) {
+                ssh_channel_close(client.channel);
+                ssh_channel_free(client.channel);
+                client.channel = nullptr;
+            }
+        }
+        index = (index + 1) % qMax<size_t>(1, m_forwardClients.size());
+    }
+    m_forwardRoundRobinStart = SshLocalForwardPolicy::nextRoundRobinStart(
+        first, m_forwardClients.size());
+    int bufferedTotal = 0;
+    for (const auto &client : m_forwardClients) {
+        bufferedTotal += client.toRemote.size() + client.toLocal.size()
+            + client.unacknowledgedRemoteBytes;
+    }
+    m_forwardBufferedBytes.store(bufferedTotal, std::memory_order_release);
+    int peak = m_forwardBufferedBytesPeak.load(std::memory_order_acquire);
+    while (bufferedTotal > peak
+           && !m_forwardBufferedBytesPeak.compare_exchange_weak(
+               peak, bufferedTotal, std::memory_order_acq_rel)) {
+    }
 }
 
 void SshWorker::drainReceiveQueue()
@@ -719,6 +1151,7 @@ void SshWorker::beginRemoteCloseDrain()
     if (m_phase == Phase::DrainingRemoteClose || m_phase == Phase::Idle)
         return;
     m_phase = Phase::DrainingRemoteClose;
+    closeLocalForward(true);
     m_remoteDrainErrorSince.invalidate();
     {
         QMutexLocker lock(&m_bufferMutex);
@@ -838,6 +1271,7 @@ void SshWorker::cancelCurrent()
 
 void SshWorker::closeHandles(bool countUnreadRx)
 {
+    closeLocalForward(true);
     m_cleanupUnreadBytesUnknown = false;
     if (m_channel && countUnreadRx) {
         char buffer[16 * 1024];

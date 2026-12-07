@@ -173,7 +173,7 @@ unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
-For the current serial RX Hex, ETW, Paste Dialog, and Session Tree candidate, Windows CMake registers 18 tests when the
+For the current serial RX Hex, ETW, Paste Dialog, Session Tree, and SSH local-forward policy candidate, Windows CMake registers 19 tests when the
 SDK ConPTY compile check is available. Sixteen `BUILD_TESTING` targets are
 cross-platform; two more are Windows ConPTY targets. The Windows workflow
 checks both the exact names and
