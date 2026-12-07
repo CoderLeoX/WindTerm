@@ -173,13 +173,12 @@ unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
-For the current serial RX Hex, ETW, Paste Dialog, Session Tree, and SSH local-forward policy candidate, Windows CMake registers 19 tests when the
-SDK ConPTY compile check is available. Sixteen `BUILD_TESTING` targets are
-cross-platform; two more are Windows ConPTY targets. The Windows workflow
-checks both the exact names and
-count before building, so keep that expected list in sync when adding a CTest
-target. The Linux-only serial/local-shell PTY tests are not part of the Windows
-list. The current names are:
+For the current application, Windows CMake registers 21 tests when the
+SDK ConPTY compile check is available. This candidate adds
+`workspace-state-store-vectors` and `workspace-state-policy-vectors`. The
+Windows validation owner must update the workflow's exact-name/count gate
+before dispatching this candidate. The Linux-only serial/local-shell PTY tests
+are not part of the Windows list. The current names are:
 
 - `session-catalog-vectors`
 - `serial-baud-options-vectors`
@@ -196,6 +195,9 @@ list. The current names are:
 - `native-handle-transfer-vectors`
 - `session-lifecycle-vectors`
 - `session-workspace-policy-vectors`
+- `workspace-state-store-vectors`
+- `workspace-state-policy-vectors`
+- `ssh-local-forward-policy-vectors`
 - `session-workspace-sftp-integration`
 - `windows-conpty-launch-diagnostic`
 - `windows-local-shell-conpty-integration`

@@ -7,6 +7,8 @@
 #include "SftpWorkspaceBindings.h"
 #include "SessionTreeWidget.h"
 #include "SessionTreeOpenController.h"
+#include "WorkspaceStatePolicy.h"
+#include "WorkspaceStateStore.h"
 
 #include <QMap>
 #include <QMainWindow>
@@ -49,6 +51,13 @@ private:
     void updateCounters();
     void updateConnectionSummary();
     void initializeCatalog();
+    void initializeWorkspaceState();
+    void restoreNextWorkspaceTab();
+    bool workspaceStatePersistenceAllowed() const;
+    void noteWorkspaceStateUserChange();
+    void startWorkspaceStateAutoSaveIfAllowed();
+    void scheduleWorkspaceStateSave();
+    bool saveWorkspaceState(bool reportFailure, bool forceFailureReport = false);
     void rebuildProfileList(const QString &selectId);
     void onProfileSelectionChanged(int index);
     void applySelectedProfile();
@@ -106,6 +115,7 @@ private:
     QComboBox *m_parity = nullptr;
     QComboBox *m_stopBits = nullptr;
     QComboBox *m_flowControl = nullptr;
+    QSpinBox *m_autoSaveIntervalMinutes = nullptr;
     QCheckBox *m_payloadLog = nullptr;
     QCheckBox *m_autoScroll = nullptr;
     QCheckBox *m_serialRxHexView = nullptr;
@@ -128,6 +138,21 @@ private:
     QPointer<SessionCatalogDialog> m_catalogDialog;
     QMap<QString, QString> m_knownPorts;
     SessionCatalogStore m_catalog;
+    WorkspaceStateStore m_workspaceStateStore;
+    QVector<SessionProfile> m_restoreProfiles;
+    QString m_restoreSelectedTabId;
+    int m_restoreNextIndex = 0;
+    int m_restoreSkippedProfiles = 0;
+    int m_restoreSelectedIndex = -1;
+    bool m_workspaceStateReady = false;
+    bool m_restoringWorkspace = false;
+    WorkspaceStateWriteCoordinator m_workspaceStateWriteCoordinator;
+    bool m_restoreCreatingTab = false;
+    bool m_restoreSelectionChangedByUser = false;
+    bool m_workspaceStateFlushedForClose = false;
+    bool m_workspaceStateSaveErrorNotified = false;
+    QTimer *m_workspaceAutoSaveTimer = nullptr;
+    QTimer *m_workspaceStateSaveTimer = nullptr;
     QString m_selectedProfileId;
     QString m_activeProfileId;
     std::optional<SessionProfile> m_activeProfileSnapshot;

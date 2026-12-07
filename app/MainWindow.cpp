@@ -178,6 +178,20 @@ MainWindow::MainWindow(QWidget *parent)
     profileRow->addWidget(m_manageProfiles);
     layout->addLayout(profileRow);
 
+    auto *recoveryRow = new QHBoxLayout;
+    recoveryRow->addWidget(new QLabel(QStringLiteral("Autosave open sessions every"), central));
+    m_autoSaveIntervalMinutes = new QSpinBox(central);
+    m_autoSaveIntervalMinutes->setObjectName(QStringLiteral("workspaceAutoSaveIntervalMinutes"));
+    m_autoSaveIntervalMinutes->setRange(WorkspaceStateStore::MinimumAutoSaveIntervalMinutes,
+                                        WorkspaceStateStore::MaximumAutoSaveIntervalMinutes);
+    m_autoSaveIntervalMinutes->setValue(WorkspaceStateStore::DefaultAutoSaveIntervalMinutes);
+    m_autoSaveIntervalMinutes->setSuffix(QStringLiteral(" min"));
+    m_autoSaveIntervalMinutes->setToolTip(QStringLiteral(
+        "This project saves the open profile references and selected tab. It does not save terminal output or credentials."));
+    recoveryRow->addWidget(m_autoSaveIntervalMinutes);
+    recoveryRow->addStretch(1);
+    layout->addLayout(recoveryRow);
+
     m_serialConfig = new QGroupBox(QStringLiteral("Serial connection"), central);
     auto *form = new QFormLayout;
 
@@ -451,6 +465,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_paste, &QPushButton::clicked, this, &MainWindow::openPasteDialog);
     connect(m_profiles, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &MainWindow::onProfileSelectionChanged);
+    connect(m_autoSaveIntervalMinutes, qOverload<int>(&QSpinBox::valueChanged), this, [this](int minutes) {
+        QSettings settings;
+        settings.setValue(QStringLiteral("application.autoSaveHistoryInterval"), minutes);
+        if (m_workspaceAutoSaveTimer && m_workspaceStateStore.isWritable())
+            m_workspaceAutoSaveTimer->setInterval(minutes * 60 * 1000);
+    });
     connect(m_saveProfile, &QPushButton::clicked, this, &MainWindow::saveSelectedProfile);
     connect(m_manageProfiles, &QPushButton::clicked, this, &MainWindow::openProfileManager);
     connect(m_host, &QLineEdit::textChanged, this, [this] { markProfileDirty(); });
@@ -495,6 +515,22 @@ MainWindow::MainWindow(QWidget *parent)
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
         connect(box, qOverload<int>(&QComboBox::currentIndexChanged), this, updateSummary);
     connect(m_baud->lineEdit(), &QLineEdit::textChanged, this, updateSummary);
+    m_workspaceAutoSaveTimer = new QTimer(this);
+    connect(m_workspaceAutoSaveTimer, &QTimer::timeout, this, [this] {
+        if (!m_workspaceCloseStarted && !m_closeRequested && !m_restoringWorkspace
+            && workspaceStatePersistenceAllowed()) {
+            saveWorkspaceState(true);
+        }
+    });
+    m_workspaceStateSaveTimer = new QTimer(this);
+    m_workspaceStateSaveTimer->setSingleShot(true);
+    m_workspaceStateSaveTimer->setInterval(250);
+    connect(m_workspaceStateSaveTimer, &QTimer::timeout, this, [this] {
+        if (!m_workspaceCloseStarted && !m_closeRequested && !m_restoringWorkspace
+            && workspaceStatePersistenceAllowed()) {
+            saveWorkspaceState(true);
+        }
+    });
     m_rxDrainTimer = new QTimer(this);
     m_rxDrainTimer->setInterval(16);
     connect(m_rxDrainTimer, &QTimer::timeout, this, &MainWindow::drainWorkspaceTabs);
@@ -523,6 +559,11 @@ MainWindow::~MainWindow()
 
 WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
 {
+    if (m_restoringWorkspace && !m_restoreCreatingTab) {
+        statusBar()->showMessage(QStringLiteral(
+            "Last-session restore is in progress; wait for it to finish before opening another tab."), 8000);
+        return nullptr;
+    }
     if (!SessionWorkspacePolicy::canOpenTab(
             m_workspaceTabs.size(), m_closeRequested || m_workspaceCloseStarted)) {
         statusBar()->showMessage(m_workspaceCloseStarted || m_closeRequested
@@ -531,6 +572,8 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
         return nullptr;
     }
     auto *tab = new WorkspaceTab(profile, m_terminalTabs, m_pausedFrameBudget, this);
+    if (!m_restoreCreatingTab)
+        noteWorkspaceStateUserChange();
     m_sftpBindings.bindTab(tab);
     m_workspaceTabs.push_back(tab);
     const QString label = profile.name.isEmpty() ? sessionTransportLabel(profile.transport) : profile.name;
@@ -646,6 +689,13 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
 
 void MainWindow::setCurrentWorkspaceTab(int index)
 {
+    if (m_restoringWorkspace && !m_restoreCreatingTab) {
+        m_restoreSelectionChangedByUser = true;
+        if (m_workspaceStateWriteCoordinator.noteSelectionChange())
+            startWorkspaceStateAutoSaveIfAllowed();
+    } else if (!m_restoreCreatingTab && !m_workspaceCloseStarted && !m_closeRequested) {
+        noteWorkspaceStateUserChange();
+    }
     for (WorkspaceTab *tab : m_workspaceTabs)
         tab->setInputActive(tab == (index >= 0 && index < m_workspaceTabs.size()
                                     ? m_workspaceTabs.at(index) : nullptr));
@@ -682,16 +732,20 @@ void MainWindow::setCurrentWorkspaceTab(int index)
     if (m_workspaceCloseStarted) m_connect->setEnabled(false);
     refreshSessionTree();
     updateCounters(); updateConnectionSummary();
+    scheduleWorkspaceStateSave();
 }
 
 void MainWindow::closeWorkspaceTab(int index)
 {
     if (index < 0 || index >= m_workspaceTabs.size()) return;
     WorkspaceTab *tab = m_workspaceTabs.at(index);
+    if (!m_workspaceCloseStarted && !m_closeRequested)
+        noteWorkspaceStateUserChange();
     const auto prompts = tab->terminal()->findChildren<QDialog *>();
     for (QDialog *prompt : prompts) prompt->close();
     m_sftpBindings.closeTab(tab);
     tab->requestClose();
+    scheduleWorkspaceStateSave();
     refreshSessionTree();
     if (tab == m_currentWorkspaceTab)
         m_paste->setEnabled(false);
@@ -711,6 +765,7 @@ void MainWindow::handleWorkspaceRetired(WorkspaceTab *tab)
     if (m_currentWorkspaceTab == tab) m_currentWorkspaceTab = nullptr;
     tab->deleteLater();
     setCurrentWorkspaceTab(m_terminalTabs->currentIndex());
+    scheduleWorkspaceStateSave();
     refreshSessionTree();
     if (m_workspaceCloseStarted) maybeFinishWorkspaceClose();
 }
@@ -791,6 +846,18 @@ void MainWindow::beginWorkspaceClose()
 {
     if (m_workspaceCloseStarted) return;
     m_workspaceCloseStarted = true;
+    if (m_restoringWorkspace) {
+        // Retire the restore transaction synchronously with the close wave.
+        // A later Stay action must not inherit selection or write-arming state
+        // from the incomplete restore.
+        m_restoringWorkspace = false;
+        m_workspaceStateWriteCoordinator.interruptRestore();
+        m_restoreSelectionChangedByUser = false;
+        m_restoreProfiles.clear();
+        m_restoreNextIndex = 0;
+        m_restoreSelectedIndex = -1;
+        m_restoreSelectedTabId.clear();
+    }
     refreshSessionTree();
     m_sftpBindings.closeAll();
     for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
@@ -811,7 +878,9 @@ void MainWindow::maybeFinishWorkspaceClose()
     } else {
         m_workspaceCloseStarted = false;
         refreshSessionTree();
+        m_workspaceStateFlushedForClose = false;
         statusBar()->showMessage(QStringLiteral("Closing sessions finished; the application stayed open."), 10000);
+        saveWorkspaceState(true);
         m_transport->setEnabled(false);
         m_profiles->setEnabled(m_catalogReady);
         m_manageProfiles->setEnabled(m_catalogReady);
@@ -833,6 +902,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::beginAsyncClose()
 {
+    bool workspaceStateFlushed = true;
+    if (!m_workspaceStateFlushedForClose) {
+        workspaceStateFlushed = saveWorkspaceState(true, true);
+        m_workspaceStateFlushedForClose = true;
+    }
     m_closeRequested = true;
     if (!m_closeProgress) {
         auto *dialog = new QDialog(this);
@@ -843,12 +917,16 @@ void MainWindow::beginAsyncClose()
         auto *layout = new QVBoxLayout(dialog);
         m_closeProgressText = new QLabel(dialog);
         m_closeProgressText->setWordWrap(true);
-        m_closeProgressText->setText(QStringLiteral("Stopping all session tabs and draining retained output…"));
+        m_closeProgressText->setText(workspaceStateFlushed
+            ? QStringLiteral("Stopping all session tabs and draining retained output…")
+            : QStringLiteral("Open-session state could not be saved; the previous state file remains unchanged. "
+                             "Stopping all session tabs and draining retained output…"));
         layout->addWidget(m_closeProgressText);
         auto *stay = new QPushButton(QStringLiteral("Stay in app"), dialog);
         layout->addWidget(stay, 0, Qt::AlignRight);
         connect(stay, &QPushButton::clicked, this, [this] {
             m_closeRequested = false;
+            m_workspaceStateFlushedForClose = false;
             refreshSessionTree();
             m_connect->setEnabled(false);
             if (m_closeProgressText)
@@ -856,7 +934,7 @@ void MainWindow::beginAsyncClose()
         });
         m_closeProgress = dialog;
     }
-    if (m_closeProgressText)
+    if (m_closeProgressText && workspaceStateFlushed)
         m_closeProgressText->setText(QStringLiteral("Stopping all session tabs and draining retained output…"));
     m_closeProgress->show();
     m_closeProgress->raise();
@@ -976,6 +1054,191 @@ void MainWindow::initializeCatalog()
         .arg(lockNote, m_legacySerialFallbackNotice.isEmpty()
             ? QString() : QStringLiteral(" %1").arg(m_legacySerialFallbackNotice)));
     updateConnectionSummary();
+    initializeWorkspaceState();
+}
+
+void MainWindow::initializeWorkspaceState()
+{
+    QSettings settings;
+    bool intervalOk = false;
+    const int configuredInterval = settings.value(QStringLiteral("application.autoSaveHistoryInterval"),
+        WorkspaceStateStore::DefaultAutoSaveIntervalMinutes).toInt(&intervalOk);
+    const int interval = intervalOk
+        ? qBound(WorkspaceStateStore::MinimumAutoSaveIntervalMinutes,
+                 configuredInterval, WorkspaceStateStore::MaximumAutoSaveIntervalMinutes)
+        : WorkspaceStateStore::DefaultAutoSaveIntervalMinutes;
+    m_autoSaveIntervalMinutes->setValue(interval);
+
+    QString error;
+    if (!m_workspaceStateStore.open(m_catalog.directoryPath(), &error)) {
+        statusBar()->showMessage(QStringLiteral(
+            "Open-session restore is unavailable; the saved state was left unchanged. %1").arg(error), 15000);
+        return;
+    }
+    m_workspaceStateReady = true;
+    if (m_workspaceStateStore.isWritable()) {
+        m_workspaceAutoSaveTimer->setInterval(interval * 60 * 1000);
+    } else {
+        statusBar()->showMessage(QStringLiteral(
+            "Open sessions were read, but autosave is disabled because another application instance owns the state lock."), 12000);
+    }
+
+    const WorkspaceState saved = m_workspaceStateStore.state();
+    const QString startupSessions = settings.value(QStringLiteral("editor.startupSessions"),
+                                                   QStringLiteral("LastSessions")).toString().trimmed();
+    if (startupSessions.compare(QStringLiteral("None"), Qt::CaseInsensitive) == 0) {
+        m_workspaceStateWriteCoordinator.interruptRestore();
+        return;
+    }
+    if (!WorkspaceStatePolicy::shouldRestoreLastSessions(startupSessions)) {
+        statusBar()->showMessage(QStringLiteral(
+            "Open-session restore was skipped because editor.startupSessions uses an unsupported value: %1. "
+            "Supported values are LastSessions and None.").arg(startupSessions), 15000);
+        m_workspaceStateWriteCoordinator.interruptRestore();
+        return;
+    }
+    if (saved.openProfileIds.isEmpty()) {
+        m_workspaceStateWriteCoordinator.completeRestore();
+        startWorkspaceStateAutoSaveIfAllowed();
+        return;
+    }
+    const WorkspaceStatePolicy::RestorePlan plan =
+        WorkspaceStatePolicy::resolve(saved, m_catalog.data().profiles);
+    m_restoreProfiles = plan.profilesInOrder;
+    m_restoreSelectedIndex = plan.selectedIndex;
+    m_restoreSkippedProfiles = plan.missingProfileIds.size();
+    m_restoreNextIndex = 0;
+    m_restoreSelectedTabId.clear();
+    m_restoreSelectionChangedByUser = false;
+    m_restoringWorkspace = true;
+    m_workspaceStateWriteCoordinator.beginRestore();
+    QTimer::singleShot(0, this, &MainWindow::restoreNextWorkspaceTab);
+}
+
+void MainWindow::restoreNextWorkspaceTab()
+{
+    if (!m_restoringWorkspace)
+        return;
+    if (m_closeRequested || m_workspaceCloseStarted) {
+        m_restoringWorkspace = false;
+        m_workspaceStateWriteCoordinator.interruptRestore();
+        m_restoreSelectionChangedByUser = false;
+        m_restoreProfiles.clear();
+        return;
+    }
+    if (m_restoreNextIndex < m_restoreProfiles.size()) {
+        const int restoreIndex = m_restoreNextIndex++;
+        const SessionProfile profile = m_restoreProfiles.at(restoreIndex);
+        QString validationError;
+        if (!validateSessionProfile(profile, &validationError, true)) {
+            ++m_restoreSkippedProfiles;
+            QTimer::singleShot(0, this, &MainWindow::restoreNextWorkspaceTab);
+            return;
+        }
+        m_restoreCreatingTab = true;
+        WorkspaceTab *tab = createWorkspaceTab(profile);
+        m_restoreCreatingTab = false;
+        if (!tab) {
+            ++m_restoreSkippedProfiles;
+        } else if (restoreIndex == m_restoreSelectedIndex) {
+            m_restoreSelectedTabId = tab->id();
+        }
+        // Create and begin each transport on a separate event-loop turn. The
+        // transport startup itself remains asynchronous and uses normal prompts.
+        QTimer::singleShot(0, this, &MainWindow::restoreNextWorkspaceTab);
+        return;
+    }
+
+    m_restoringWorkspace = false;
+    m_workspaceStateWriteCoordinator.completeRestore();
+    startWorkspaceStateAutoSaveIfAllowed();
+    int selected = -1;
+    for (int index = 0; index < m_workspaceTabs.size(); ++index) {
+        if (!m_restoreSelectedTabId.isEmpty()
+            && m_workspaceTabs.at(index)->id() == m_restoreSelectedTabId) {
+            selected = index;
+            break;
+        }
+    }
+    if (selected < 0 && !m_workspaceTabs.isEmpty())
+        selected = 0;
+    if (!m_restoreSelectionChangedByUser && selected >= 0)
+        m_terminalTabs->setCurrentIndex(selected);
+    if (m_restoreSkippedProfiles > 0) {
+        statusBar()->showMessage(QStringLiteral(
+            "Restored %1 session tab(s); skipped %2 missing or invalid profile reference(s).")
+            .arg(m_workspaceTabs.size()).arg(m_restoreSkippedProfiles), 15000);
+    } else if (!m_workspaceTabs.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("Restored %1 session tab(s). Credentials and host-key prompts follow the normal connection flow.")
+            .arg(m_workspaceTabs.size()), 10000);
+    }
+    saveWorkspaceState(true);
+    m_restoreProfiles.clear();
+    m_restoreNextIndex = 0;
+    m_restoreSelectedIndex = -1;
+    m_restoreSelectedTabId.clear();
+    m_restoreSelectionChangedByUser = false;
+}
+
+bool MainWindow::workspaceStatePersistenceAllowed() const
+{
+    return m_workspaceStateWriteCoordinator.mayPersist();
+}
+
+void MainWindow::noteWorkspaceStateUserChange()
+{
+    m_workspaceStateWriteCoordinator.noteExplicitTabChange();
+    startWorkspaceStateAutoSaveIfAllowed();
+    scheduleWorkspaceStateSave();
+}
+
+void MainWindow::startWorkspaceStateAutoSaveIfAllowed()
+{
+    if (m_workspaceStateReady && m_workspaceStateStore.isWritable()
+        && workspaceStatePersistenceAllowed() && m_workspaceAutoSaveTimer
+        && !m_workspaceAutoSaveTimer->isActive())
+        m_workspaceAutoSaveTimer->start();
+}
+
+void MainWindow::scheduleWorkspaceStateSave()
+{
+    if (!m_workspaceStateReady || m_restoringWorkspace || m_workspaceCloseStarted || m_closeRequested
+        || !m_workspaceStateStore.isWritable() || !workspaceStatePersistenceAllowed()
+        || !m_workspaceStateSaveTimer)
+        return;
+    m_workspaceStateSaveTimer->start();
+}
+
+bool MainWindow::saveWorkspaceState(bool reportFailure, bool forceFailureReport)
+{
+    if (!m_workspaceStateReady)
+        return false;
+    if (!m_workspaceStateStore.isWritable())
+        return false;
+    QStringList profileIds;
+    int selectedIndex = -1;
+    for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
+        if (!tab || tab->isRetired() || tab->isClosing())
+            continue;
+        if (tab == m_currentWorkspaceTab)
+            selectedIndex = profileIds.size();
+        profileIds.append(tab->profile().id);
+    }
+    if (selectedIndex < 0 && !profileIds.isEmpty())
+        selectedIndex = 0;
+    QString error;
+    const WorkspaceState state = WorkspaceStatePolicy::capture(profileIds, selectedIndex, &error);
+    if (!error.isEmpty() || !m_workspaceStateWriteCoordinator.saveIfAllowed(
+            m_workspaceStateStore, state, &error)) {
+        if (reportFailure && (forceFailureReport || !m_workspaceStateSaveErrorNotified)) {
+            statusBar()->showMessage(QStringLiteral("Open-session state was not saved; the previous file remains in place. %1")
+                                         .arg(error), 15000);
+            m_workspaceStateSaveErrorNotified = true;
+        }
+        return false;
+    }
+    m_workspaceStateSaveErrorNotified = false;
+    return true;
 }
 
 void MainWindow::rebuildProfileList(const QString &selectId)

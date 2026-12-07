@@ -142,6 +142,10 @@ add_executable(serial-session
     app/WorkspaceTab.cpp
     app/WorkspaceTab.h
     app/SessionWorkspacePolicy.h
+    app/WorkspaceStateStore.cpp
+    app/WorkspaceStateStore.h
+    app/WorkspaceStatePolicy.cpp
+    app/WorkspaceStatePolicy.h
     app/SftpWorkspaceOperationGate.h
     app/SessionProfile.cpp
     app/SessionProfile.h
@@ -422,6 +426,23 @@ if(BUILD_TESTING)
     target_link_libraries(session-workspace-policy-tests PRIVATE Qt5::Core)
     configure_windows_application_target(session-workspace-policy-tests)
     add_test(NAME session-workspace-policy-vectors COMMAND session-workspace-policy-tests)
+
+    add_executable(workspace-state-store-tests
+        app/tests/WorkspaceStateStoreTests.cpp
+        app/WorkspaceStateStore.cpp
+        app/WorkspaceStateStore.h)
+    target_link_libraries(workspace-state-store-tests PRIVATE Qt5::Core)
+    configure_windows_application_target(workspace-state-store-tests)
+    add_test(NAME workspace-state-store-vectors COMMAND workspace-state-store-tests)
+
+    add_executable(workspace-state-policy-tests
+        app/tests/WorkspaceStatePolicyTests.cpp
+        app/WorkspaceStatePolicy.cpp app/WorkspaceStatePolicy.h
+        app/WorkspaceStateStore.cpp app/WorkspaceStateStore.h
+        app/SessionProfile.h)
+    target_link_libraries(workspace-state-policy-tests PRIVATE Qt5::Core)
+    configure_windows_application_target(workspace-state-policy-tests)
+    add_test(NAME workspace-state-policy-vectors COMMAND workspace-state-policy-tests)
 
     add_executable(ssh-local-forward-policy-tests app/tests/SshLocalForwardPolicyTests.cpp)
     target_link_libraries(ssh-local-forward-policy-tests PRIVATE Qt5::Core)
