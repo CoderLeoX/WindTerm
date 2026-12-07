@@ -58,7 +58,32 @@ int main(int argc, char **argv)
     auto confirmed = makeDialog(snapshot, &firstTarget, QStringLiteral("tab-a"), &activeTarget,
                                 &writable, &sentTarget, &sent, &sendCount);
     QApplication::clipboard()->setText(QStringLiteral("changed after open"));
-    expect(confirmed->previewEditor()->toPlainText().contains(QString::fromUtf8(u8"␍␊\nsecond⇥␁<U+0085>")),
+    QString expectedPreview = QStringLiteral("first");
+    expectedPreview += QChar(0x240d);
+    expectedPreview += QChar(0x240a);
+    expectedPreview += QLatin1Char('\n');
+    expectedPreview += QStringLiteral("second");
+    expectedPreview += QChar(0x21e5);
+    expectedPreview += QChar(0x2401);
+    expectedPreview += QStringLiteral("<U+0085>");
+    const QString generatedPreview = PasteDialog::visiblePreview(snapshot);
+    if (generatedPreview != expectedPreview) {
+        const auto utf16Units = [](const QString &value) {
+            QStringList units;
+            for (const QChar character : value)
+                units.append(QStringLiteral("%1").arg(character.unicode(), 4, 16, QLatin1Char('0')));
+            return units.join(QLatin1Char(' '));
+        };
+        std::fprintf(stderr, "preview-utf16 expected=[%s] actual=[%s]\n",
+            utf16Units(expectedPreview).toUtf8().constData(),
+            utf16Units(generatedPreview).toUtf8().constData());
+    }
+    expect(generatedPreview == expectedPreview,
+           "preview transformation emits the expected Unicode code points for the synthetic snapshot");
+    QString actualPreview = confirmed->previewEditor()->toPlainText();
+    actualPreview.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    actualPreview.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    expect(actualPreview.contains(expectedPreview),
            "preview makes line endings, tab, and C0 controls visible while retaining multiple lines");
     expect(confirmed->clipboardSnapshot() == snapshot, "dialog retains the opening clipboard snapshot");
     confirmed->pasteButton()->click();

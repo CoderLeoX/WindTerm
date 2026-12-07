@@ -472,3 +472,41 @@ Windows review must confirm the lifecycle before dispatch.
   painting/input, dialogs, resize UI, and close progress.
 - **Hardware/protocol:** real COM hardware and driver checks, and authorized
   SSH/SFTP peer interoperability remain separate acceptance work.
+
+
+Run #35 on Windows Server 2022/MSVC built successfully and passed 16/19 CTest.
+The failures were `paste-dialog-vectors`, `windows-conpty-launch-diagnostic`, and
+`windows-local-shell-conpty-integration`. The paste assertion compared a test
+fixture preview through Qt's text document against a non-ASCII UTF-8 source
+literal. The run log did not expose the actual preview value, so the exact prior
+mismatch is unconfirmed. The candidate builds the full expected preview from
+Unicode code points, compares it exactly with `PasteDialog::visiblePreview()` for
+the fixed synthetic snapshot, and normalizes CRLF/CR returned by the text document
+before the widget comparison. The exact code-point vector passed on Linux; native
+Windows confirmation remains pending. This removes dependence on a non-ASCII
+expected source literal without changing product rendering.
+
+The ETW privacy-vector root cause was confirmed by read-only review: Qt 5
+`QDir::cleanPath()` normalizes separators to `/`, while the path-prefix boundary
+checks use `\`. `normalizedWindowsPath()` now converts the cleaned path back to
+backslashes before those checks. The original redaction assertions remain; on a
+vector failure, the test prints only fixed boolean fields (never input paths or
+filenames). A vector failure remains a CTest failure, but the bounded diagnostic
+scenarios continue so the existing cmd baseline ETW probe still runs and reports
+redacted evidence.
+
+The cmd integration failure remains unresolved: CreateProcess succeeded with the
+resolved system cmd.exe, existing temporary working directory, and audited
+production-style environment block; cmd exited with code 1 about 30 ms after
+resume, before input, and emitted “The system cannot find the path specified.”
+The candidate does not change shell launch behavior. The next Windows run should inspect the fixed privacy-vector result and the
+existing cmd baseline's redacted ETW report. It also adds one paired `/K` launch
+that changes only `lpEnvironment`: the explicit sorted UTF-16/double-NUL
+production-style block versus `nullptr` inheritance. Before launch, the harness
+checks and logs the inherited parent snapshot against the explicit block using
+variable count, case-insensitive name/value map equality, and critical-value
+equality; it never logs values. The diagnostic matrix replaces the previously
+covered argv[0] quote variant, so the scenario count and 240-second CTest budget
+do not increase. A differing result only implicates environment-block delivery
+as a whole; it does not identify a variable. ETW is diagnostic-only; absent,
+lost, or invalid ETW evidence cannot establish a cause.

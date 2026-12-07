@@ -149,7 +149,11 @@ QString normalizedWindowsPath(QString path)
     if (path.startsWith(QStringLiteral("\\??\\"), Qt::CaseInsensitive)
         || path.startsWith(QStringLiteral("\\\\?\\"), Qt::CaseInsensitive))
         path.remove(0, 4);
-    return QDir::cleanPath(path);
+    path = QDir::cleanPath(path);
+    // QDir uses slash separators in cleaned paths; normalize back to the form
+    // used by the prefix-boundary checks below.
+    path.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    return path;
 }
 
 bool isPathAtOrBelow(const QString &path, const QString &root, QString *relative = nullptr)
@@ -197,7 +201,7 @@ QString formatFailureRecordLine(size_t index, const FailureRecord &failure)
         .arg(failure.status, 8, 16, QLatin1Char('0'));
 }
 
-bool privacyRedactionVector()
+QString privacyRedactionVectorResult()
 {
     TraceState state;
     state.systemDirectory = QStringLiteral("C:\\Windows\\System32");
@@ -209,12 +213,19 @@ bool privacyRedactionVector()
         const QString pathClass = classifyPathWithoutDisclosingIt(state, paths[index]);
         const FailureRecord failure{1234, 0xc0000034u, pathClass};
         const QString output = formatFailureRecordLine(index, failure);
-        if (pathClass != QStringLiteral("system-dir")
-            || output.contains(QStringLiteral("ETW_SAFE_LEAF_SENTINEL_7F3A"), Qt::CaseInsensitive)
-            || output.contains(QStringLiteral("private name with spaces"), Qt::CaseInsensitive))
-            return false;
+        const bool expectedClass = pathClass == QStringLiteral("system-dir");
+        const bool sentinelLeaked = output.contains(QStringLiteral("ETW_SAFE_LEAF_SENTINEL_7F3A"),
+                                                     Qt::CaseInsensitive);
+        const bool privateNameLeaked = output.contains(QStringLiteral("private name with spaces"),
+                                                        Qt::CaseInsensitive);
+        if (!expectedClass || sentinelLeaked || privateNameLeaked) {
+            // Never include either input path or filename in this diagnostic.
+            return QStringLiteral("case=%1 system-class=%2 sentinel-leak=%3 private-name-leak=%4")
+                .arg(index + 1).arg(expectedClass ? 1 : 0).arg(sentinelLeaked ? 1 : 0)
+                .arg(privateNameLeaked ? 1 : 0);
+        }
     }
-    return true;
+    return QStringLiteral("pass");
 }
 
 bool getProperty(PEVENT_RECORD event, const wchar_t *propertyName,
@@ -375,9 +386,9 @@ ULONG WINAPI bufferCallback(PEVENT_TRACE_LOGFILEW logfile)
 
 struct WindowsFileIoEtwCapture::State : TraceState {};
 
-bool WindowsFileIoEtwCapture::privacyRedactionVectorForTests()
+QString WindowsFileIoEtwCapture::privacyRedactionVectorResultForTests()
 {
-    return privacyRedactionVector();
+    return privacyRedactionVectorResult();
 }
 
 WindowsFileIoEtwCapture::WindowsFileIoEtwCapture() : m_state(std::make_shared<State>())

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QString>
 #include <QStringList>
 #include <QtGlobal>
 
@@ -19,7 +20,7 @@ public:
     void setTargetProcessId(quint32 processId);
     void finish();
     QStringList report() const;
-    static bool privacyRedactionVectorForTests();
+    static QString privacyRedactionVectorResultForTests();
 
 private:
     struct State;

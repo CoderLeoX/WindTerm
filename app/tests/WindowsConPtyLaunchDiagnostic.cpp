@@ -511,15 +511,6 @@ bool sameWindowsPath(const QString &left, const QString &right)
         && normalizedLeft.compare(normalizedRight, Qt::CaseInsensitive) == 0;
 }
 
-QString windowsSystemDirectory()
-{
-    std::vector<wchar_t> buffer(32768);
-    const UINT length = GetSystemDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
-    if (length == 0 || length >= buffer.size())
-        return {};
-    return QString::fromWCharArray(buffer.data(), static_cast<int>(length));
-}
-
 QString registryAutoRunPresence(HKEY hive, const wchar_t *hiveName)
 {
     constexpr wchar_t keyPath[] = L"Software\\Microsoft\\Command Processor";
@@ -607,6 +598,7 @@ struct Scenario {
     QString environmentEntryToRemove;
     bool quoteExecutableToken = true;
     bool captureFileIoEtw = false;
+    bool inheritParentEnvironment = false;
 };
 
 enum ControlStatusField : size_t {
@@ -1184,10 +1176,12 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     const bool productionMapEqual = environmentSnapshotsEqual(currentParentEnvironment,
                                                               productionEnvironment);
     const bool environmentCheckPassed = parentSnapshotEqual && criticalEqual && productionMapEqual;
-    events->add(QStringLiteral("environment-preflight lpEnvironment=production-qprocess-block "
-                               "reference-variable-count=%1 current-variable-count=%2 "
-                               "parent-map-equal=%3 critical-variable-names=%4 "
-                               "critical-values-equal=%5 production-map-equal=%6")
+    events->add(QStringLiteral("environment-preflight lpEnvironment=%1 "
+                               "reference-variable-count=%2 current-variable-count=%3 "
+                               "parent-map-equal=%4 critical-variable-names=%5 "
+                               "critical-values-equal=%6 production-map-equal=%7")
+        .arg(scenario.inheritParentEnvironment ? QStringLiteral("null-inherit")
+                                               : QStringLiteral("production-qprocess-block"))
         .arg(parentEnvironment.names.size())
         .arg(currentParentEnvironment.names.size())
         .arg(parentSnapshotEqual ? 1 : 0)
@@ -1281,7 +1275,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                                    "variable-count=%1 values-logged=0")
             .arg(launchEnvironment.names.size()));
     }
-    wchar_t *environmentPointer = launchEnvironment.block.data();
+    wchar_t *environmentPointer = scenario.inheritParentEnvironment
+        ? nullptr : launchEnvironment.block.data();
     const HANDLE parentStdinHandle = GetStdHandle(STD_INPUT_HANDLE);
     const HANDLE parentStdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
     const HANDLE parentStderrHandle = GetStdHandle(STD_ERROR_HANDLE);
@@ -1836,22 +1831,19 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (!WindowsFileIoEtwCapture::privacyRedactionVectorForTests()) {
-        std::cerr << "FAIL: file-io-etw privacy redaction vector\n";
-        return 1;
+    const QString redactionVectorResult =
+        WindowsFileIoEtwCapture::privacyRedactionVectorResultForTests();
+    const bool redactionVectorPassed = redactionVectorResult == QStringLiteral("pass");
+    if (!redactionVectorPassed) {
+        std::cerr << "FAIL: file-io-etw privacy redaction vector: "
+                  << redactionVectorResult.toUtf8().constData() << '\n';
+    } else {
+        std::cout << "file-io-etw-privacy-redaction-vector: PASS\n";
     }
-    std::cout << "file-io-etw-privacy-redaction-vector: PASS\n";
 
     const QString self = currentExecutablePath();
     const QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh.exe"));
     const QString cmd = QStandardPaths::findExecutable(QStringLiteral("cmd.exe"));
-    const QString systemDirectory = windowsSystemDirectory();
-    const QString systemCmd = systemDirectory.isEmpty()
-        ? QString() : QDir(systemDirectory).filePath(QStringLiteral("cmd.exe"));
-    const bool systemCmdPathIsEligible = !systemCmd.isEmpty()
-        && QFileInfo(systemDirectory).isDir()
-        && sameWindowsPath(cmd, systemCmd)
-        && !cmd.contains(QLatin1Char(' '));
     std::cout << "ConPTY launch diagnostic metadata: "
               << "HKLM AutoRun " << registryAutoRunPresence(HKEY_LOCAL_MACHINE, L"HKLM").toUtf8().constData()
               << "; HKCU AutoRun " << registryAutoRunPresence(HKEY_CURRENT_USER, L"HKCU").toUtf8().constData()
@@ -1918,21 +1910,13 @@ int main(int argc, char **argv)
         scenarios.push_back(cmdBaseline);
         cmdBaseline.captureFileIoEtw = false;
 
-        std::cout << "cmd-argv0-quote-preflight system-cmd-path="
-                  << (systemCmdPathIsEligible ? 1 : 0)
-                  << " executable-path-has-spaces=" << (cmd.contains(QLatin1Char(' ')) ? 1 : 0)
-                  << " quote-comparison=" << (systemCmdPathIsEligible ? "added" : "none")
-                  << '\n';
-        if (systemCmdPathIsEligible) {
-            Scenario cmdUnquotedArgv0 = cmdBaseline;
-            cmdUnquotedArgv0.label = QStringLiteral(
-                "cmd/conpty/argv0-unquoted/product-quoted-keep-open/job");
-            cmdUnquotedArgv0.quoteExecutableToken = false;
-            scenarios.push_back(cmdUnquotedArgv0);
-        } else {
-            std::cout << "SKIP: resolved executable is not a no-space system cmd.exe path; "
-                         "argv[0] quote comparison is not run\n";
-        }
+        std::cout << "SKIP: cmd argv[0] quote comparison was covered by run #32; "
+                     "this matrix replaces that low-value case with an environment-source comparison\n";
+        Scenario cmdInheritedEnvironment = cmdBaseline;
+        cmdInheritedEnvironment.label = QStringLiteral(
+            "cmd/conpty/product-quoted-keep-open/inherited-parent-environment/job");
+        cmdInheritedEnvironment.inheritParentEnvironment = true;
+        scenarios.push_back(cmdInheritedEnvironment);
 
         const QString comspec = productionEnvironment.variables.value(QStringLiteral("COMSPEC"));
         const bool comspecMatchesExecutable = !comspec.isEmpty() && sameWindowsPath(comspec, cmd);
@@ -2003,8 +1987,8 @@ int main(int argc, char **argv)
         std::cerr << "FAIL: could not restore diagnostic-only environment overrides\n";
         allHarnessRunsPassed = false;
     }
-    if (!allHarnessRunsPassed) {
-        std::cerr << "FAIL: one or more Windows launch diagnostic scenarios failed to create, drain, or close cleanly\n";
+    if (!allHarnessRunsPassed || !redactionVectorPassed) {
+        std::cerr << "FAIL: one or more Windows launch diagnostic scenarios failed, or the ETW privacy vector failed\n";
         return 1;
     }
     if (!allControlsPassed) {
