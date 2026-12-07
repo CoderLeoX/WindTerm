@@ -152,6 +152,10 @@ add_executable(serial-session
     app/SessionCatalogStore.h
     app/SessionCatalogDialog.cpp
     app/SessionCatalogDialog.h
+    app/SessionTreeWidget.cpp
+    app/SessionTreeWidget.h
+    app/SessionTreeOpenController.cpp
+    app/SessionTreeOpenController.h
     app/SessionProfileEditorDialog.cpp
     app/SessionProfileEditorDialog.h
     app/SerialHexPayload.h
@@ -230,6 +234,20 @@ install(TARGETS serial-session RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(session-tree-tests
+        app/tests/SessionTreeWidgetTests.cpp
+        app/SessionTreeWidget.cpp
+        app/SessionTreeWidget.h
+        app/SessionTreeOpenController.cpp
+        app/SessionTreeOpenController.h
+        app/SessionProfile.cpp
+        app/SessionProfile.h)
+    target_link_libraries(session-tree-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets Qt5::SerialPort)
+    configure_windows_application_target(session-tree-tests)
+    add_test(NAME session-tree-vectors COMMAND session-tree-tests)
+    set_tests_properties(session-tree-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(paste-dialog-tests
         app/tests/PasteDialogTests.cpp
         app/PasteDialog.cpp app/PasteDialog.h

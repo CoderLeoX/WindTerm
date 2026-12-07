@@ -5,6 +5,8 @@
 #include "WorkspaceTab.h"
 #include "SessionWorkspacePolicy.h"
 #include "SftpWorkspaceBindings.h"
+#include "SessionTreeWidget.h"
+#include "SessionTreeOpenController.h"
 
 #include <QMap>
 #include <QMainWindow>
@@ -69,6 +71,7 @@ private:
     void drainWorkspaceTabs();
     void handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, const QString &state);
     void handleWorkspaceRetired(WorkspaceTab *tab);
+    void refreshSessionTree();
     void beginWorkspaceClose();
     void maybeFinishWorkspaceClose();
     bool workspaceProfileInUse(const QString &profileId) const;
@@ -106,7 +109,8 @@ private:
     QCheckBox *m_serialRxHexView = nullptr;
     TerminalWidget *m_terminal = nullptr;
     QTabWidget *m_terminalTabs = nullptr;
-    QPushButton *m_newSession = nullptr;
+    SessionTreeWidget *m_sessionTree = nullptr;
+    SessionTreeOpenController *m_sessionTreeOpenController = nullptr;
     QPushButton *m_paste = nullptr;
     QPushButton *m_connect = nullptr;
     QPushButton *m_cancel = nullptr;

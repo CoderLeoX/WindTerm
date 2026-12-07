@@ -580,6 +580,7 @@ jobs:
               'session-catalog-vectors', 'serial-baud-options-vectors',
               'serial-hex-payload-vectors', 'serial-text-payload-vectors',
               'serial-rx-hex-dump-vectors',
+              'session-tree-vectors',
               'paste-dialog-vectors',
               'terminal-core-vectors',
               'terminal-widget-scroll-vectors', 'terminal-widget-selection-vectors',
@@ -590,7 +591,7 @@ jobs:
               'windows-local-shell-conpty-integration')
             if ($registeredTestNames.Count -ne $expectedWindowsTests.Count -or
                 (Compare-Object $expectedWindowsTests $registeredTestNames)) {
-              throw 'Windows CTest registration differs from the 17 expected platform-supported targets, including cross-platform vectors and ConPTY diagnostics/integration.'
+              throw 'Windows CTest registration differs from the 18 expected platform-supported targets, including cross-platform vectors and ConPTY diagnostics/integration.'
             }
 
             $stage = 'Dependency verification and application configure complete'

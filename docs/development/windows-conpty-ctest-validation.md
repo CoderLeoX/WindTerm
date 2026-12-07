@@ -173,8 +173,8 @@ unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
-For the current serial RX Hex, ETW, and Paste Dialog candidate, Windows CMake registers 17 tests when the
-SDK ConPTY compile check is available. Fifteen `BUILD_TESTING` targets are
+For the current serial RX Hex, ETW, Paste Dialog, and Session Tree candidate, Windows CMake registers 18 tests when the
+SDK ConPTY compile check is available. Sixteen `BUILD_TESTING` targets are
 cross-platform; two more are Windows ConPTY targets. The Windows workflow
 checks both the exact names and
 count before building, so keep that expected list in sync when adding a CTest
@@ -186,6 +186,7 @@ list. The current names are:
 - `serial-hex-payload-vectors`
 - `serial-text-payload-vectors`
 - `serial-rx-hex-dump-vectors`
+- `session-tree-vectors`
 - `paste-dialog-vectors`
 - `terminal-core-vectors`
 - `terminal-widget-scroll-vectors`

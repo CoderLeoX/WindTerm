@@ -14,6 +14,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDockWidget>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -298,13 +299,10 @@ MainWindow::MainWindow(QWidget *parent)
     m_sftpButton = new QPushButton(QStringLiteral("Open SFTP browser"), central);
     m_sftpButton->setEnabled(false);
     m_sftpButton->hide();
-    m_newSession = new QPushButton(QStringLiteral("New session tab"), central);
-    m_newSession->setEnabled(false);
     m_paste = new QPushButton(QStringLiteral("Paste…"), central);
     m_paste->setObjectName(QStringLiteral("pastePreviewButton"));
     m_paste->setEnabled(false);
     connectionRow->addWidget(m_connect);
-    connectionRow->addWidget(m_newSession);
     connectionRow->addWidget(m_paste);
     connectionRow->addWidget(m_cancel);
     connectionRow->addWidget(m_sftpButton);
@@ -378,17 +376,65 @@ MainWindow::MainWindow(QWidget *parent)
     layout->addWidget(m_counters);
     setCentralWidget(central);
 
+    auto *sessionDock = new QDockWidget(QStringLiteral("Session Tree"), this);
+    sessionDock->setObjectName(QStringLiteral("sessionTreeDock"));
+    sessionDock->setFeatures(QDockWidget::NoDockWidgetFeatures);
+    m_sessionTree = new SessionTreeWidget(sessionDock);
+    sessionDock->setWidget(m_sessionTree);
+    addDockWidget(Qt::LeftDockWidgetArea, sessionDock);
+
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshPorts);
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
     connect(m_serialHexSend, &QPushButton::clicked, this, &MainWindow::sendSerialHexPayload);
     connect(m_serialHexInput, &QLineEdit::returnPressed, m_serialHexSend, &QPushButton::click);
     connect(m_serialTextSend, &QPushButton::clicked, this, &MainWindow::sendSerialTextPayload);
     connect(m_serialTextInput, &QLineEdit::returnPressed, m_serialTextSend, &QPushButton::click);
-    connect(m_newSession, &QPushButton::clicked, this, [this] {
-        if (!m_catalogReady || !selectedProfile()) return;
-        if (m_profileDirty && !saveSelectedProfile()) return;
-        const SessionProfile *profile = selectedProfile();
-        if (profile) createWorkspaceTab(*profile);
+    connect(m_sessionTree, &SessionTreeWidget::profileSelected, this, [this](const QString &id) {
+        const int index = m_profiles->findData(id);
+        if (index < 0) {
+            statusBar()->showMessage(QStringLiteral("Selected profile no longer exists."), 5000);
+            refreshSessionTree();
+            return;
+        }
+        if (m_profiles->currentIndex() != index)
+            m_profiles->setCurrentIndex(index);
+    });
+    m_sessionTreeOpenController = new SessionTreeOpenController(this);
+    SessionTreeOpenActions treeOpenActions;
+    treeOpenActions.findProfile = [this](const QString &id) { return profileById(id); };
+    treeOpenActions.prepareSelection = [this](const QString &id) {
+        const int index = m_profiles->findData(id);
+        if (index < 0) {
+            statusBar()->showMessage(QStringLiteral("That saved profile is no longer available."), 5000);
+            refreshSessionTree();
+            return false;
+        }
+        if (m_profiles->currentIndex() != index)
+            m_profiles->setCurrentIndex(index);
+        if (m_selectedProfileId != id)
+            return false; // Unsaved-change handling may have rejected this selection.
+        return !m_profileDirty || saveSelectedProfile();
+    };
+    treeOpenActions.canOpen = [this] {
+        return m_catalogReady && !m_closeRequested && !m_workspaceCloseStarted;
+    };
+    treeOpenActions.createWorkspaceTab = [this](const SessionProfile &profile) {
+        createWorkspaceTab(profile);
+    };
+    treeOpenActions.reportValidationError = [this](const QString &error) {
+        statusBar()->showMessage(error, 8000);
+    };
+    m_sessionTreeOpenController->bind(m_sessionTree, std::move(treeOpenActions));
+    connect(m_sessionTree, &SessionTreeWidget::tabActivated, this, [this](const QString &id) {
+        for (int index = 0; index < m_workspaceTabs.size(); ++index) {
+            WorkspaceTab *tab = m_workspaceTabs.at(index);
+            if (tab->id() != id || tab->isRetired())
+                continue;
+            m_terminalTabs->setCurrentIndex(index);
+            return;
+        }
+        statusBar()->showMessage(QStringLiteral("That session tab has already retired."), 5000);
+        refreshSessionTree();
     });
     connect(m_terminalTabs, &QTabWidget::currentChanged,
             this, &MainWindow::setCurrentWorkspaceTab);
@@ -569,6 +615,7 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
     });
     tab->start();
     setCurrentWorkspaceTab(index);
+    refreshSessionTree();
     return tab;
 }
 
@@ -605,9 +652,8 @@ void MainWindow::setCurrentWorkspaceTab(int index)
     m_connect->setText(m_activeSession && m_activeSession->isConnected()
         ? QStringLiteral("Disconnect") : QStringLiteral("Connect"));
     m_connect->setEnabled(m_currentWorkspaceTab && !m_currentWorkspaceTab->isClosing());
-    m_newSession->setEnabled(!m_closeRequested && !m_workspaceCloseStarted && m_catalogReady
-        && m_workspaceTabs.size() < SessionWorkspacePolicy::MaxTabs && selectedProfile());
     if (m_workspaceCloseStarted) m_connect->setEnabled(false);
+    refreshSessionTree();
     updateCounters(); updateConnectionSummary();
 }
 
@@ -619,6 +665,7 @@ void MainWindow::closeWorkspaceTab(int index)
     for (QDialog *prompt : prompts) prompt->close();
     m_sftpBindings.closeTab(tab);
     tab->requestClose();
+    refreshSessionTree();
     if (tab == m_currentWorkspaceTab)
         m_paste->setEnabled(false);
     statusBar()->showMessage(QStringLiteral("Closing %1; received bytes will be drained before the tab is retired.")
@@ -637,11 +684,13 @@ void MainWindow::handleWorkspaceRetired(WorkspaceTab *tab)
     if (m_currentWorkspaceTab == tab) m_currentWorkspaceTab = nullptr;
     tab->deleteLater();
     setCurrentWorkspaceTab(m_terminalTabs->currentIndex());
+    refreshSessionTree();
     if (m_workspaceCloseStarted) maybeFinishWorkspaceClose();
 }
 
 void MainWindow::handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, const QString &state)
 {
+    refreshSessionTree();
     if (tab != m_currentWorkspaceTab) return;
     m_activeSession = session; m_sessionState = state;
     m_connect->setText(state == QStringLiteral("Connected") ? QStringLiteral("Disconnect")
@@ -691,10 +740,30 @@ bool MainWindow::workspaceProfileInUse(const QString &profileId) const
     return !SessionWorkspacePolicy::profileCanBeDeleted(ids, retired, profileId);
 }
 
+void MainWindow::refreshSessionTree()
+{
+    if (!m_sessionTree)
+        return;
+    m_sessionTree->setProfiles(m_catalogReady ? m_catalog.data().profiles : QVector<SessionProfile>{},
+                               m_catalogReady ? m_selectedProfileId : QString());
+    QVector<SessionTreeTabEntry> tabs;
+    tabs.reserve(m_workspaceTabs.size());
+    for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
+        tabs.push_back({tab->id(), tab->profile().name,
+                        tab->isClosing() ? QStringLiteral("Closing") : tab->state(),
+                        tab->isClosing()});
+    }
+    m_sessionTree->setOpenTabs(tabs, m_currentWorkspaceTab ? m_currentWorkspaceTab->id() : QString());
+    const bool canOpen = m_catalogReady && !m_closeRequested && !m_workspaceCloseStarted
+        && m_workspaceTabs.size() < SessionWorkspacePolicy::MaxTabs && selectedProfile();
+    m_sessionTree->setOpenAllowed(canOpen);
+}
+
 void MainWindow::beginWorkspaceClose()
 {
     if (m_workspaceCloseStarted) return;
     m_workspaceCloseStarted = true;
+    refreshSessionTree();
     m_sftpBindings.closeAll();
     for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
         const auto prompts = tab->terminal()->findChildren<QDialog *>();
@@ -713,13 +782,11 @@ void MainWindow::maybeFinishWorkspaceClose()
         QTimer::singleShot(0, this, &QWidget::close);
     } else {
         m_workspaceCloseStarted = false;
+        refreshSessionTree();
         statusBar()->showMessage(QStringLiteral("Closing sessions finished; the application stayed open."), 10000);
         m_transport->setEnabled(false);
         m_profiles->setEnabled(m_catalogReady);
         m_manageProfiles->setEnabled(m_catalogReady);
-        m_newSession->setEnabled(m_catalogReady
-            && SessionWorkspacePolicy::canOpenTab(m_workspaceTabs.size(), m_workspaceCloseStarted)
-            && selectedProfile());
         m_connect->setEnabled(!m_workspaceCloseStarted && m_catalogReady && selectedProfile());
         if (m_terminal) m_terminal->setEnabled(true);
     }
@@ -754,7 +821,7 @@ void MainWindow::beginAsyncClose()
         layout->addWidget(stay, 0, Qt::AlignRight);
         connect(stay, &QPushButton::clicked, this, [this] {
             m_closeRequested = false;
-            m_newSession->setEnabled(false);
+            refreshSessionTree();
             m_connect->setEnabled(false);
             if (m_closeProgressText)
                 m_closeProgressText->setText(QStringLiteral("The application will stay open after sessions already closing finish."));
@@ -767,7 +834,7 @@ void MainWindow::beginAsyncClose()
     m_closeProgress->raise();
     m_closeProgress->activateWindow();
     m_connect->setEnabled(false);
-    m_newSession->setEnabled(false);
+    refreshSessionTree();
     m_paste->setEnabled(false);
     m_cancel->setEnabled(false);
     m_transport->setEnabled(false);
@@ -875,9 +942,7 @@ void MainWindow::initializeCatalog()
         applySelectedProfile();
     }
     m_manageProfiles->setEnabled(true);
-    m_newSession->setEnabled(m_catalogReady && SessionWorkspacePolicy::canOpenTab(
-                                 m_workspaceTabs.size(), m_closeRequested || m_workspaceCloseStarted)
-                             && selectedProfile());
+    refreshSessionTree();
     const QString lockNote = m_catalog.isWritable() ? QString() : QStringLiteral(" Catalog is read-only because another instance owns its write lock.");
     statusBar()->showMessage(QStringLiteral("Profile catalog ready.%1%2")
         .arg(lockNote, m_legacySerialFallbackNotice.isEmpty()
@@ -904,9 +969,7 @@ void MainWindow::rebuildProfileList(const QString &selectId)
     m_profiles->setEnabled(m_catalogReady);
     m_saveProfile->setEnabled(writable && selected && m_profileDirty);
     m_manageProfiles->setEnabled(m_catalogReady);
-    m_newSession->setEnabled(SessionWorkspacePolicy::canOpenTab(
-        m_workspaceTabs.size(), m_closeRequested || m_workspaceCloseStarted)
-        && m_catalogReady && selected);
+    refreshSessionTree();
     if (m_connect) {
         const QString state = m_activeSession ? m_activeSession->sessionState() : QStringLiteral("Disconnected");
         const bool connected = state == QStringLiteral("Connected");
@@ -952,6 +1015,9 @@ void MainWindow::onProfileSelectionChanged(int index)
     if (!finishDirtySelectionChange()) {
         const QSignalBlocker blocker(m_profiles);
         m_profiles->setCurrentIndex(m_selectedProfileId.isEmpty() ? 0 : m_profiles->findData(m_selectedProfileId));
+        refreshSessionTree();
+        if (m_sessionTree)
+            m_sessionTree->selectProfile(m_selectedProfileId);
         return;
     }
     if (!id.isEmpty() && !profileById(id)) {
@@ -970,6 +1036,8 @@ void MainWindow::onProfileSelectionChanged(int index)
     }
     if (const SessionProfile *profile = selectedProfile())
         applyProfileToForm(*profile);
+    if (m_sessionTree)
+        m_sessionTree->selectProfile(id);
     applySelectedProfile();
     rebuildProfileList(id);
     updateConnectionSummary();
@@ -1094,6 +1162,8 @@ bool MainWindow::saveSelectedProfile()
     }
     m_profileDirty = false;
     rebuildProfileList(m_selectedProfileId);
+    if (m_sessionTree && !m_selectedProfileId.isEmpty())
+        m_sessionTree->selectProfile(m_selectedProfileId);
     updateConnectionSummary();
     statusBar()->showMessage(QStringLiteral("Profile saved."), 4000);
     return true;
@@ -1164,6 +1234,8 @@ void MainWindow::handleCatalogChanged(const QString &selectedProfileId)
         m_profileDirty = false;
     }
     rebuildProfileList(m_selectedProfileId);
+    if (m_sessionTree)
+        m_sessionTree->selectProfile(m_selectedProfileId);
     if (const SessionProfile *profile = selectedProfile())
         applyProfileToForm(*profile);
     applySelectedProfile();
