@@ -381,6 +381,13 @@ MainWindow::MainWindow(QWidget *parent)
     m_clear = new QPushButton(QStringLiteral("Clear screen"), central);
     m_autoScroll = new QCheckBox(QStringLiteral("Auto-scroll"), central);
     m_autoScroll->setChecked(true);
+    auto *colorSchemeLabel = new QLabel(QStringLiteral("Terminal colors"), central);
+    m_terminalColorScheme = new QComboBox(central);
+    m_terminalColorScheme->setObjectName(QStringLiteral("terminalColorScheme"));
+    for (const TerminalColorScheme &scheme : TerminalColorScheme::builtins())
+        m_terminalColorScheme->addItem(scheme.name, scheme.id);
+    const QString storedColorScheme = m_terminalColorSchemes.load();
+    m_terminalColorScheme->setCurrentIndex(m_terminalColorScheme->findData(storedColorScheme));
     m_serialRxHexView = new QCheckBox(QStringLiteral("Serial RX Hex"), central);
     m_serialRxHexView->setObjectName(QStringLiteral("serialRxHexViewToggle"));
     m_serialRxHexView->setToolTip(QStringLiteral(
@@ -388,6 +395,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_serialRxHexView->hide();
     viewRow->addWidget(m_clear);
     viewRow->addWidget(m_autoScroll);
+    viewRow->addWidget(colorSchemeLabel);
+    viewRow->addWidget(m_terminalColorScheme);
     viewRow->addWidget(m_serialRxHexView);
     viewRow->addStretch(1);
     layout->addLayout(viewRow);
@@ -548,6 +557,21 @@ MainWindow::MainWindow(QWidget *parent)
                 "Could not pause this terminal: paused-frame memory is limited to 8 MiB per tab and 32 MiB for the workspace."), 10000);
         }
     });
+    connect(m_terminalColorScheme, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int index) {
+        if (index < 0)
+            return;
+        const QString requested = m_terminalColorScheme->itemData(index).toString();
+        if (!m_terminalColorSchemes.setSchemeId(requested)) {
+            const QSignalBlocker blocker(m_terminalColorScheme);
+            m_terminalColorScheme->setCurrentIndex(
+                m_terminalColorScheme->findData(m_terminalColorSchemes.schemeId()));
+            statusBar()->showMessage(QStringLiteral(
+                "Could not save the terminal color scheme setting; the previous scheme remains active."), 10000);
+            return;
+        }
+        statusBar()->showMessage(QStringLiteral("Terminal color scheme changed."), 3000);
+    });
     connect(m_payloadLog, &QCheckBox::toggled, this, &MainWindow::togglePayloadLog);
     const auto updateSummary = [this] { markProfileDirty(); };
     for (QComboBox *box : {m_port, m_baud, m_dataBits, m_parity, m_stopBits, m_flowControl})
@@ -610,6 +634,7 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
         return nullptr;
     }
     auto *tab = new WorkspaceTab(profile, m_terminalTabs, m_pausedFrameBudget, this);
+    m_terminalColorSchemes.registerTerminal(tab->terminal());
     if (!m_restoreCreatingTab)
         noteWorkspaceStateUserChange();
     m_sftpBindings.bindTab(tab);

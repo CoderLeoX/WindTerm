@@ -2,6 +2,7 @@
 
 #include "TerminalModel.h"
 #include "TerminalParser.h"
+#include "TerminalColorScheme.h"
 #include "SessionWorkspacePolicy.h"
 
 #include <QImage>
@@ -10,6 +11,7 @@
 
 class QKeyEvent;
 class QPaintEvent;
+class QPainter;
 class QResizeEvent;
 class QWheelEvent;
 class QMouseEvent;
@@ -28,6 +30,8 @@ public:
     void resetSession();
     void clearScreen();
     bool setAutoScrollEnabled(bool enabled);
+    void setColorScheme(const TerminalColorScheme &scheme);
+    QString colorSchemeId() const { return m_colorScheme.id; }
     void setInputActive(bool enabled) { m_inputActive = enabled; }
     void sendPasteText(const QString &text);
     int cellColumns() const { return m_columns; }
@@ -58,6 +62,8 @@ private:
     void resizeModelToViewport();
     void sendKeyBytes(const QByteArray &bytes);
     QColor resolveColor(const TerminalColor &color, bool foreground) const;
+    void paintTerminalContents(QPainter &painter);
+    bool refreshPausedFrame();
     void releasePausedFrame();
     void clearSelection();
     int cellAtPosition(const QPoint &position) const;
@@ -70,6 +76,7 @@ private:
 
     TerminalModel m_model;
     TerminalParser m_parser;
+    TerminalColorScheme m_colorScheme = TerminalColorScheme::defaultScheme();
     QImage m_pausedFrame;
     std::shared_ptr<SessionWorkspacePolicy::PausedFrameBudget> m_frameBudget;
     qint64 m_reservedFrameBytes = 0;

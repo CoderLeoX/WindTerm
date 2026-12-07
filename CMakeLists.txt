@@ -219,6 +219,10 @@ add_executable(serial-session
     app/TerminalParser.h
     app/TerminalWidget.cpp
     app/TerminalWidget.h
+    app/TerminalColorScheme.cpp
+    app/TerminalColorScheme.h
+    app/TerminalColorSchemeController.cpp
+    app/TerminalColorSchemeController.h
     app/Unicode13GeneralCategoryMark.h
     app/Unicode13EastAsianWidth.h
 )
@@ -261,6 +265,7 @@ if(BUILD_TESTING)
         app/tests/PasteDialogTests.cpp
         app/PasteDialog.cpp app/PasteDialog.h
         app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
         app/TerminalModel.cpp app/TerminalModel.h
         app/TerminalParser.cpp app/TerminalParser.h
         app/Unicode13GeneralCategoryMark.h
@@ -335,6 +340,7 @@ if(BUILD_TESTING)
     add_executable(terminal-widget-scroll-tests
         app/tests/TerminalWidgetScrollTests.cpp
         app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
         app/TerminalModel.cpp app/TerminalModel.h
         app/TerminalParser.cpp app/TerminalParser.h)
     target_link_libraries(terminal-widget-scroll-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
@@ -345,6 +351,7 @@ if(BUILD_TESTING)
     add_executable(terminal-widget-selection-tests
         app/tests/TerminalWidgetSelectionTests.cpp
         app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
         app/TerminalModel.cpp app/TerminalModel.h
         app/TerminalParser.cpp app/TerminalParser.h)
     target_link_libraries(terminal-widget-selection-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
@@ -355,11 +362,25 @@ if(BUILD_TESTING)
     add_executable(terminal-widget-find-tests
         app/tests/TerminalWidgetFindTests.cpp
         app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
         app/TerminalModel.cpp app/TerminalModel.h
         app/TerminalParser.cpp app/TerminalParser.h)
     target_link_libraries(terminal-widget-find-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
     add_test(NAME terminal-widget-find-vectors COMMAND terminal-widget-find-tests)
     set_tests_properties(terminal-widget-find-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(terminal-color-scheme-tests
+        app/tests/TerminalColorSchemeTests.cpp
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
+        app/TerminalColorSchemeController.cpp app/TerminalColorSchemeController.h
+        app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalModel.cpp app/TerminalModel.h
+        app/TerminalParser.cpp app/TerminalParser.h
+        app/SessionWorkspacePolicy.h app/SessionProfile.cpp app/SessionProfile.h)
+    target_link_libraries(terminal-color-scheme-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    add_test(NAME terminal-color-scheme-vectors COMMAND terminal-color-scheme-tests)
+    set_tests_properties(terminal-color-scheme-vectors PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(sftp-transfer-api-tests
@@ -496,6 +517,8 @@ if(BUILD_TESTING)
         app/ByteSession.h
         app/ReceiveDrainGate.h
         app/SessionProfile.h
+        app/TerminalColorScheme.cpp
+        app/TerminalColorScheme.h
         app/TerminalWidget.cpp
         app/TerminalWidget.h
         app/TerminalModel.cpp

@@ -119,11 +119,11 @@ bool TerminalWidget::setAutoScrollEnabled(bool enabled)
             m_frameBudget->reserve(this, 0);
             return false;
         }
-        snapshot.fill(palette().color(QPalette::Base));
+        snapshot.fill(m_colorScheme.defaultBackground);
         QPainter painter(&snapshot);
         painter.scale(static_cast<qreal>(imageSize.width()) / sourceWidth,
                       static_cast<qreal>(imageSize.height()) / sourceHeight);
-        render(&painter);
+        paintTerminalContents(painter);
         painter.end();
         const qint64 actualBytes = snapshot.sizeInBytes();
         if (actualBytes <= 0 || actualBytes > SessionWorkspacePolicy::MaxPausedFrameBytesPerTab
@@ -152,6 +152,39 @@ void TerminalWidget::releasePausedFrame()
     m_reservedFrameBytes = 0;
 }
 
+void TerminalWidget::setColorScheme(const TerminalColorScheme &scheme)
+{
+    if (!TerminalColorScheme::containsId(scheme.id))
+        return;
+    const TerminalColorScheme &validated = TerminalColorScheme::byId(scheme.id);
+    if (m_colorScheme.id == validated.id)
+        return;
+    const TerminalColorScheme previous = m_colorScheme;
+    m_colorScheme = validated;
+    if (!m_autoScroll && !refreshPausedFrame())
+        m_colorScheme = previous;
+    update();
+}
+
+bool TerminalWidget::refreshPausedFrame()
+{
+    if (m_autoScroll || !m_frameBudget || m_pausedFrame.isNull())
+        return true;
+    QPainter painter(&m_pausedFrame);
+    if (!painter.isActive())
+        return false;
+    painter.scale(static_cast<qreal>(m_pausedFrame.width()) / qMax(1, width()),
+                  static_cast<qreal>(m_pausedFrame.height()) / qMax(1, height()));
+    paintTerminalContents(painter);
+    painter.end();
+    const qint64 bytes = m_pausedFrame.sizeInBytes();
+    if (bytes <= 0 || bytes > SessionWorkspacePolicy::MaxPausedFrameBytesPerTab
+        || !m_frameBudget->reserve(this, bytes))
+        return false;
+    m_reservedFrameBytes = bytes;
+    return true;
+}
+
 void TerminalWidget::resizeModelToViewport()
 {
     QFontMetrics metrics(font());
@@ -173,28 +206,7 @@ void TerminalWidget::resizeModelToViewport()
 
 QColor TerminalWidget::resolveColor(const TerminalColor &color, bool foreground) const
 {
-    if (color.kind == TerminalColor::Rgb)
-        return QColor(color.red, color.green, color.blue);
-    const QColor defaultColor = palette().color(foreground ? QPalette::Text : QPalette::Base);
-    if (color.kind == TerminalColor::Default)
-        return defaultColor;
-
-    static const QColor ansi[] = {
-        QColor(0, 0, 0), QColor(205, 49, 49), QColor(13, 188, 121), QColor(229, 229, 16),
-        QColor(36, 114, 200), QColor(188, 63, 188), QColor(17, 168, 205), QColor(229, 229, 229),
-        QColor(102, 102, 102), QColor(241, 76, 76), QColor(35, 209, 139), QColor(245, 245, 67),
-        QColor(59, 142, 234), QColor(214, 112, 214), QColor(41, 184, 219), QColor(255, 255, 255)
-    };
-    const int index = qBound(0, color.index, 255);
-    if (index < 16)
-        return ansi[index];
-    if (index < 232) {
-        const int cube = index - 16;
-        const int values[] = {0, 95, 135, 175, 215, 255};
-        return QColor(values[cube / 36], values[(cube / 6) % 6], values[cube % 6]);
-    }
-    const int gray = 8 + (index - 232) * 10;
-    return QColor(gray, gray, gray);
+    return m_colorScheme.resolve(color, foreground);
 }
 
 void TerminalWidget::paintEvent(QPaintEvent *)
@@ -204,7 +216,12 @@ void TerminalWidget::paintEvent(QPaintEvent *)
         painter.drawImage(rect(), m_pausedFrame);
         return;
     }
-    const QColor defaultBackground = palette().color(QPalette::Base);
+    paintTerminalContents(painter);
+}
+
+void TerminalWidget::paintTerminalContents(QPainter &painter)
+{
+    const QColor defaultBackground = m_colorScheme.defaultBackground;
     painter.fillRect(rect(), defaultBackground);
     painter.setFont(font());
     QFont styledFonts[8];

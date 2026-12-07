@@ -26,6 +26,7 @@ on:
           - terminal-mouse-reporting
           - application-state-autosave-v1
           - close-right-tabs-v1
+          - terminal-color-scheme-v1
         default: full
         required: true
 
@@ -596,6 +597,7 @@ jobs:
               'terminal-core-vectors',
               'terminal-widget-scroll-vectors', 'terminal-widget-selection-vectors',
               'terminal-widget-find-vectors',
+              'terminal-color-scheme-vectors',
               'sftp-transfer-api-vectors', 'native-handle-transfer-vectors',
               'session-lifecycle-vectors', 'session-workspace-policy-vectors',
               'ssh-local-forward-policy-vectors',
@@ -619,10 +621,15 @@ jobs:
             if (@($targetedCloseRightTests | Where-Object { $_ -notin $registeredTestNames }).Count -ne 0) {
               throw 'The fixed close-right-tabs-v1 suite is not present in the registered Windows CTest list.'
             }
+            $targetedColorSchemeTests = @('terminal-color-scheme-vectors')
+            if (@($targetedColorSchemeTests | Where-Object { $_ -notin $registeredTestNames }).Count -ne 0) {
+              throw 'The fixed terminal-color-scheme-v1 suite is not present in the registered Windows CTest list.'
+            }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
             "TARGETED_CTEST_FIXED_NAMES=$($targetedMouseTests -join ',')"
             "AUTOSAVE_CTEST_FIXED_NAMES=$($targetedAutosaveTests -join ',')"
             "CLOSE_RIGHT_TABS_CTEST_FIXED_NAMES=$($targetedCloseRightTests -join ',')"
+            "TERMINAL_COLOR_SCHEME_CTEST_FIXED_NAMES=$($targetedColorSchemeTests -join ',')"
 
             $stage = 'Dependency verification and application configure complete'
             'DEPENDENCIES_AND_APP_CONFIGURE=PASS'
@@ -651,7 +658,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'Application build'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             "TEST_SUITE=$env:TEST_SUITE"
@@ -681,7 +688,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'CTest'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             $buildSpec = ConvertFrom-Json -InputObject $env:DEPENDENCY_BUILD_SPEC_JSON -AsHashtable
@@ -699,6 +706,10 @@ jobs:
               $selectedTests = @('workspace-close-right-vectors')
               $selectedTestRegex = '^workspace-close-right-vectors$'
               $selectionLabel = 'close-right-tabs-v1'
+            } elseif ($env:TEST_SUITE -eq 'terminal-color-scheme-v1') {
+              $selectedTests = @('terminal-color-scheme-vectors')
+              $selectedTestRegex = '^terminal-color-scheme-vectors$'
+              $selectionLabel = 'terminal-color-scheme-v1'
             }
             if ($env:TEST_SUITE -ne 'full') {
               'CTEST_MODE=targeted'
@@ -775,6 +786,8 @@ jobs:
               'AUTOSAVE_CTEST_RESULT=PASS'
             } elseif ($env:TEST_SUITE -eq 'close-right-tabs-v1') {
               'CLOSE_RIGHT_TABS_CTEST_RESULT=PASS'
+            } elseif ($env:TEST_SUITE -eq 'terminal-color-scheme-v1') {
+              'TERMINAL_COLOR_SCHEME_CTEST_RESULT=PASS'
             } else {
               'FULL_CTEST_RESULT=PASS'
             }
@@ -782,6 +795,7 @@ jobs:
             if ($env:TEST_SUITE -eq 'terminal-mouse-reporting') { 'TARGETED_CTEST_RESULT=FAIL' }
             elseif ($env:TEST_SUITE -eq 'application-state-autosave-v1') { 'AUTOSAVE_CTEST_RESULT=FAIL' }
             elseif ($env:TEST_SUITE -eq 'close-right-tabs-v1') { 'CLOSE_RIGHT_TABS_CTEST_RESULT=FAIL' }
+            elseif ($env:TEST_SUITE -eq 'terminal-color-scheme-v1') { 'TERMINAL_COLOR_SCHEME_CTEST_RESULT=FAIL' }
             else { 'FULL_CTEST_RESULT=FAIL' }
             "ACTUAL_FAILURE_STAGE=$stage suite=$env:TEST_SUITE"
             "FAILURE=$($_.Exception.Message)"
