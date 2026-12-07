@@ -27,6 +27,7 @@ on:
           - application-state-autosave-v1
           - close-right-tabs-v1
           - terminal-color-scheme-v1
+          - terminal-middle-click-paste-v1
         default: full
         required: true
 
@@ -598,6 +599,7 @@ jobs:
               'terminal-widget-scroll-vectors', 'terminal-widget-selection-vectors',
               'terminal-widget-find-vectors',
               'terminal-color-scheme-vectors',
+              'terminal-middle-click-paste-vectors',
               'sftp-transfer-api-vectors', 'native-handle-transfer-vectors',
               'session-lifecycle-vectors', 'session-workspace-policy-vectors',
               'ssh-local-forward-policy-vectors',
@@ -625,11 +627,16 @@ jobs:
             if (@($targetedColorSchemeTests | Where-Object { $_ -notin $registeredTestNames }).Count -ne 0) {
               throw 'The fixed terminal-color-scheme-v1 suite is not present in the registered Windows CTest list.'
             }
+            $targetedMiddleClickPasteTests = @('terminal-middle-click-paste-vectors')
+            if (@($targetedMiddleClickPasteTests | Where-Object { $_ -notin $registeredTestNames }).Count -ne 0) {
+              throw 'The fixed terminal-middle-click-paste-v1 suite is not present in the registered Windows CTest list.'
+            }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
             "TARGETED_CTEST_FIXED_NAMES=$($targetedMouseTests -join ',')"
             "AUTOSAVE_CTEST_FIXED_NAMES=$($targetedAutosaveTests -join ',')"
             "CLOSE_RIGHT_TABS_CTEST_FIXED_NAMES=$($targetedCloseRightTests -join ',')"
             "TERMINAL_COLOR_SCHEME_CTEST_FIXED_NAMES=$($targetedColorSchemeTests -join ',')"
+            "TERMINAL_MIDDLE_CLICK_PASTE_CTEST_FIXED_NAMES=$($targetedMiddleClickPasteTests -join ',')"
 
             $stage = 'Dependency verification and application configure complete'
             'DEPENDENCIES_AND_APP_CONFIGURE=PASS'
@@ -658,7 +665,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'Application build'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1', 'terminal-middle-click-paste-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             "TEST_SUITE=$env:TEST_SUITE"
@@ -688,7 +695,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'CTest'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1', 'terminal-middle-click-paste-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             $buildSpec = ConvertFrom-Json -InputObject $env:DEPENDENCY_BUILD_SPEC_JSON -AsHashtable
@@ -710,6 +717,10 @@ jobs:
               $selectedTests = @('terminal-color-scheme-vectors')
               $selectedTestRegex = '^terminal-color-scheme-vectors$'
               $selectionLabel = 'terminal-color-scheme-v1'
+            } elseif ($env:TEST_SUITE -eq 'terminal-middle-click-paste-v1') {
+              $selectedTests = @('terminal-middle-click-paste-vectors')
+              $selectedTestRegex = '^terminal-middle-click-paste-vectors$'
+              $selectionLabel = 'terminal-middle-click-paste-v1'
             }
             if ($env:TEST_SUITE -ne 'full') {
               'CTEST_MODE=targeted'
@@ -788,6 +799,8 @@ jobs:
               'CLOSE_RIGHT_TABS_CTEST_RESULT=PASS'
             } elseif ($env:TEST_SUITE -eq 'terminal-color-scheme-v1') {
               'TERMINAL_COLOR_SCHEME_CTEST_RESULT=PASS'
+            } elseif ($env:TEST_SUITE -eq 'terminal-middle-click-paste-v1') {
+              'TERMINAL_MIDDLE_CLICK_PASTE_CTEST_RESULT=PASS'
             } else {
               'FULL_CTEST_RESULT=PASS'
             }
@@ -796,6 +809,7 @@ jobs:
             elseif ($env:TEST_SUITE -eq 'application-state-autosave-v1') { 'AUTOSAVE_CTEST_RESULT=FAIL' }
             elseif ($env:TEST_SUITE -eq 'close-right-tabs-v1') { 'CLOSE_RIGHT_TABS_CTEST_RESULT=FAIL' }
             elseif ($env:TEST_SUITE -eq 'terminal-color-scheme-v1') { 'TERMINAL_COLOR_SCHEME_CTEST_RESULT=FAIL' }
+            elseif ($env:TEST_SUITE -eq 'terminal-middle-click-paste-v1') { 'TERMINAL_MIDDLE_CLICK_PASTE_CTEST_RESULT=FAIL' }
             else { 'FULL_CTEST_RESULT=FAIL' }
             "ACTUAL_FAILURE_STAGE=$stage suite=$env:TEST_SUITE"
             "FAILURE=$($_.Exception.Message)"

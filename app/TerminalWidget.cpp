@@ -1,4 +1,5 @@
 #include "TerminalWidget.h"
+#include "TerminalMiddleClickPaste.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -399,6 +400,13 @@ void TerminalWidget::mousePressEvent(QMouseEvent *event)
             return;
         }
     } else if (sendMouseReport(event->button(), event->modifiers(), event->pos(), false)) {
+        event->accept();
+        return;
+    } else if (event->button() == Qt::MiddleButton && m_middleClickPasteEnabled && m_inputActive) {
+        const QString clipboardText = QApplication::clipboard()->text();
+        if (TerminalMiddleClickPaste::shouldRequest(m_middleClickPasteEnabled, m_inputActive,
+                                                    false, clipboardText.isEmpty()))
+            emit middleClickPasteRequested(clipboardText);
         event->accept();
         return;
     } else if (event->button() != Qt::LeftButton || !m_autoScroll) {

@@ -38,6 +38,12 @@ WorkspaceTab::WorkspaceTab(const SessionProfile &profile, QWidget *parentWidget,
     if (facadePlan.localShell) m_localShell = std::make_unique<LocalShellSession>();
     m_activeSession = sessionFor(m_profile.transport);
 
+    connect(m_terminal, &TerminalWidget::middleClickPasteRequested, this,
+            [this](const QString &text) {
+        if (canAcceptUserInput())
+            sendPasteText(text);
+    });
+
     auto connectSession = [this](ByteSession *session) {
         if (!session)
             return;

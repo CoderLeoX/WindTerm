@@ -7,6 +7,7 @@
 #include "SftpBrowserDialog.h"
 #include "WorkspaceTab.h"
 #include "PasteDialog.h"
+#include "TerminalMiddleClickPaste.h"
 
 #include <QCheckBox>
 #include <QApplication>
@@ -381,6 +382,13 @@ MainWindow::MainWindow(QWidget *parent)
     m_clear = new QPushButton(QStringLiteral("Clear screen"), central);
     m_autoScroll = new QCheckBox(QStringLiteral("Auto-scroll"), central);
     m_autoScroll->setChecked(true);
+    m_middleClickPaste = new QCheckBox(QStringLiteral("Middle-click paste"), central);
+    m_middleClickPaste->setObjectName(QStringLiteral("middleClickPasteToggle"));
+    {
+        QSettings settings;
+        m_middleClickPasteEnabled = TerminalMiddleClickPaste::loadEnabled(settings);
+    }
+    m_middleClickPaste->setChecked(m_middleClickPasteEnabled);
     auto *colorSchemeLabel = new QLabel(QStringLiteral("Terminal colors"), central);
     m_terminalColorScheme = new QComboBox(central);
     m_terminalColorScheme->setObjectName(QStringLiteral("terminalColorScheme"));
@@ -395,6 +403,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_serialRxHexView->hide();
     viewRow->addWidget(m_clear);
     viewRow->addWidget(m_autoScroll);
+    viewRow->addWidget(m_middleClickPaste);
     viewRow->addWidget(colorSchemeLabel);
     viewRow->addWidget(m_terminalColorScheme);
     viewRow->addWidget(m_serialRxHexView);
@@ -557,6 +566,19 @@ MainWindow::MainWindow(QWidget *parent)
                 "Could not pause this terminal: paused-frame memory is limited to 8 MiB per tab and 32 MiB for the workspace."), 10000);
         }
     });
+    connect(m_middleClickPaste, &QCheckBox::toggled, this, [this](bool enabled) {
+        QSettings settings;
+        if (!TerminalMiddleClickPaste::saveEnabled(settings, enabled)) {
+            const QSignalBlocker blocker(m_middleClickPaste);
+            m_middleClickPaste->setChecked(m_middleClickPasteEnabled);
+            statusBar()->showMessage(QStringLiteral(
+                "Could not save the middle-click paste preference; the previous setting remains active."), 8000);
+            return;
+        }
+        m_middleClickPasteEnabled = enabled;
+        for (WorkspaceTab *tab : m_workspaceTabs)
+            tab->terminal()->setMiddleClickPasteEnabled(enabled);
+    });
     connect(m_terminalColorScheme, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int index) {
         if (index < 0)
@@ -635,6 +657,7 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
     }
     auto *tab = new WorkspaceTab(profile, m_terminalTabs, m_pausedFrameBudget, this);
     m_terminalColorSchemes.registerTerminal(tab->terminal());
+    tab->terminal()->setMiddleClickPasteEnabled(m_middleClickPasteEnabled);
     if (!m_restoreCreatingTab)
         noteWorkspaceStateUserChange();
     m_sftpBindings.bindTab(tab);

@@ -221,6 +221,7 @@ add_executable(serial-session
     app/TerminalWidget.h
     app/TerminalColorScheme.cpp
     app/TerminalColorScheme.h
+    app/TerminalMiddleClickPaste.h
     app/TerminalColorSchemeController.cpp
     app/TerminalColorSchemeController.h
     app/Unicode13GeneralCategoryMark.h
@@ -381,6 +382,18 @@ if(BUILD_TESTING)
     target_link_libraries(terminal-color-scheme-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
     add_test(NAME terminal-color-scheme-vectors COMMAND terminal-color-scheme-tests)
     set_tests_properties(terminal-color-scheme-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(terminal-middle-click-paste-tests
+        app/tests/TerminalMiddleClickPasteTests.cpp
+        app/TerminalMiddleClickPaste.h
+        app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
+        app/TerminalModel.cpp app/TerminalModel.h
+        app/TerminalParser.cpp app/TerminalParser.h)
+    target_link_libraries(terminal-middle-click-paste-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    add_test(NAME terminal-middle-click-paste-vectors COMMAND terminal-middle-click-paste-tests)
+    set_tests_properties(terminal-middle-click-paste-vectors PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(sftp-transfer-api-tests

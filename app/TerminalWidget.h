@@ -33,6 +33,7 @@ public:
     void setColorScheme(const TerminalColorScheme &scheme);
     QString colorSchemeId() const { return m_colorScheme.id; }
     void setInputActive(bool enabled) { m_inputActive = enabled; }
+    void setMiddleClickPasteEnabled(bool enabled) { m_middleClickPasteEnabled = enabled; }
     void sendPasteText(const QString &text);
     int cellColumns() const { return m_columns; }
     int cellRows() const { return m_rows; }
@@ -47,6 +48,7 @@ signals:
     void responseRequested(const QByteArray &bytes);
     void parserCountersChanged();
     void cellGeometryChanged(int columns, int rows);
+    void middleClickPasteRequested(const QString &text);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -82,6 +84,7 @@ private:
     qint64 m_reservedFrameBytes = 0;
     bool m_autoScroll = true;
     bool m_inputActive = true;
+    bool m_middleClickPasteEnabled = false;
     int m_cellWidth = 8;
     int m_cellHeight = 16;
     int m_columns = 80;

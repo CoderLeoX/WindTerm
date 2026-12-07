@@ -121,6 +121,7 @@ private:
     QComboBox *m_flowControl = nullptr;
     QSpinBox *m_autoSaveIntervalMinutes = nullptr;
     QCheckBox *m_payloadLog = nullptr;
+    QCheckBox *m_middleClickPaste = nullptr;
     QCheckBox *m_autoScroll = nullptr;
     QComboBox *m_terminalColorScheme = nullptr;
     QCheckBox *m_serialRxHexView = nullptr;
@@ -155,6 +156,7 @@ private:
     bool m_restoringWorkspace = false;
     WorkspaceStateWriteCoordinator m_workspaceStateWriteCoordinator;
     bool m_restoreCreatingTab = false;
+    bool m_middleClickPasteEnabled = false;
     bool m_restoreSelectionChangedByUser = false;
     bool m_workspaceStateFlushedForClose = false;
     bool m_workspaceStateSaveErrorNotified = false;
