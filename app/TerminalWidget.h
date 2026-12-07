@@ -61,6 +61,10 @@ private:
     void releasePausedFrame();
     void clearSelection();
     int cellAtPosition(const QPoint &position) const;
+    bool sendMouseReport(Qt::MouseButton button, Qt::KeyboardModifiers modifiers,
+                         const QPoint &position, bool release);
+    void sendSgrMouseReport(int code, Qt::KeyboardModifiers modifiers,
+                            const QPoint &position, bool release);
     QString selectedText() const;
     bool selectionOverlaps(int row, int column, int width) const;
 

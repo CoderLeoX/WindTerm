@@ -168,6 +168,8 @@ void TerminalModel::reset()
     m_cursorVisible = true;
     m_applicationCursorKeys = false;
     m_bracketedPaste = false;
+    m_normalMouseTracking = false;
+    m_sgrMouseEncoding = false;
     m_pendingWrap = false;
     m_rendition = TerminalRendition{};
     m_discardedCombiningMarks = 0;
@@ -750,6 +752,8 @@ void TerminalModel::setPrivateMode(int mode, bool enabled)
         break;
     case 7: m_autoWrap = enabled; if (!enabled) m_pendingWrap = false; break;
     case 25: m_cursorVisible = enabled; break;
+    case 1000: m_normalMouseTracking = enabled; break;
+    case 1006: m_sgrMouseEncoding = enabled; break;
     case 1049: setAlternateScreen(enabled); break;
     case 2004: m_bracketedPaste = enabled; break;
     default: break;

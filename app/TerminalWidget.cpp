@@ -375,7 +375,16 @@ QString TerminalWidget::selectedText() const
 
 void TerminalWidget::mousePressEvent(QMouseEvent *event)
 {
-    if (event->button() != Qt::LeftButton || !m_autoScroll) {
+    if (event->button() == Qt::LeftButton && (event->modifiers() & Qt::AltModifier)) {
+        // Alt+left remains a local selection gesture even while mouse reporting is active.
+        if (!m_autoScroll) {
+            event->ignore();
+            return;
+        }
+    } else if (sendMouseReport(event->button(), event->modifiers(), event->pos(), false)) {
+        event->accept();
+        return;
+    } else if (event->button() != Qt::LeftButton || !m_autoScroll) {
         event->ignore();
         return;
     }
@@ -402,6 +411,11 @@ void TerminalWidget::mouseMoveEvent(QMouseEvent *event)
 
 void TerminalWidget::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (!(event->button() == Qt::LeftButton && m_selecting)
+        && sendMouseReport(event->button(), event->modifiers(), event->pos(), true)) {
+        event->accept();
+        return;
+    }
     if (event->button() != Qt::LeftButton || !m_selecting) {
         event->ignore();
         return;
@@ -414,8 +428,61 @@ void TerminalWidget::mouseReleaseEvent(QMouseEvent *event)
     event->accept();
 }
 
+bool TerminalWidget::sendMouseReport(Qt::MouseButton button, Qt::KeyboardModifiers modifiers,
+                                    const QPoint &position, bool release)
+{
+    if (!m_model.sgrMouseReporting())
+        return false;
+    int code = -1;
+    switch (button) {
+    case Qt::LeftButton: code = 0; break;
+    case Qt::MiddleButton: code = 1; break;
+    case Qt::RightButton: code = 2; break;
+    default: return false;
+    }
+    sendSgrMouseReport(code, modifiers, position, release);
+    return true;
+}
+
+void TerminalWidget::sendSgrMouseReport(int code, Qt::KeyboardModifiers modifiers,
+                                        const QPoint &position, bool release)
+{
+    if (modifiers & Qt::ShiftModifier) code += 4;
+    if (modifiers & Qt::AltModifier) code += 8;
+    if (modifiers & Qt::ControlModifier) code += 16;
+    const int cell = cellAtPosition(position);
+    const int column = cell % m_columns + 1;
+    const int row = cell / m_columns + 1;
+    const QByteArray report = QByteArrayLiteral("\x1b[<") + QByteArray::number(code) + ';'
+        + QByteArray::number(column) + ';' + QByteArray::number(row)
+        + (release ? 'm' : 'M');
+    sendKeyBytes(report);
+}
+
 void TerminalWidget::wheelEvent(QWheelEvent *event)
 {
+    if (m_model.sgrMouseReporting()) {
+        int notches = 0;
+        int direction = 0;
+        if (event->pixelDelta().y() != 0) {
+            m_wheelAngleRemainder = 0;
+            m_wheelPixelRemainder += event->pixelDelta().y();
+            notches = m_wheelPixelRemainder / m_cellHeight;
+            m_wheelPixelRemainder %= m_cellHeight;
+            direction = event->pixelDelta().y() > 0 ? 1 : -1;
+        } else {
+            m_wheelPixelRemainder = 0;
+            m_wheelAngleRemainder += event->angleDelta().y();
+            notches = m_wheelAngleRemainder / 120;
+            m_wheelAngleRemainder %= 120;
+            direction = event->angleDelta().y() > 0 ? 1 : -1;
+        }
+        const int code = direction > 0 ? 64 : 65;
+        for (int i = 0; i < qAbs(notches); ++i)
+            sendSgrMouseReport(code, event->modifiers(), event->position().toPoint(), false);
+        event->accept();
+        return;
+    }
     if (!m_autoScroll || m_model.alternateScreen()) {
         m_wheelAngleRemainder = 0;
         m_wheelPixelRemainder = 0;

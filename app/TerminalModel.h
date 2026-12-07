@@ -43,6 +43,9 @@ public:
     bool cursorVisible() const { return m_cursorVisible; }
     bool applicationCursorKeys() const { return m_applicationCursorKeys; }
     bool bracketedPaste() const { return m_bracketedPaste; }
+    bool normalMouseTracking() const { return m_normalMouseTracking; }
+    bool sgrMouseEncoding() const { return m_sgrMouseEncoding; }
+    bool sgrMouseReporting() const { return m_normalMouseTracking && m_sgrMouseEncoding; }
     bool alternateScreen() const { return m_alternate; }
     quint64 screenEpoch() const { return m_screenEpoch; }
     bool originMode() const { return m_originMode; }
@@ -134,6 +137,8 @@ private:
     bool m_cursorVisible = true;
     bool m_applicationCursorKeys = false;
     bool m_bracketedPaste = false;
+    bool m_normalMouseTracking = false;
+    bool m_sgrMouseEncoding = false;
     bool m_pendingWrap = false;
     TerminalRendition m_rendition;
     QSet<int> m_tabStops;

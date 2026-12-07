@@ -377,6 +377,28 @@ void testResetAndClear()
            "new session reset clears parser counters");
 }
 
+void testMouseModeState()
+{
+    TerminalModel first;
+    TerminalModel second;
+    TerminalParser parser(&first);
+    parser.feed("\x1b[?1000h");
+    expect(first.normalMouseTracking(), "DECSET 1000 enables normal mouse tracking");
+    expect(!first.sgrMouseEncoding() && !first.sgrMouseReporting(),
+           "1000 without 1006 does not enable unsupported legacy reports");
+    parser.feed("\x1b[?1006h");
+    expect(first.sgrMouseReporting(), "DECSET 1006 selects SGR encoding with mode 1000");
+    expect(!second.normalMouseTracking() && !second.sgrMouseEncoding(),
+           "mouse modes are isolated per terminal model");
+    parser.feed("\x1b[?1006l");
+    expect(!first.sgrMouseReporting() && first.normalMouseTracking(),
+           "DECRST 1006 leaves tracking enabled but suppresses reports");
+    parser.feed("\x1b[?1006h");
+    parser.feed("\x1b" "c");
+    expect(!first.normalMouseTracking() && !first.sgrMouseEncoding(),
+           "RIS resets both mouse modes");
+}
+
 void testScrollback()
 {
     TerminalModel model;
@@ -455,6 +477,7 @@ int main(int argc, char **argv)
     testDiscardAbortCounts();
     testIncompleteParserEof();
     testResetAndClear();
+    testMouseModeState();
     testScrollback();
     return failures == 0 ? 0 : 1;
 }
