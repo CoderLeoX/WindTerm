@@ -4,6 +4,9 @@
 #include <QFormLayout>
 #include <QVBoxLayout>
 #include <QDir>
+#include <QFontDatabase>
+#include <QPlainTextEdit>
+#include <QStackedWidget>
 #include <QUuid>
 
 WorkspaceTab::WorkspaceTab(const SessionProfile &profile, QWidget *parentWidget,
@@ -15,7 +18,17 @@ WorkspaceTab::WorkspaceTab(const SessionProfile &profile, QWidget *parentWidget,
 {
     auto *layout = new QVBoxLayout(m_page);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(m_terminal);
+    m_terminalViews = new QStackedWidget(m_page);
+    m_terminalViews->setObjectName(QStringLiteral("workspaceTerminalViews"));
+    m_terminalViews->addWidget(m_terminal);
+    m_serialRxHexOutput = new QPlainTextEdit(m_terminalViews);
+    m_serialRxHexOutput->setObjectName(QStringLiteral("serialRxHexOutput"));
+    m_serialRxHexOutput->setReadOnly(true);
+    m_serialRxHexOutput->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_serialRxHexOutput->setMaximumBlockCount(4096);
+    m_serialRxHexOutput->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_terminalViews->addWidget(m_serialRxHexOutput);
+    layout->addWidget(m_terminalViews);
 
     const auto facadePlan = SessionWorkspacePolicy::facadePlan(m_profile.transport);
     if (facadePlan.serial) m_serial = std::make_unique<SerialSession>();
@@ -151,6 +164,10 @@ bool WorkspaceTab::start()
     m_finishedInput = false;
     m_incompleteRx = false;
     m_terminal->resetSession();
+    m_serialRxHexDump.reset();
+    m_serialRxHexOutput->clear();
+    m_terminalViews->setCurrentWidget(m_serialRxHexViewEnabled
+        ? static_cast<QWidget *>(m_serialRxHexOutput) : static_cast<QWidget *>(m_terminal));
     const int columns = m_terminal->cellColumns();
     const int rows = m_terminal->cellRows();
     bool started = false;
@@ -237,10 +254,44 @@ QByteArray WorkspaceTab::takeReceivedBytes(int maximum)
     if (!m_activeSession)
         return {};
     const QByteArray bytes = m_activeSession->takeReceivedBytes(maximum);
-    if (!bytes.isEmpty())
-        m_terminal->feedBytes(bytes);
+    displayReceivedBytes(bytes);
     advanceClose();
     return bytes;
+}
+
+void WorkspaceTab::displayReceivedBytes(const QByteArray &bytes)
+{
+    if (bytes.isEmpty())
+        return;
+    if (m_profile.transport == SessionTransport::Serial && m_serialRxHexViewEnabled) {
+        const QString formatted = m_serialRxHexDump.append(bytes);
+        if (!formatted.isEmpty())
+            m_serialRxHexOutput->appendPlainText(formatted);
+    } else {
+        m_terminal->feedBytes(bytes);
+    }
+}
+
+void WorkspaceTab::setSerialRxHexViewEnabled(bool enabled)
+{
+    if (m_profile.transport != SessionTransport::Serial || m_closeRequested
+        || m_serialRxHexViewEnabled == enabled)
+        return;
+    m_serialRxHexViewEnabled = enabled;
+    m_serialRxHexDump.reset();
+    m_serialRxHexOutput->clear();
+    // Do not carry a partial escape or UTF-8 parser state across raw/terminal mode.
+    m_terminal->resetSession();
+    m_terminalViews->setCurrentWidget(enabled
+        ? static_cast<QWidget *>(m_serialRxHexOutput) : static_cast<QWidget *>(m_terminal));
+}
+
+void WorkspaceTab::clearSerialRxHexView()
+{
+    if (m_profile.transport != SessionTransport::Serial || !m_serialRxHexViewEnabled)
+        return;
+    m_serialRxHexDump.reset();
+    m_serialRxHexOutput->clear();
 }
 
 void WorkspaceTab::resizeTerminal(int columns, int rows)

@@ -353,8 +353,14 @@ MainWindow::MainWindow(QWidget *parent)
     m_clear = new QPushButton(QStringLiteral("Clear screen"), central);
     m_autoScroll = new QCheckBox(QStringLiteral("Auto-scroll"), central);
     m_autoScroll->setChecked(true);
+    m_serialRxHexView = new QCheckBox(QStringLiteral("Serial RX Hex"), central);
+    m_serialRxHexView->setObjectName(QStringLiteral("serialRxHexViewToggle"));
+    m_serialRxHexView->setToolTip(QStringLiteral(
+        "Inspect incoming serial bytes as offset-addressed hex and ASCII. Switching views clears the local terminal display; received bytes are not sent to the terminal parser while hex view is active."));
+    m_serialRxHexView->hide();
     viewRow->addWidget(m_clear);
     viewRow->addWidget(m_autoScroll);
+    viewRow->addWidget(m_serialRxHexView);
     viewRow->addStretch(1);
     layout->addLayout(viewRow);
 
@@ -406,7 +412,14 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_currentWorkspaceTab) m_currentWorkspaceTab->cancelOpening();
     });
     connect(m_clear, &QPushButton::clicked, this, [this] {
-        if (m_terminal) m_terminal->clearScreen();
+        if (m_currentWorkspaceTab && m_currentWorkspaceTab->serialRxHexViewEnabled())
+            m_currentWorkspaceTab->clearSerialRxHexView();
+        else if (m_terminal)
+            m_terminal->clearScreen();
+    });
+    connect(m_serialRxHexView, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (m_currentWorkspaceTab)
+            m_currentWorkspaceTab->setSerialRxHexViewEnabled(enabled);
     });
     connect(m_autoScroll, &QCheckBox::toggled, this, [this](bool enabled) {
         if (m_terminal && !m_terminal->setAutoScrollEnabled(enabled)) {
@@ -460,7 +473,7 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
     m_sftpBindings.bindTab(tab);
     m_workspaceTabs.push_back(tab);
     const QString label = profile.name.isEmpty() ? sessionTransportLabel(profile.transport) : profile.name;
-    const int index = m_terminalTabs->addTab(tab->terminal()->parentWidget(), label);
+    const int index = m_terminalTabs->addTab(tab->page(), label);
     m_terminalTabs->setCurrentIndex(index);
     connect(tab, &WorkspaceTab::stateChanged, this, &MainWindow::handleWorkspaceState);
     connect(tab, &WorkspaceTab::errorOccurred, this, [this](WorkspaceTab *owner, const QString &message) {
@@ -1281,6 +1294,12 @@ void MainWindow::updateCounters()
         m_serialTextInput->setEnabled(false);
         m_serialTextLineEnding->setEnabled(false);
         m_serialTextSend->setEnabled(false);
+        m_serialRxHexView->setVisible(false);
+        m_serialRxHexView->setEnabled(false);
+        {
+            const QSignalBlocker blocker(m_serialRxHexView);
+            m_serialRxHexView->setChecked(false);
+        }
         return;
     }
     const TerminalParser::Counters &parser = m_terminal->parserCounters();
@@ -1316,6 +1335,12 @@ void MainWindow::updateCounters()
     m_serialTextInput->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
     m_serialTextLineEnding->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
     m_serialTextSend->setEnabled(serialActive && m_currentWorkspaceTab->serialSession()->isConnected());
+    m_serialRxHexView->setVisible(serialActive);
+    m_serialRxHexView->setEnabled(serialActive && !m_currentWorkspaceTab->isClosing());
+    {
+        const QSignalBlocker blocker(m_serialRxHexView);
+        m_serialRxHexView->setChecked(serialActive && m_currentWorkspaceTab->serialRxHexViewEnabled());
+    }
     m_payloadLog->setVisible(serialActive);
     if (serialActive && m_currentWorkspaceTab->serialSession()->isLogging() && !m_payloadLog->isChecked()) {
         m_payloadLog->setEnabled(false);

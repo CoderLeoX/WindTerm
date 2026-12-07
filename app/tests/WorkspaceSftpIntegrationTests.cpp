@@ -7,9 +7,21 @@
 #include <QEventLoop>
 #include <QDialog>
 #include <QLineEdit>
+#include <QLayout>
+#include <QPlainTextEdit>
 #include <QPointer>
+#include <QStackedWidget>
 #include <QTimer>
 #include <iostream>
+
+class WorkspaceTabTestAccess
+{
+public:
+    static void display(WorkspaceTab &tab, const QByteArray &bytes)
+    {
+        tab.displayReceivedBytes(bytes);
+    }
+};
 
 namespace {
 int failures = 0;
@@ -19,6 +31,76 @@ void expect(bool value, const char *label)
         std::cerr << "FAIL: " << label << '\n';
         ++failures;
     }
+}
+
+void testSerialRxHexView()
+{
+    QWidget workspace;
+    auto frameBudget = std::make_shared<SessionWorkspacePolicy::PausedFrameBudget>();
+    SessionProfile serialProfile;
+    serialProfile.id = QStringLiteral("serial-rx-hex-profile");
+    serialProfile.name = QStringLiteral("Serial RX Hex");
+    serialProfile.transport = SessionTransport::Serial;
+    WorkspaceTab serialTab(serialProfile, &workspace, frameBudget);
+    auto *serialStack = qobject_cast<QStackedWidget *>(serialTab.terminal()->parentWidget());
+    auto *serialHex = serialStack
+        ? serialStack->findChild<QPlainTextEdit *>(QStringLiteral("serialRxHexOutput")) : nullptr;
+    expect(serialStack && serialHex && serialTab.page()->layout()
+               && serialTab.page()->layout()->indexOf(serialStack) >= 0
+               && serialStack->currentWidget() == serialTab.terminal(),
+           "serial workspace page owns the terminal stack and starts in terminal mode");
+
+    int serialResponses = 0;
+    QObject::connect(serialTab.terminal(), &TerminalWidget::responseRequested,
+                     &serialTab, [&serialResponses](const QByteArray &) { ++serialResponses; });
+    WorkspaceTabTestAccess::display(serialTab, QByteArray("stale", 5));
+    expect(serialTab.terminal()->findText(QStringLiteral("stale")),
+           "terminal parser displays bytes before switching to raw view");
+
+    serialTab.setSerialRxHexViewEnabled(true);
+    expect(serialTab.serialRxHexViewEnabled() && serialStack && serialHex
+               && serialStack->currentWidget() == serialHex
+               && !serialTab.terminal()->findText(QStringLiteral("stale")),
+           "serial toggle selects hex view and resets the previous terminal screen");
+    const QByteArray dsr("\x1b[5n", 4);
+    WorkspaceTabTestAccess::display(serialTab, dsr);
+    expect(serialResponses == 0 && serialHex->toPlainText().contains(
+               QStringLiteral("00000000  1B 5B 35 6E")),
+           "hex mode displays the raw DSR bytes without sending a terminal response");
+
+    QByteArray largeCapture;
+    largeCapture.resize(16 * 4097);
+    for (int i = 0; i < largeCapture.size(); ++i)
+        largeCapture[i] = static_cast<char>(i & 0xff);
+    WorkspaceTabTestAccess::display(serialTab, largeCapture);
+    expect(serialHex->document()->blockCount() == 4096,
+           "serial hex document retains at most 4096 rows after a large capture");
+
+    serialTab.clearSerialRxHexView();
+    expect(serialHex->toPlainText().isEmpty(), "clear screen removes the current hex capture");
+    WorkspaceTabTestAccess::display(serialTab, QByteArray(1, static_cast<char>(0x7f)));
+    expect(serialHex->toPlainText().startsWith(QStringLiteral("00000000  7F")),
+           "clearing a capture resets its byte offset to zero");
+
+    serialTab.setSerialRxHexViewEnabled(false);
+    expect(!serialTab.serialRxHexViewEnabled() && serialStack
+               && serialStack->currentWidget() == serialTab.terminal()
+               && serialHex->toPlainText().isEmpty(),
+           "switching back returns to terminal view and clears the raw capture");
+    WorkspaceTabTestAccess::display(serialTab, dsr);
+    expect(serialResponses == 1,
+           "terminal parser resumes and emits a DSR response after leaving hex mode");
+
+    SessionProfile tcpProfile;
+    tcpProfile.id = QStringLiteral("tcp-profile");
+    tcpProfile.name = QStringLiteral("Raw TCP");
+    tcpProfile.transport = SessionTransport::RawTcp;
+    WorkspaceTab tcpTab(tcpProfile, &workspace, frameBudget);
+    auto *tcpStack = qobject_cast<QStackedWidget *>(tcpTab.terminal()->parentWidget());
+    tcpTab.setSerialRxHexViewEnabled(true);
+    expect(!tcpTab.serialRxHexViewEnabled() && tcpStack
+               && tcpStack->currentWidget() == tcpTab.terminal(),
+           "serial RX hex toggle cannot change a non-serial workspace tab");
 }
 
 void testLazySftpAndWorkspaceGate()
@@ -258,6 +340,7 @@ int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
+    testSerialRxHexView();
     testLazySftpAndWorkspaceGate();
     return failures == 0 ? 0 : 1;
 }

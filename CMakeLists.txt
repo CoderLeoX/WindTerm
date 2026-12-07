@@ -156,6 +156,7 @@ add_executable(serial-session
     app/SessionProfileEditorDialog.h
     app/SerialHexPayload.h
     app/SerialTextPayload.h
+    app/SerialRxHexDump.h
     app/ByteSession.h
     app/GenerationSealNotifier.h
     app/LocalShellSession.cpp
@@ -268,6 +269,14 @@ if(BUILD_TESTING)
     configure_windows_application_target(serial-text-payload-tests)
     add_test(NAME serial-text-payload-vectors COMMAND serial-text-payload-tests)
 
+    add_executable(serial-rx-hex-dump-tests
+        app/tests/SerialRxHexDumpTests.cpp
+        app/SerialRxHexDump.h
+    )
+    target_link_libraries(serial-rx-hex-dump-tests PRIVATE Qt5::Core)
+    configure_windows_application_target(serial-rx-hex-dump-tests)
+    add_test(NAME serial-rx-hex-dump-vectors COMMAND serial-rx-hex-dump-tests)
+
     add_executable(terminal-core-tests
         app/tests/TerminalCoreTests.cpp
         app/TerminalModel.cpp
@@ -353,6 +362,7 @@ if(BUILD_TESTING)
             app/GenerationSealNotifier.h
             app/SerialHexPayload.h
             app/SerialTextPayload.h
+            app/SerialRxHexDump.h
             app/PayloadLogWorker.cpp
             app/PayloadLogWorker.h
             app/SerialPortWorker.cpp
@@ -464,8 +474,10 @@ if(BUILD_TESTING)
     if(WIN32 AND LOCAL_SHELL_HAS_CONPTY)
         add_executable(windows-conpty-launch-diagnostic-tests
             app/tests/WindowsConPtyLaunchDiagnostic.cpp
+            app/tests/WindowsFileIoEtwCapture.cpp
+            app/tests/WindowsFileIoEtwCapture.h
         )
-        target_link_libraries(windows-conpty-launch-diagnostic-tests PRIVATE Qt5::Core)
+        target_link_libraries(windows-conpty-launch-diagnostic-tests PRIVATE Qt5::Core Tdh Ole32)
         configure_windows_application_target(windows-conpty-launch-diagnostic-tests)
         add_test(NAME windows-conpty-launch-diagnostic
             COMMAND windows-conpty-launch-diagnostic-tests)

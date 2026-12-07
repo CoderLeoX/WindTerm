@@ -10,12 +10,16 @@
 #include "SshSession.h"
 #include "TelnetSession.h"
 #include "TerminalWidget.h"
+#include "SerialRxHexDump.h"
 
 #include <QObject>
 #include <QPointer>
 #include <QSet>
 #include <QWidget>
 #include <memory>
+
+class QPlainTextEdit;
+class QStackedWidget;
 
 // One independently owned terminal and transport set. The terminal widget's
 // parser/model and every facade belong to this tab; no active-tab pointer is
@@ -31,6 +35,7 @@ public:
 
     QString id() const { return m_id; }
     const SessionProfile &profile() const { return m_profile; }
+    QWidget *page() const { return m_page; }
     TerminalWidget *terminal() const { return m_terminal; }
     ByteSession *session() const { return m_activeSession; }
     SshSession *sshSession() { return m_ssh.get(); }
@@ -51,6 +56,9 @@ public:
     QByteArray takeReceivedBytes(int maximum);
     void resizeTerminal(int columns, int rows);
     void setInputActive(bool active);
+    void setSerialRxHexViewEnabled(bool enabled);
+    bool serialRxHexViewEnabled() const { return m_serialRxHexViewEnabled; }
+    void clearSerialRxHexView();
     void beginShutdown();
 
 signals:
@@ -72,7 +80,10 @@ signals:
     void closing(WorkspaceTab *tab);
 
 private:
+    friend class WorkspaceTabTestAccess;
+
     ByteSession *sessionFor(SessionTransport transport);
+    void displayReceivedBytes(const QByteArray &bytes);
     void onSessionState(ByteSession *session, const QString &state);
     void onReceiveSealed(ByteSession *session, bool incomplete);
     void advanceClose();
@@ -81,6 +92,8 @@ private:
     SessionProfile m_profile;
     QWidget *m_page = nullptr;
     TerminalWidget *m_terminal = nullptr;
+    QStackedWidget *m_terminalViews = nullptr;
+    QPlainTextEdit *m_serialRxHexOutput = nullptr;
     std::unique_ptr<SerialSession> m_serial;
     std::unique_ptr<RawTcpSession> m_tcp;
     std::unique_ptr<TelnetSession> m_telnet;
@@ -97,5 +110,7 @@ private:
     bool m_retired = false;
     bool m_incompleteRx = false;
     bool m_inputActive = false;
+    bool m_serialRxHexViewEnabled = false;
+    SerialRxHexDump m_serialRxHexDump;
     QSet<QObject *> m_pendingShutdowns;
 };

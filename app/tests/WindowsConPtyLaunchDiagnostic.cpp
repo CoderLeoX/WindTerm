@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 
 #include "../EnvironmentVariableNames.h"
+#include "WindowsFileIoEtwCapture.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -605,6 +606,7 @@ struct Scenario {
     bool minimalCmdEnvironment = false;
     QString environmentEntryToRemove;
     bool quoteExecutableToken = true;
+    bool captureFileIoEtw = false;
 };
 
 enum ControlStatusField : size_t {
@@ -824,6 +826,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     std::vector<std::thread> outputPumps;
     std::thread closeThread;
     QString sideChannelPath;
+    std::unique_ptr<WindowsFileIoEtwCapture> fileIoEtw;
+    bool fileIoEtwReported = false;
     bool failed = false;
     bool childHandleIdentityCheckPassed = false;
     bool parentStartupConfigCheckPassed = false;
@@ -844,7 +848,20 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             handle = INVALID_HANDLE_VALUE;
         }
     };
+    const auto reportFileIoEtw = [&] {
+        if (!fileIoEtw || fileIoEtwReported)
+            return;
+        fileIoEtw->finish();
+        try {
+            for (const QString &line : fileIoEtw->report())
+                events->add(line);
+        } catch (...) {
+            events->add(QStringLiteral("file-io-etw: evidence=invalid reason=report-allocation-failed"));
+        }
+        fileIoEtwReported = true;
+    };
     auto printResult = [&] {
+        reportFileIoEtw();
         for (std::thread &pump : outputPumps) {
             if (!pump.joinable())
                 continue;
@@ -1340,6 +1357,18 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         .arg(inheritHandles ? 1 : 0)
         .arg(startup.StartupInfo.dwFlags)
         .arg(stdHandlesNull ? 1 : 0));
+    if (scenario.captureFileIoEtw) {
+        try {
+            fileIoEtw = std::make_unique<WindowsFileIoEtwCapture>();
+            const bool traceStarted = fileIoEtw->start();
+            events->add(QStringLiteral("file-io-etw:start-result=%1; capture is diagnostic-only")
+                .arg(traceStarted ? QStringLiteral("ready") : QStringLiteral("unavailable-or-invalid")));
+        } catch (...) {
+            if (fileIoEtw)
+                fileIoEtw->finish();
+            events->add(QStringLiteral("file-io-etw: evidence=invalid reason=observer-start-exception"));
+        }
+    }
     const BOOL processCreated = CreateProcessW(executablePath.c_str(),
         mutableCommand.data(), nullptr, nullptr, inheritHandles, creationFlags,
         environmentPointer,
@@ -1355,6 +1384,8 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     }
     process = processInfo.hProcess;
     primaryThread = processInfo.hThread;
+    if (fileIoEtw)
+        fileIoEtw->setTargetProcessId(processInfo.dwProcessId);
     events->add(QStringLiteral("CreateProcessW:result=success pid=%1")
         .arg(processInfo.dwProcessId));
     closeHandle(inputRead);
@@ -1591,6 +1622,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         .arg(exitedBeforeClose ? QStringLiteral("exited") : QStringLiteral("alive"))
         .arg(observedExitCode)
         .arg(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - processRunStarted).count()));
+    reportFileIoEtw();
 
     if (scenario.stdioPipe) {
         closeHandle(inputWrite);
@@ -1804,6 +1836,12 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (!WindowsFileIoEtwCapture::privacyRedactionVectorForTests()) {
+        std::cerr << "FAIL: file-io-etw privacy redaction vector\n";
+        return 1;
+    }
+    std::cout << "file-io-etw-privacy-redaction-vector: PASS\n";
+
     const QString self = currentExecutablePath();
     const QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh.exe"));
     const QString cmd = QStandardPaths::findExecutable(QStringLiteral("cmd.exe"));
@@ -1876,7 +1914,9 @@ int main(int argc, char **argv)
     if (!cmd.isEmpty()) {
         Scenario cmdBaseline{QStringLiteral("cmd/conpty/product-quoted-keep-open/job"),
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
+        cmdBaseline.captureFileIoEtw = true;
         scenarios.push_back(cmdBaseline);
+        cmdBaseline.captureFileIoEtw = false;
 
         std::cout << "cmd-argv0-quote-preflight system-cmd-path="
                   << (systemCmdPathIsEligible ? 1 : 0)

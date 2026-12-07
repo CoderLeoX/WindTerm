@@ -173,8 +173,8 @@ unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
-For the integrated search candidate, Windows CMake registers 15 tests when the
-SDK ConPTY compile check is available. Thirteen `BUILD_TESTING` targets are
+For the current combined serial RX Hex and ETW candidate, Windows CMake registers 16 tests when the
+SDK ConPTY compile check is available. Fourteen `BUILD_TESTING` targets are
 cross-platform; two more are Windows ConPTY targets. The Windows workflow
 checks both the exact names and
 count before building, so keep that expected list in sync when adding a CTest
@@ -185,6 +185,7 @@ list. The current names are:
 - `serial-baud-options-vectors`
 - `serial-hex-payload-vectors`
 - `serial-text-payload-vectors`
+- `serial-rx-hex-dump-vectors`
 - `terminal-core-vectors`
 - `terminal-widget-scroll-vectors`
 - `terminal-widget-selection-vectors`
@@ -383,20 +384,82 @@ expected and parsed entries. The production `cmd.exe` still exited 1 about
 27 ms after creation, before input, so the environment-block serialization
 path is not the cause established by this evidence.
 
-The next candidate replaces the already-tested system-directory-CWD case with
-one argv[0] quoting comparison. It keeps the same system `cmd.exe` path (only
-when the resolved path matches the system `cmd.exe` and contains no spaces),
-`lpApplicationName`, `/K` argument (including its product-style quoting), cwd,
-environment, ConPTY, Job, startup flags, observation window, input canary, and
-survival/echo assertions. The only changed launch input is whether the
-command-line argv[0] executable token itself has surrounding quotes. This is
-not a production change. A different result would isolate argv[0] quoting as a
-candidate cause; identical early exits would rule out this specific
-distinction. The previously measured system-directory CWD comparison and the
-other prior routes are not repeated. The diagnostic scenario count and the
-240-second timeout remain unchanged (the existing maximum bounded-wait budget
-is 217.3 seconds). Linux builds do not compile this Windows-only diagnostic;
-the candidate still requires native Windows compilation and execution.
+Run #32 on Windows Server 2022/MSVC compiled successfully and passed 7/9 CTest.
+The quoted argv[0] `/K` baseline and its unquoted argv[0] comparison both
+exited 1 after about 28/27 ms before the canary. This rules out only that
+specific quoting distinction; the production cmd cause remains unknown.
+
+Run #34 on Windows Server 2022/MSVC built successfully, registered the
+expected 15 CTest targets, and passed 13/15. The new terminal-widget-find
+vectors passed natively. Only the ConPTY launch diagnostic and Local Shell
+integration failed. Product-style `/K`, the `=D:`-removed `/K` comparison, and
+unquoted argv[0] still exited 1 within about 16–32 ms without input. The two
+`/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%` environment cases printed the expected
+marker but still exited 1. Earlier ordinary-stdio-pipe and PowerShell controls
+also failed in their reported cases. This evidence does not isolate a root
+cause; the next diagnostic is the bounded ETW observation below, not another
+copy of an already-tested launch-variable matrix.
+
+The current candidate uses the system ETW FileIo provider around only the existing
+quoted `cmd.exe /K` baseline. It starts a uniquely named, real-time system
+logger session owned by this diagnostic; it never opens, modifies, or stops an
+existing session, writes no ETL, and does not install tools/drivers or accept
+licenses. If session creation, real-time consumption, property decoding, PID/
+IRP correlation, buffer-loss checks, owned-session cleanup fails, or
+`ProcessTrace` does not return `ERROR_SUCCESS`, the observer reports
+`evidence=invalid` and leaves the underlying cmd scenario's pass/fail result
+unchanged. ETW [FileIo_Create](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create)
+supplies the IRP and open path; [FileIo_OpEnd](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend)
+supplies the correlated NTSTATUS. The probe is limited to failed
+file-create/open operations in the target PID, a 2.5-second capture window,
+8,192 delivered events, 128 pending IRPs, and 16 reported failures. It requests
+64 KiB buffers with a minimum of 2 and maximum of 4, and sets
+`EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING` so the minimum is not multiplied by
+logical processor count. Immediately after `StartTraceW`, it queries and
+records the accepted buffer size, minimum, maximum, and allocated count; if the
+query fails or ETW adjusts those values outside the requested bounds, evidence
+is invalid. This verifies the queried logger buffer-pool configuration, not
+total Windows/ETW memory consumption; ETW may adjust session properties on
+some systems.
+Only fixed broad path classes are printed (`system-dir`, `windows-root`,
+`user-profile`, `temporary-directory`, or `unclassified`); no path component or
+leaf name is emitted. A Windows-only in-process privacy vector sends both a
+safe-looking and an unusual synthetic System32 filename through the same
+classifier and failure-line formatter, then asserts neither leaf appears in
+the formatted record. No arbitrary shell output, environment values, or raw
+ETL are stored. A failed create with a matched OpEnd can reveal whether cmd is
+opening a missing path; absent/lost/unmatched records are inconclusive.
+
+This candidate has not been compiled or executed on Windows. Linux builds do
+not compile this Windows-only source. Native Windows build/CTest and a review of
+the ETW API lifecycle remain required before dispatch; macOS validation is not
+relevant to this Windows-only diagnostic. The observer opens one uniquely
+named system-logger session and only stops the handle returned by its own
+`StartTraceW`; a name collision, access denial, or exhausted system-logger
+capacity is reported as invalid evidence without querying or stopping another
+session. The temporary session consumes a system-logger slot and adds a short
+system-wide FileIo observation window, so the operating system can refuse it.
+Windows 8/Server 2012 and later multiplex at most eight SystemTraceProvider
+logger sessions; this observer may consume one slot briefly and is unavailable
+if the OS cannot grant a slot or the required access
+([Microsoft session documentation](https://learn.microsoft.com/en-us/windows/win32/etw/configuring-and-starting-a-systemtraceprovider-session)).
+Its controller calls (`StartTraceW`, `ControlTraceW`, and `CloseTrace`) are
+synchronous Win32 APIs. The capture timer starts before `StartTraceW`; the
+deadline thread uses the remaining time to request stop at 2.5 seconds. The
+report fields are `capture-window-ms`, `stop-to-finish-ms`, and
+`start-to-finish-ms`; the latter two end when `finish()` returns. They do not
+include the `TraceState` destructor's fallback stop attempt, which may occur
+after the report and only emits a fixed numeric failure record if it fails.
+None of these timers can interrupt a stalled synchronous OS call. The
+240-second CTest timeout is the only process-level protection; it is not a
+function-level ETW deadline. `finish()` makes a fixed number of stop attempts
+and reports their status.
+If every `ControlTraceW` stop attempt fails, the named system-logger session
+may remain active and consume a slot until the runner VM is torn down. A
+stalled synchronous call can also hold this diagnostic until the outer 240
+second CTest timeout. These are explicit limitations, not successful cleanup
+or evidence; a non-`ERROR_SUCCESS` stop is always invalid evidence. Native
+Windows review must confirm the lifecycle before dispatch.
 
 ## Acceptance levels
 
