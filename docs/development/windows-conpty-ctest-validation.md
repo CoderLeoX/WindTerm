@@ -171,14 +171,59 @@ documents the pseudoconsole process-creation path. Run #24 showed no difference
 between the flag-on/null and flag-off/null ConPTY cases, so this remains an
 unconfirmed hypothesis rather than an established cause.
 
+## Workflow dispatch test selection
+
+The Windows workflow remains manual-only (`workflow_dispatch`) with
+`permissions: contents: read`. Its `test_suite` input is a GitHub `choice`,
+with `full` as the default and `terminal-mouse-reporting` and
+`application-state-autosave-v1` as the targeted alternatives. The selected
+choice is validated in PowerShell; callers cannot provide an arbitrary CTest
+name or regular expression.
+
+All choices run the same pinned dependency setup, CMake configure, the
+exact-name Windows CTest registration gate, and the complete native
+application/test-target build. The choice affects only the CTest invocation.
+The gate is checked against the frozen autosave CMake snapshot; the full-suite
+count is recorded from that configured CTest listing.
+
+- `full` runs all 21 registered Windows tests and is the default full
+  regression. The workflow records `NATIVE_BUILD_RESULT` separately from
+  `FULL_CTEST_RESULT` and preserves the CTest console and `LastTest.log` in the
+  run artifact.
+- `terminal-mouse-reporting` runs only the fixed, anchored selection
+  `^(terminal-core-vectors|terminal-widget-selection-vectors)$`. It records
+  `NATIVE_BUILD_RESULT` and `TARGETED_CTEST_RESULT` as separate step outcomes,
+  logs the two selected names, and explicitly reports
+  `FULL_REGRESSION_RESULT=NOT_RUN` plus both ConPTY tests as `NOT_RUN`. A pass
+  here proves the native build and these two vectors only; it is not a full
+  regression pass.
+- `application-state-autosave-v1` runs only the fixed, anchored selection
+  `^(workspace-state-store-vectors|workspace-state-policy-vectors)$`. It logs
+  the two selected names and reports `AUTOSAVE_CTEST_RESULT` separately from
+  `NATIVE_BUILD_RESULT`; the full regression and both ConPTY tests are
+  `NOT_RUN` for this choice.
+
+The historically failing `windows-conpty-launch-diagnostic` and
+`windows-local-shell-conpty-integration` are never waived. In `full` mode the
+workflow records each named test's result separately alongside the aggregate
+21-test `FULL_CTEST_RESULT`; a failure in either test remains a full-suite
+failure. Report the full-suite outcome, both ConPTY outcomes, and any other
+failed names as distinct facts. In targeted mode those ConPTY tests do not run
+and must be described as `NOT_RUN`, not as pass or failure. Existing
+Actions cache and run-artifact steps remain the only CI persistence actions;
+the workflow does not write repository contents, push, deploy, or reference
+secrets.
+
 ## Target and coverage
 
-For the current application, Windows CMake registers 21 tests when the
-SDK ConPTY compile check is available. This candidate adds
-`workspace-state-store-vectors` and `workspace-state-policy-vectors`. The
-Windows validation owner must update the workflow's exact-name/count gate
-before dispatching this candidate. The Linux-only serial/local-shell PTY tests
-are not part of the Windows list. The current names are:
+For the frozen autosave candidate based on `df61da4`, Windows CMake registers
+21 tests when the SDK ConPTY compile check is available. Nineteen targets are
+shared with Linux; the two remaining targets are Windows ConPTY tests. The
+workflow checks the exact Windows name list and count after configure and before
+building. CMake also has three conditional Linux/Unix integrations outside the
+Windows list: Linux serial PTY, non-Apple Unix sshd (when sshd and ssh-keygen
+are found), and Unix forkpty local shell. The engineer reports Linux CTest
+22/22 for this snapshot. The current Windows names are:
 
 - `session-catalog-vectors`
 - `serial-baud-options-vectors`
