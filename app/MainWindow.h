@@ -24,6 +24,7 @@ class QDialog;
 class QTabWidget;
 class QCloseEvent;
 class SessionCatalogDialog;
+class PasteDialog;
 
 class MainWindow final : public QMainWindow
 {
@@ -41,6 +42,7 @@ private:
     void connectOrDisconnect();
     void sendSerialHexPayload();
     void sendSerialTextPayload();
+    void openPasteDialog();
     void togglePayloadLog(bool enabled);
     void updateCounters();
     void updateConnectionSummary();
@@ -105,6 +107,7 @@ private:
     TerminalWidget *m_terminal = nullptr;
     QTabWidget *m_terminalTabs = nullptr;
     QPushButton *m_newSession = nullptr;
+    QPushButton *m_paste = nullptr;
     QPushButton *m_connect = nullptr;
     QPushButton *m_cancel = nullptr;
     QPushButton *m_sftpButton = nullptr;

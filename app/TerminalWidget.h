@@ -29,6 +29,7 @@ public:
     void clearScreen();
     bool setAutoScrollEnabled(bool enabled);
     void setInputActive(bool enabled) { m_inputActive = enabled; }
+    void sendPasteText(const QString &text);
     int cellColumns() const { return m_columns; }
     int cellRows() const { return m_rows; }
     int historyOffset() const { return m_model.historyOffset(); }
@@ -56,7 +57,6 @@ protected:
 private:
     void resizeModelToViewport();
     void sendKeyBytes(const QByteArray &bytes);
-    void sendPasteText(const QString &text);
     QColor resolveColor(const TerminalColor &color, bool foreground) const;
     void releasePausedFrame();
     void clearSelection();

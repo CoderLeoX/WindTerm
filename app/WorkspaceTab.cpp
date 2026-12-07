@@ -311,6 +311,20 @@ void WorkspaceTab::setInputActive(bool active)
         resizeTerminal(m_terminal->cellColumns(), m_terminal->cellRows());
 }
 
+bool WorkspaceTab::canAcceptUserInput() const
+{
+    return m_inputActive && !m_closeRequested && !m_retired && m_activeSession
+        && m_activeSession->isConnected();
+}
+
+bool WorkspaceTab::sendPasteText(const QString &text)
+{
+    if (!canAcceptUserInput())
+        return false;
+    m_terminal->sendPasteText(text);
+    return true;
+}
+
 void WorkspaceTab::onSessionState(ByteSession *session, const QString &state)
 {
     if (session == m_ssh.get() && (state == QStringLiteral("Disconnected")

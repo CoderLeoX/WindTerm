@@ -6,8 +6,11 @@
 #include "SessionCatalogDialog.h"
 #include "SftpBrowserDialog.h"
 #include "WorkspaceTab.h"
+#include "PasteDialog.h"
 
 #include <QCheckBox>
+#include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -297,8 +300,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_sftpButton->hide();
     m_newSession = new QPushButton(QStringLiteral("New session tab"), central);
     m_newSession->setEnabled(false);
+    m_paste = new QPushButton(QStringLiteral("Paste…"), central);
+    m_paste->setObjectName(QStringLiteral("pastePreviewButton"));
+    m_paste->setEnabled(false);
     connectionRow->addWidget(m_connect);
     connectionRow->addWidget(m_newSession);
+    connectionRow->addWidget(m_paste);
     connectionRow->addWidget(m_cancel);
     connectionRow->addWidget(m_sftpButton);
     layout->addLayout(connectionRow);
@@ -388,6 +395,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_terminalTabs, &QTabWidget::tabCloseRequested,
             this, &MainWindow::closeWorkspaceTab);
     connect(m_sftpButton, &QPushButton::clicked, this, &MainWindow::openSftpBrowser);
+    connect(m_paste, &QPushButton::clicked, this, &MainWindow::openPasteDialog);
     connect(m_profiles, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &MainWindow::onProfileSelectionChanged);
     connect(m_saveProfile, &QPushButton::clicked, this, &MainWindow::saveSelectedProfile);
@@ -592,6 +600,8 @@ void MainWindow::setCurrentWorkspaceTab(int index)
     const bool ssh = m_currentWorkspaceTab && m_currentWorkspaceTab->profile().transport == SessionTransport::Ssh;
     m_sftpButton->setVisible(ssh);
     m_sftpButton->setEnabled(ssh && m_currentWorkspaceTab->sshSession()->isConnected());
+    m_paste->setEnabled(m_currentWorkspaceTab && m_currentWorkspaceTab->canAcceptUserInput()
+                        && !m_workspaceCloseStarted);
     m_connect->setText(m_activeSession && m_activeSession->isConnected()
         ? QStringLiteral("Disconnect") : QStringLiteral("Connect"));
     m_connect->setEnabled(m_currentWorkspaceTab && !m_currentWorkspaceTab->isClosing());
@@ -609,6 +619,8 @@ void MainWindow::closeWorkspaceTab(int index)
     for (QDialog *prompt : prompts) prompt->close();
     m_sftpBindings.closeTab(tab);
     tab->requestClose();
+    if (tab == m_currentWorkspaceTab)
+        m_paste->setEnabled(false);
     statusBar()->showMessage(QStringLiteral("Closing %1; received bytes will be drained before the tab is retired.")
                                  .arg(tab->profile().name), 8000);
 }
@@ -641,6 +653,8 @@ void MainWindow::handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, c
     m_cancel->setEnabled(state == QStringLiteral("Opening") || state == QStringLiteral("Cancelling"));
     m_sftpButton->setEnabled(tab->profile().transport == SessionTransport::Ssh
                              && tab->sshSession()->isConnected());
+    m_paste->setEnabled(tab == m_currentWorkspaceTab && tab->canAcceptUserInput()
+                        && !m_workspaceCloseStarted);
     statusBar()->showMessage(QStringLiteral("%1 · %2").arg(tab->profile().name, state));
     if (state == QStringLiteral("Connected")) m_terminal->setFocus(Qt::OtherFocusReason);
     updateCounters(); updateConnectionSummary();
@@ -754,6 +768,7 @@ void MainWindow::beginAsyncClose()
     m_closeProgress->activateWindow();
     m_connect->setEnabled(false);
     m_newSession->setEnabled(false);
+    m_paste->setEnabled(false);
     m_cancel->setEnabled(false);
     m_transport->setEnabled(false);
     m_profiles->setEnabled(false);
@@ -1170,6 +1185,32 @@ void MainWindow::openSftpBrowser()
                                    active.privateKeyPath, knownHosts);
     };
     m_sftpBindings.openBrowser(m_currentWorkspaceTab, connectSftp);
+}
+
+void MainWindow::openPasteDialog()
+{
+    WorkspaceTab *const target = m_currentWorkspaceTab;
+    if (!target || !target->canAcceptUserInput() || m_workspaceCloseStarted)
+        return;
+
+    const QString targetId = target->id();
+    const QPointer<WorkspaceTab> targetGuard(target);
+    const QString clipboardSnapshot = QApplication::clipboard()->text();
+    PasteTargetGuard targetBinding(targetGuard, targetId,
+        [this](QObject *object, const QString &identity) {
+            auto *tab = qobject_cast<WorkspaceTab *>(object);
+            return tab && tab->id() == identity && m_currentWorkspaceTab == tab
+                && m_workspaceTabs.contains(tab) && tab->canAcceptUserInput();
+        });
+    auto *dialog = new PasteDialog(clipboardSnapshot, std::move(targetBinding),
+        [](QObject *object, const QString &text) {
+            if (auto *tab = qobject_cast<WorkspaceTab *>(object))
+                return tab->sendPasteText(text);
+            return false;
+        }, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(false);
+    dialog->show();
 }
 
 void MainWindow::connectOrDisconnect()

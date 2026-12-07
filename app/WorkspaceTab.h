@@ -46,6 +46,7 @@ public:
     QString state() const;
     bool isRetired() const { return m_retired; }
     bool isClosing() const { return m_closeRequested; }
+    bool canAcceptUserInput() const;
     int bufferedReceiveBytes() const;
     qint64 receivedBytesDropped() const;
 
@@ -56,6 +57,7 @@ public:
     QByteArray takeReceivedBytes(int maximum);
     void resizeTerminal(int columns, int rows);
     void setInputActive(bool active);
+    bool sendPasteText(const QString &text);
     void setSerialRxHexViewEnabled(bool enabled);
     bool serialRxHexViewEnabled() const { return m_serialRxHexViewEnabled; }
     void clearSerialRxHexView();

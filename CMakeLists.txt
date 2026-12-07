@@ -157,6 +157,8 @@ add_executable(serial-session
     app/SerialHexPayload.h
     app/SerialTextPayload.h
     app/SerialRxHexDump.h
+    app/PasteDialog.cpp
+    app/PasteDialog.h
     app/ByteSession.h
     app/GenerationSealNotifier.h
     app/LocalShellSession.cpp
@@ -228,6 +230,20 @@ install(TARGETS serial-session RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(paste-dialog-tests
+        app/tests/PasteDialogTests.cpp
+        app/PasteDialog.cpp app/PasteDialog.h
+        app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalModel.cpp app/TerminalModel.h
+        app/TerminalParser.cpp app/TerminalParser.h
+        app/Unicode13GeneralCategoryMark.h
+        app/Unicode13EastAsianWidth.h)
+    target_link_libraries(paste-dialog-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    configure_windows_application_target(paste-dialog-tests)
+    add_test(NAME paste-dialog-vectors COMMAND paste-dialog-tests)
+    set_tests_properties(paste-dialog-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(session-catalog-tests
         app/tests/SessionCatalogTests.cpp
         app/LegacySerialProfileMigration.cpp
