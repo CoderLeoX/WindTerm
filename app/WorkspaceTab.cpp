@@ -43,6 +43,11 @@ WorkspaceTab::WorkspaceTab(const SessionProfile &profile, QWidget *parentWidget,
         if (canAcceptUserInput())
             sendPasteText(text);
     });
+    connect(m_terminal, &TerminalWidget::rightClickPasteRequested, this,
+            [this](const QString &text) {
+        if (canAcceptUserInput())
+            sendPasteText(text);
+    });
 
     auto connectSession = [this](ByteSession *session) {
         if (!session)

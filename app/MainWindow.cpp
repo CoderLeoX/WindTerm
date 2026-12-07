@@ -8,6 +8,7 @@
 #include "WorkspaceTab.h"
 #include "PasteDialog.h"
 #include "TerminalMiddleClickPaste.h"
+#include "TerminalRightClickPaste.h"
 
 #include <QCheckBox>
 #include <QApplication>
@@ -389,6 +390,13 @@ MainWindow::MainWindow(QWidget *parent)
         m_middleClickPasteEnabled = TerminalMiddleClickPaste::loadEnabled(settings);
     }
     m_middleClickPaste->setChecked(m_middleClickPasteEnabled);
+    m_rightClickPaste = new QCheckBox(QStringLiteral("Right-click paste"), central);
+    m_rightClickPaste->setObjectName(QStringLiteral("rightClickPasteToggle"));
+    {
+        QSettings settings;
+        m_rightClickPasteEnabled = TerminalRightClickPaste::loadEnabled(settings);
+    }
+    m_rightClickPaste->setChecked(m_rightClickPasteEnabled);
     auto *colorSchemeLabel = new QLabel(QStringLiteral("Terminal colors"), central);
     m_terminalColorScheme = new QComboBox(central);
     m_terminalColorScheme->setObjectName(QStringLiteral("terminalColorScheme"));
@@ -404,6 +412,7 @@ MainWindow::MainWindow(QWidget *parent)
     viewRow->addWidget(m_clear);
     viewRow->addWidget(m_autoScroll);
     viewRow->addWidget(m_middleClickPaste);
+    viewRow->addWidget(m_rightClickPaste);
     viewRow->addWidget(colorSchemeLabel);
     viewRow->addWidget(m_terminalColorScheme);
     viewRow->addWidget(m_serialRxHexView);
@@ -607,6 +616,19 @@ MainWindow::MainWindow(QWidget *parent)
         for (WorkspaceTab *tab : m_workspaceTabs)
             tab->terminal()->setMiddleClickPasteEnabled(enabled);
     });
+    connect(m_rightClickPaste, &QCheckBox::toggled, this, [this](bool enabled) {
+        QSettings settings;
+        if (!TerminalRightClickPaste::saveEnabled(settings, enabled)) {
+            const QSignalBlocker blocker(m_rightClickPaste);
+            m_rightClickPaste->setChecked(m_rightClickPasteEnabled);
+            statusBar()->showMessage(QStringLiteral(
+                "Could not save the right-click paste preference; the previous setting remains active."), 8000);
+            return;
+        }
+        m_rightClickPasteEnabled = enabled;
+        for (WorkspaceTab *tab : m_workspaceTabs)
+            tab->terminal()->setRightClickPasteEnabled(enabled);
+    });
     connect(m_terminalColorScheme, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int index) {
         if (index < 0)
@@ -686,6 +708,7 @@ WorkspaceTab *MainWindow::createWorkspaceTab(const SessionProfile &profile)
     auto *tab = new WorkspaceTab(profile, m_terminalTabs, m_pausedFrameBudget, this);
     m_terminalColorSchemes.registerTerminal(tab->terminal());
     tab->terminal()->setMiddleClickPasteEnabled(m_middleClickPasteEnabled);
+    tab->terminal()->setRightClickPasteEnabled(m_rightClickPasteEnabled);
     if (!m_restoreCreatingTab)
         noteWorkspaceStateUserChange();
     m_sftpBindings.bindTab(tab);

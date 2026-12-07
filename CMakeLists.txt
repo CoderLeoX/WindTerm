@@ -222,6 +222,7 @@ add_executable(serial-session
     app/TerminalColorScheme.cpp
     app/TerminalColorScheme.h
     app/TerminalMiddleClickPaste.h
+    app/TerminalRightClickPaste.h
     app/TerminalColorSchemeController.cpp
     app/TerminalColorSchemeController.h
     app/SessionTabColor.h
@@ -403,6 +404,19 @@ if(BUILD_TESTING)
     target_link_libraries(terminal-middle-click-paste-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
     add_test(NAME terminal-middle-click-paste-vectors COMMAND terminal-middle-click-paste-tests)
     set_tests_properties(terminal-middle-click-paste-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(terminal-right-click-paste-tests
+        app/tests/TerminalRightClickPasteTests.cpp
+        app/TerminalRightClickPaste.h
+        app/TerminalMiddleClickPaste.h
+        app/TerminalWidget.cpp app/TerminalWidget.h
+        app/TerminalColorScheme.cpp app/TerminalColorScheme.h
+        app/TerminalModel.cpp app/TerminalModel.h
+        app/TerminalParser.cpp app/TerminalParser.h)
+    target_link_libraries(terminal-right-click-paste-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    add_test(NAME terminal-right-click-paste-vectors COMMAND terminal-right-click-paste-tests)
+    set_tests_properties(terminal-right-click-paste-vectors PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(sftp-transfer-api-tests
