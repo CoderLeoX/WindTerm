@@ -224,6 +224,7 @@ add_executable(serial-session
     app/TerminalMiddleClickPaste.h
     app/TerminalColorSchemeController.cpp
     app/TerminalColorSchemeController.h
+    app/SessionTabColor.h
     app/Unicode13GeneralCategoryMark.h
     app/Unicode13EastAsianWidth.h
 )
@@ -382,6 +383,14 @@ if(BUILD_TESTING)
     target_link_libraries(terminal-color-scheme-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
     add_test(NAME terminal-color-scheme-vectors COMMAND terminal-color-scheme-tests)
     set_tests_properties(terminal-color-scheme-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(session-tab-color-tests app/tests/SessionTabColorTests.cpp
+        app/SessionTabColor.h)
+    target_link_libraries(session-tab-color-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    configure_windows_application_target(session-tab-color-tests)
+    add_test(NAME session-tab-color-vectors COMMAND session-tab-color-tests)
+    set_tests_properties(session-tab-color-vectors PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(terminal-middle-click-paste-tests

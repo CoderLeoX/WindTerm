@@ -486,11 +486,39 @@ MainWindow::MainWindow(QWidget *parent)
             this, [this](const QPoint &position) {
         if (!m_terminalTabs || !m_closeRightTabsController)
             return;
+        const int colorTargetIndex = m_terminalTabs->tabBar()->tabAt(position);
+        QString colorTargetId;
+        bool colorTargetWritable = false;
+        if (colorTargetIndex >= 0 && colorTargetIndex < m_workspaceTabs.size()) {
+            WorkspaceTab *colorTarget = m_workspaceTabs.at(colorTargetIndex);
+            colorTargetId = colorTarget->id();
+            colorTargetWritable = !colorTarget->isClosing() && !colorTarget->isRetired()
+                && !m_closeRequested && !m_workspaceCloseStarted;
+        }
         const int anchorIndex = m_terminalTabs->currentIndex();
         if (anchorIndex < 0 || anchorIndex >= m_workspaceTabs.size())
             return;
         const QString anchorId = m_workspaceTabs.at(anchorIndex)->id();
         QMenu menu(m_terminalTabs->tabBar());
+        if (!colorTargetId.isEmpty()) {
+            QMenu *colorMenu = menu.addMenu(QStringLiteral("Tab Color"));
+            for (const SessionTabColorPreset &preset : SessionTabColor::presets()) {
+                QAction *setColor = colorMenu->addAction(preset.label);
+                setColor->setEnabled(colorTargetWritable);
+                connect(setColor, &QAction::triggered, &menu,
+                        [this, colorTargetId, colorId = preset.id] {
+                    setWorkspaceTabColor(colorTargetId, colorId);
+                });
+            }
+            colorMenu->addSeparator();
+            QAction *resetColor = colorMenu->addAction(QStringLiteral("Reset Tab Color"));
+            resetColor->setEnabled(colorTargetWritable
+                                   && !m_sessionTabColors.colorId(colorTargetId).isEmpty());
+            connect(resetColor, &QAction::triggered, &menu, [this, colorTargetId] {
+                resetWorkspaceTabColor(colorTargetId);
+            });
+            menu.addSeparator();
+        }
         QAction *closeRight = menu.addAction(QStringLiteral("Close Tabs to the Right"));
         bool hasOpenTarget = false;
         for (int i = anchorIndex + 1; i < m_workspaceTabs.size(); ++i) {
@@ -853,6 +881,47 @@ bool MainWindow::closeWorkspaceTabById(const QString &tabId)
     return false;
 }
 
+bool MainWindow::setWorkspaceTabColor(const QString &tabId, const QString &colorId)
+{
+    for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
+        if (tab->id() != tabId || tab->isClosing() || tab->isRetired()
+            || m_closeRequested || m_workspaceCloseStarted)
+            continue;
+        if (!m_sessionTabColors.setColor(tabId, colorId))
+            return false;
+        applyWorkspaceTabColor(tabId);
+        const SessionTabColorPreset *preset = SessionTabColor::preset(colorId);
+        statusBar()->showMessage(QStringLiteral("Tab color set to %1 for this open session.")
+                                     .arg(preset->label), 5000);
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::resetWorkspaceTabColor(const QString &tabId)
+{
+    for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
+        if (tab->id() != tabId || tab->isClosing() || tab->isRetired()
+            || m_closeRequested || m_workspaceCloseStarted)
+            continue;
+        m_sessionTabColors.reset(tabId);
+        applyWorkspaceTabColor(tabId);
+        statusBar()->showMessage(QStringLiteral("Tab color reset for this open session."), 5000);
+        return true;
+    }
+    return false;
+}
+
+void MainWindow::applyWorkspaceTabColor(const QString &tabId)
+{
+    for (int index = 0; index < m_workspaceTabs.size(); ++index) {
+        if (m_workspaceTabs.at(index)->id() == tabId) {
+            m_sessionTabColors.applyToTabBar(m_terminalTabs->tabBar(), index, tabId);
+            return;
+        }
+    }
+}
+
 QVector<WorkspaceTabCloseEntry> MainWindow::workspaceCloseEntries() const
 {
     QVector<WorkspaceTabCloseEntry> entries;
@@ -867,6 +936,8 @@ void MainWindow::handleWorkspaceRetired(WorkspaceTab *tab)
     const int index = m_workspaceTabs.indexOf(tab);
     if (index < 0) return;
     QWidget *page = m_terminalTabs->widget(index);
+    m_sessionTabColors.removeTab(tab->id());
+    m_sessionTabColors.applyToTabBar(m_terminalTabs->tabBar(), index, tab->id());
     m_terminalTabs->removeTab(index);
     m_workspaceTabs.removeAt(index);
     if (m_closeRightTabsController)

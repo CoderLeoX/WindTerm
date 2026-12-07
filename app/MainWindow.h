@@ -11,6 +11,7 @@
 #include "WorkspaceStateStore.h"
 #include "WorkspaceTabCloseController.h"
 #include "TerminalColorSchemeController.h"
+#include "SessionTabColor.h"
 
 #include <QMap>
 #include <QMainWindow>
@@ -82,6 +83,9 @@ private:
     void setCurrentWorkspaceTab(int index);
     void closeWorkspaceTab(int index);
     bool closeWorkspaceTabById(const QString &tabId);
+    bool setWorkspaceTabColor(const QString &tabId, const QString &colorId);
+    bool resetWorkspaceTabColor(const QString &tabId);
+    void applyWorkspaceTabColor(const QString &tabId);
     QVector<WorkspaceTabCloseEntry> workspaceCloseEntries() const;
     void drainWorkspaceTabs();
     void handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, const QString &state);
@@ -147,6 +151,7 @@ private:
     SessionCatalogStore m_catalog;
     WorkspaceStateStore m_workspaceStateStore;
     TerminalColorSchemeController m_terminalColorSchemes;
+    SessionTabColorController m_sessionTabColors;
     QVector<SessionProfile> m_restoreProfiles;
     QString m_restoreSelectedTabId;
     int m_restoreNextIndex = 0;
