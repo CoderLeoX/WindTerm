@@ -32,6 +32,8 @@ public:
     int cellColumns() const { return m_columns; }
     int cellRows() const { return m_rows; }
     int historyOffset() const { return m_model.historyOffset(); }
+    bool findText(const QString &query, bool backwards = false);
+    bool findNext(bool backwards = false);
     const TerminalParser::Counters &parserCounters() const { return m_parser.counters(); }
     quint64 discardedCombiningMarks() const { return m_model.discardedCombiningMarks(); }
 
@@ -81,4 +83,7 @@ private:
     QPoint m_selectionPressPosition;
     bool m_selecting = false;
     bool m_hasSelection = false;
+    QString m_findQuery;
+    int m_findRow = -1;
+    int m_findColumn = -1;
 };

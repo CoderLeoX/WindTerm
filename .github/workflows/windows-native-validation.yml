@@ -573,21 +573,22 @@ jobs:
             "WINDOWS_CTEST_NAMES=$($registeredTestNames -join ',')"
             "WINDOWS_CONPTY_DIAGNOSTIC_CTEST_TIMEOUT_SECONDS=240"
             "WINDOWS_LOCAL_SHELL_CONPTY_CTEST_TIMEOUT_SECONDS=120"
-            # BUILD_TESTING adds the cross-platform serial payload, baud,
-            # scroll, and selection vectors on Windows too. Unix PTY tests are
-            # excluded; the two ConPTY targets are included when SDK check passes.
+            # BUILD_TESTING adds the cross-platform baud, serial payload, and
+            # terminal widget vectors on Windows too. Unix PTY tests are
+            # excluded; the two ConPTY targets require the SDK check to pass.
             $expectedWindowsTests = @(
               'session-catalog-vectors', 'serial-baud-options-vectors',
               'serial-hex-payload-vectors', 'serial-text-payload-vectors',
               'terminal-core-vectors',
               'terminal-widget-scroll-vectors', 'terminal-widget-selection-vectors',
+              'terminal-widget-find-vectors',
               'sftp-transfer-api-vectors', 'native-handle-transfer-vectors',
               'session-lifecycle-vectors', 'session-workspace-policy-vectors',
               'session-workspace-sftp-integration', 'windows-conpty-launch-diagnostic',
               'windows-local-shell-conpty-integration')
             if ($registeredTestNames.Count -ne $expectedWindowsTests.Count -or
                 (Compare-Object $expectedWindowsTests $registeredTestNames)) {
-              throw 'Windows CTest registration differs from the 14 expected platform-supported targets, including cross-platform vectors and ConPTY diagnostics/integration.'
+              throw 'Windows CTest registration differs from the 15 expected platform-supported targets, including cross-platform vectors and ConPTY diagnostics/integration.'
             }
 
             $stage = 'Dependency verification and application configure complete'

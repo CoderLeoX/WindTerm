@@ -54,6 +54,10 @@ public:
     int historyOffset() const { return m_alternate ? 0 : m_historyOffset; }
     void scrollHistory(int lines);
     TerminalCell displayCell(int column, int row) const;
+    int searchableRows() const { return (m_alternate ? 0 : m_history.size()) + m_rows; }
+    int searchableStoredColumns(int absoluteRow) const;
+    TerminalCell searchableCell(int column, int absoluteRow) const;
+    int revealSearchRow(int absoluteRow);
     const TerminalRendition &rendition() const { return m_rendition; }
 
     void resize(int columns, int rows);

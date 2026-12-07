@@ -6,12 +6,15 @@
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QInputMethodEvent>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
 #include <QResizeEvent>
+#include <QToolTip>
 #include <QWheelEvent>
 #include <QtMath>
 #include <algorithm>
@@ -24,7 +27,7 @@ TerminalWidget::TerminalWidget(std::shared_ptr<SessionWorkspacePolicy::PausedFra
     }), m_frameBudget(std::move(frameBudget))
 {
     setFocusPolicy(Qt::StrongFocus);
-    setToolTip(tr("Drag to select text; press Ctrl+Shift+C to copy."));
+    setToolTip(tr("Drag to select; Ctrl+Shift+C copies. Ctrl+Shift+F finds; Ctrl+Shift+G/H finds next/previous."));
     setAttribute(Qt::WA_InputMethodEnabled, true);
     setAutoFillBackground(true);
     setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -70,6 +73,7 @@ void TerminalWidget::finishInput()
 void TerminalWidget::resetSession()
 {
     clearSelection();
+    m_findQuery.clear();
     m_model.reset();
     m_wheelAngleRemainder = 0;
     m_wheelPixelRemainder = 0;
@@ -250,6 +254,83 @@ void TerminalWidget::clearSelection()
     m_selectionEnd = -1;
     m_selecting = false;
     m_hasSelection = false;
+    m_findRow = -1;
+    m_findColumn = -1;
+}
+
+bool TerminalWidget::findText(const QString &query, bool backwards)
+{
+    clearSelection();
+    m_findQuery = query;
+    if (query.trimmed().isEmpty() || query.size() > 256 || query.contains(QLatin1Char('\n'))
+        || query.contains(QLatin1Char('\r'))) {
+        m_findQuery.clear();
+        update();
+        return false;
+    }
+    return findNext(backwards);
+}
+
+bool TerminalWidget::findNext(bool backwards)
+{
+    if (!m_autoScroll || m_findQuery.isEmpty()) return false;
+    struct Match { int row = -1; int first = -1; int last = -1; };
+    Match nearest, wrapped;
+    const auto earlier = [](const Match &a, const Match &b) {
+        return a.row < b.row || (a.row == b.row && a.first < b.first);
+    };
+    const Match current{m_findRow, m_findColumn, m_findColumn};
+    for (int row = 0; row < m_model.searchableRows(); ++row) {
+        QString text;
+        QVector<int> columns;
+        const int storedColumns = m_model.searchableStoredColumns(row);
+        int searchableColumns = storedColumns;
+        // A non-whitespace query can start only within stored cells. A suffix
+        // of query-length minus one covers any match in virtual padding.
+        if (m_findQuery.endsWith(QLatin1Char(' ')))
+            searchableColumns = qMin(m_columns, searchableColumns + m_findQuery.size() - 1);
+        for (int col = 0; col < storedColumns; ++col) {
+            const TerminalCell cell = m_model.searchableCell(col, row);
+            if (cell.width == 0) continue;
+            const QString value = cell.text.isEmpty() ? QStringLiteral(" ") : cell.text;
+            text += value;
+            for (int i = 0; i < value.size(); ++i) columns.append(col);
+        }
+        const int padding = searchableColumns - storedColumns;
+        if (padding > 0) {
+            text.append(QString(padding, QLatin1Char(' ')));
+            columns.reserve(columns.size() + padding);
+            for (int col = storedColumns; col < searchableColumns; ++col)
+                columns.append(col);
+        }
+        int position = 0;
+        while ((position = text.indexOf(m_findQuery, position, Qt::CaseInsensitive)) >= 0) {
+            Match candidate{row, columns.at(position), columns.at(position + m_findQuery.size() - 1)};
+            // With no current match all candidates are eligible; choosing
+            // the maximum for backwards starts from the newest match.
+            const bool after = m_findRow < 0 ? true
+                : (backwards ? earlier(candidate, current) : earlier(current, candidate));
+            Match &target = after ? nearest : wrapped;
+            if (target.row < 0 || (backwards ? earlier(target, candidate) : earlier(candidate, target)))
+                target = candidate;
+            ++position;
+        }
+    }
+    const Match match = nearest.row >= 0 ? nearest : wrapped;
+    if (match.row < 0) {
+        clearSelection();
+        update();
+        return false;
+    }
+    const int visibleRow = m_model.revealSearchRow(match.row);
+    clearSelection();
+    m_selectionAnchor = visibleRow * m_columns + match.first;
+    m_selectionEnd = visibleRow * m_columns + match.last;
+    m_hasSelection = true;
+    m_findRow = match.row;
+    m_findColumn = match.first;
+    update();
+    return true;
 }
 
 int TerminalWidget::cellAtPosition(const QPoint &position) const
@@ -400,6 +481,28 @@ void TerminalWidget::sendPasteText(const QString &text)
 void TerminalWidget::keyPressEvent(QKeyEvent *event)
 {
     const Qt::KeyboardModifiers modifiers = event->modifiers();
+    if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier)
+        && (event->key() == Qt::Key_F || event->key() == Qt::Key_G || event->key() == Qt::Key_H)) {
+        bool found = false;
+        if (event->key() == Qt::Key_F) {
+            if (!m_autoScroll) {
+                QToolTip::showText(mapToGlobal(rect().center()), tr("Resume display before searching."), this);
+                event->accept();
+                return;
+            }
+            bool accepted = false;
+            const QString query = QInputDialog::getText(this, tr("Find in terminal"), tr("Text (up to 256 UTF-16 code units):"),
+                                                       QLineEdit::Normal, m_findQuery, &accepted);
+            if (!accepted) { event->accept(); return; }
+            found = findText(query);
+        } else {
+            found = findNext(event->key() == Qt::Key_H);
+        }
+        if (!found)
+            QToolTip::showText(mapToGlobal(rect().center()), tr("No match or invalid search text."), this);
+        event->accept();
+        return;
+    }
     if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && event->key() == Qt::Key_C) {
         if (m_hasSelection)
             QApplication::clipboard()->setText(selectedText());

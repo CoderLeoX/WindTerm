@@ -99,6 +99,38 @@ TerminalCell TerminalModel::displayCell(int column, int row) const
     return screen().cells.at(index(column, screenRow));
 }
 
+TerminalCell TerminalModel::searchableCell(int column, int absoluteRow) const
+{
+    if (column < 0 || column >= m_columns || absoluteRow < 0 || absoluteRow >= searchableRows())
+        return TerminalCell{};
+    const int historySize = m_alternate ? 0 : m_history.size();
+    if (absoluteRow < historySize) {
+        const auto &line = m_history.at(absoluteRow);
+        if (column >= line.size()) return TerminalCell{};
+        const TerminalCell cell = line.at(column);
+        if (cell.width == 2 && column + 1 >= m_columns) return TerminalCell{};
+        return cell;
+    }
+    return screen().cells.at(index(column, absoluteRow - historySize));
+}
+
+int TerminalModel::searchableStoredColumns(int absoluteRow) const
+{
+    if (absoluteRow < 0 || absoluteRow >= searchableRows()) return 0;
+    if (!m_alternate && absoluteRow < m_history.size())
+        return qMin(m_columns, m_history.at(absoluteRow).size());
+    return m_columns;
+}
+
+int TerminalModel::revealSearchRow(int absoluteRow)
+{
+    if (absoluteRow < 0 || absoluteRow >= searchableRows()) return -1;
+    const int historySize = m_alternate ? 0 : m_history.size();
+    if (!m_alternate)
+        m_historyOffset = qMax(0, historySize - absoluteRow);
+    return absoluteRow - (historySize - historyOffset());
+}
+
 void TerminalModel::rememberMainRow(int row)
 {
     constexpr int MaxHistoryRows = 10000;

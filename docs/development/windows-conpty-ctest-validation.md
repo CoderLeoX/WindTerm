@@ -173,9 +173,10 @@ unconfirmed hypothesis rather than an established cause.
 
 ## Target and coverage
 
-Windows CMake registers 14 tests when the SDK ConPTY compile check is
-available. Twelve `BUILD_TESTING` targets are cross-platform; two more are
-Windows ConPTY targets. The Windows workflow checks both the exact names and
+For the integrated search candidate, Windows CMake registers 15 tests when the
+SDK ConPTY compile check is available. Thirteen `BUILD_TESTING` targets are
+cross-platform; two more are Windows ConPTY targets. The Windows workflow
+checks both the exact names and
 count before building, so keep that expected list in sync when adding a CTest
 target. The Linux-only serial/local-shell PTY tests are not part of the Windows
 list. The current names are:
@@ -187,6 +188,7 @@ list. The current names are:
 - `terminal-core-vectors`
 - `terminal-widget-scroll-vectors`
 - `terminal-widget-selection-vectors`
+- `terminal-widget-find-vectors`
 - `sftp-transfer-api-vectors`
 - `native-handle-transfer-vectors`
 - `session-lifecycle-vectors`
