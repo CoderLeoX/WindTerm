@@ -9,6 +9,7 @@
 #include "SessionTreeOpenController.h"
 #include "WorkspaceStatePolicy.h"
 #include "WorkspaceStateStore.h"
+#include "WorkspaceTabCloseController.h"
 
 #include <QMap>
 #include <QMainWindow>
@@ -79,6 +80,8 @@ private:
     WorkspaceTab *createWorkspaceTab(const SessionProfile &profile);
     void setCurrentWorkspaceTab(int index);
     void closeWorkspaceTab(int index);
+    bool closeWorkspaceTabById(const QString &tabId);
+    QVector<WorkspaceTabCloseEntry> workspaceCloseEntries() const;
     void drainWorkspaceTabs();
     void handleWorkspaceState(WorkspaceTab *tab, ByteSession *session, const QString &state);
     void handleWorkspaceRetired(WorkspaceTab *tab);
@@ -121,6 +124,7 @@ private:
     QCheckBox *m_serialRxHexView = nullptr;
     TerminalWidget *m_terminal = nullptr;
     QTabWidget *m_terminalTabs = nullptr;
+    WorkspaceTabCloseController *m_closeRightTabsController = nullptr;
     SessionTreeWidget *m_sessionTree = nullptr;
     SessionTreeOpenController *m_sessionTreeOpenController = nullptr;
     QPushButton *m_paste = nullptr;

@@ -141,6 +141,8 @@ add_executable(serial-session
     app/MainWindow.h
     app/WorkspaceTab.cpp
     app/WorkspaceTab.h
+    app/WorkspaceTabCloseController.cpp
+    app/WorkspaceTabCloseController.h
     app/SessionWorkspacePolicy.h
     app/WorkspaceStateStore.cpp
     app/WorkspaceStateStore.h
@@ -443,6 +445,18 @@ if(BUILD_TESTING)
     target_link_libraries(workspace-state-policy-tests PRIVATE Qt5::Core)
     configure_windows_application_target(workspace-state-policy-tests)
     add_test(NAME workspace-state-policy-vectors COMMAND workspace-state-policy-tests)
+
+    add_executable(workspace-close-right-tests
+        app/tests/WorkspaceCloseRightTests.cpp
+        app/WorkspaceTabCloseController.cpp app/WorkspaceTabCloseController.h
+        app/WorkspaceStatePolicy.cpp app/WorkspaceStatePolicy.h
+        app/WorkspaceStateStore.cpp app/WorkspaceStateStore.h
+        app/SessionProfile.h)
+    target_link_libraries(workspace-close-right-tests PRIVATE Qt5::Core Qt5::Gui Qt5::Widgets)
+    configure_windows_application_target(workspace-close-right-tests)
+    add_test(NAME workspace-close-right-vectors COMMAND workspace-close-right-tests)
+    set_tests_properties(workspace-close-right-vectors PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(ssh-local-forward-policy-tests app/tests/SshLocalForwardPolicyTests.cpp)
     target_link_libraries(ssh-local-forward-policy-tests PRIVATE Qt5::Core)

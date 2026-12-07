@@ -29,6 +29,23 @@ WorkspaceState WorkspaceStatePolicy::capture(const QStringList &orderedOpenProfi
     return state;
 }
 
+WorkspaceState WorkspaceStatePolicy::captureLiveTabs(
+    const QVector<TabSnapshotRef> &tabs, const QString &selectedInstanceId, QString *error)
+{
+    QStringList profileIds;
+    int selectedIndex = -1;
+    for (const TabSnapshotRef &tab : tabs) {
+        if (tab.closing || tab.retired)
+            continue;
+        if (tab.instanceId == selectedInstanceId)
+            selectedIndex = profileIds.size();
+        profileIds.append(tab.profileId);
+    }
+    if (selectedIndex < 0 && !profileIds.isEmpty())
+        selectedIndex = 0;
+    return capture(profileIds, selectedIndex, error);
+}
+
 WorkspaceStatePolicy::RestorePlan WorkspaceStatePolicy::resolve(
     const WorkspaceState &state, const QVector<SessionProfile> &catalogProfiles)
 {

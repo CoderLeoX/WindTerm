@@ -9,6 +9,14 @@
 class WorkspaceStatePolicy final
 {
 public:
+    struct TabSnapshotRef
+    {
+        QString instanceId;
+        QString profileId;
+        bool closing = false;
+        bool retired = false;
+    };
+
     enum class RestoreDisposition
     {
         Skipped,
@@ -25,6 +33,9 @@ public:
 
     static WorkspaceState capture(const QStringList &orderedOpenProfileIds,
                                   int selectedIndex, QString *error);
+    static WorkspaceState captureLiveTabs(const QVector<TabSnapshotRef> &tabs,
+                                          const QString &selectedInstanceId,
+                                          QString *error);
     static RestorePlan resolve(const WorkspaceState &state,
                                const QVector<SessionProfile> &catalogProfiles);
     static bool shouldRestoreLastSessions(const QString &startupSessionsPreference);

@@ -25,6 +25,7 @@ on:
           - full
           - terminal-mouse-reporting
           - application-state-autosave-v1
+          - close-right-tabs-v1
         default: full
         required: true
 
@@ -600,7 +601,8 @@ jobs:
               'ssh-local-forward-policy-vectors',
               'session-workspace-sftp-integration', 'windows-conpty-launch-diagnostic',
               'windows-local-shell-conpty-integration',
-              'workspace-state-store-vectors', 'workspace-state-policy-vectors')
+              'workspace-state-store-vectors', 'workspace-state-policy-vectors',
+              'workspace-close-right-vectors')
             if ($registeredTestNames.Count -ne $expectedWindowsTests.Count -or
                 (Compare-Object $expectedWindowsTests $registeredTestNames)) {
               throw 'Windows CTest registration differs from the exact expected Windows target list.'
@@ -613,9 +615,14 @@ jobs:
             if (@($targetedAutosaveTests | Where-Object { $_ -notin $registeredTestNames }).Count -ne 0) {
               throw 'The fixed application-state-autosave-v1 suite is not present in the registered Windows CTest list.'
             }
+            $targetedCloseRightTests = @('workspace-close-right-vectors')
+            if (@($targetedCloseRightTests | Where-Object { $_ -notin $registeredTestNames }).Count -ne 0) {
+              throw 'The fixed close-right-tabs-v1 suite is not present in the registered Windows CTest list.'
+            }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
             "TARGETED_CTEST_FIXED_NAMES=$($targetedMouseTests -join ',')"
             "AUTOSAVE_CTEST_FIXED_NAMES=$($targetedAutosaveTests -join ',')"
+            "CLOSE_RIGHT_TABS_CTEST_FIXED_NAMES=$($targetedCloseRightTests -join ',')"
 
             $stage = 'Dependency verification and application configure complete'
             'DEPENDENCIES_AND_APP_CONFIGURE=PASS'
@@ -644,7 +651,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'Application build'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             "TEST_SUITE=$env:TEST_SUITE"
@@ -674,7 +681,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'CTest'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             $buildSpec = ConvertFrom-Json -InputObject $env:DEPENDENCY_BUILD_SPEC_JSON -AsHashtable
@@ -688,6 +695,10 @@ jobs:
               $selectedTests = @('workspace-state-store-vectors', 'workspace-state-policy-vectors')
               $selectedTestRegex = '^(workspace-state-store-vectors|workspace-state-policy-vectors)$'
               $selectionLabel = 'application-state-autosave-v1'
+            } elseif ($env:TEST_SUITE -eq 'close-right-tabs-v1') {
+              $selectedTests = @('workspace-close-right-vectors')
+              $selectedTestRegex = '^workspace-close-right-vectors$'
+              $selectionLabel = 'close-right-tabs-v1'
             }
             if ($env:TEST_SUITE -ne 'full') {
               'CTEST_MODE=targeted'
@@ -762,12 +773,15 @@ jobs:
               'TARGETED_CTEST_RESULT=PASS'
             } elseif ($env:TEST_SUITE -eq 'application-state-autosave-v1') {
               'AUTOSAVE_CTEST_RESULT=PASS'
+            } elseif ($env:TEST_SUITE -eq 'close-right-tabs-v1') {
+              'CLOSE_RIGHT_TABS_CTEST_RESULT=PASS'
             } else {
               'FULL_CTEST_RESULT=PASS'
             }
           } catch {
             if ($env:TEST_SUITE -eq 'terminal-mouse-reporting') { 'TARGETED_CTEST_RESULT=FAIL' }
             elseif ($env:TEST_SUITE -eq 'application-state-autosave-v1') { 'AUTOSAVE_CTEST_RESULT=FAIL' }
+            elseif ($env:TEST_SUITE -eq 'close-right-tabs-v1') { 'CLOSE_RIGHT_TABS_CTEST_RESULT=FAIL' }
             else { 'FULL_CTEST_RESULT=FAIL' }
             "ACTUAL_FAILURE_STAGE=$stage suite=$env:TEST_SUITE"
             "FAILURE=$($_.Exception.Message)"

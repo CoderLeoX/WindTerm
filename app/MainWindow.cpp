@@ -35,6 +35,8 @@
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QTabWidget>
+#include <QTabBar>
+#include <QMenu>
 #include <QStandardPaths>
 #include <QDir>
 #include <QCloseEvent>
@@ -330,6 +332,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_terminalTabs = new QTabWidget(central);
     m_terminalTabs->setTabsClosable(true);
+    m_terminalTabs->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(m_terminalTabs, 1);
 
     m_serialHexControls = new QWidget(central);
@@ -460,6 +463,41 @@ MainWindow::MainWindow(QWidget *parent)
             this, &MainWindow::setCurrentWorkspaceTab);
     connect(m_terminalTabs, &QTabWidget::tabCloseRequested,
             this, &MainWindow::closeWorkspaceTab);
+    m_closeRightTabsController = new WorkspaceTabCloseController(this);
+    connect(m_terminalTabs->tabBar(), &QWidget::customContextMenuRequested,
+            this, [this](const QPoint &position) {
+        if (!m_terminalTabs || !m_closeRightTabsController)
+            return;
+        const int anchorIndex = m_terminalTabs->currentIndex();
+        if (anchorIndex < 0 || anchorIndex >= m_workspaceTabs.size())
+            return;
+        const QString anchorId = m_workspaceTabs.at(anchorIndex)->id();
+        QMenu menu(m_terminalTabs->tabBar());
+        QAction *closeRight = menu.addAction(QStringLiteral("Close Tabs to the Right"));
+        bool hasOpenTarget = false;
+        for (int i = anchorIndex + 1; i < m_workspaceTabs.size(); ++i) {
+            if (!m_workspaceTabs.at(i)->isClosing() && !m_workspaceTabs.at(i)->isRetired()) {
+                hasOpenTarget = true;
+                break;
+            }
+        }
+        const WorkspaceTab *anchorTab = m_workspaceTabs.at(anchorIndex);
+        closeRight->setEnabled(hasOpenTarget && !anchorTab->isClosing() && !anchorTab->isRetired()
+                               && !m_closeRightTabsController->isBusy()
+                               && !m_closeRequested && !m_workspaceCloseStarted);
+        connect(closeRight, &QAction::triggered, &menu, [this, anchorId] {
+            if (!m_closeRightTabsController)
+                return;
+            const bool accepted = m_closeRightTabsController->closeToRight(
+                anchorId, workspaceCloseEntries(), m_closeRequested || m_workspaceCloseStarted,
+                [this](const QString &tabId) { return closeWorkspaceTabById(tabId); });
+            if (accepted)
+                statusBar()->showMessage(QStringLiteral("Closing tabs to the right; each tab will retire after its receive data and workers finish."), 8000);
+            else if (!m_closeRequested && !m_workspaceCloseStarted)
+                statusBar()->showMessage(QStringLiteral("There are no open tabs to the right of the selected tab."), 5000);
+        });
+        menu.exec(m_terminalTabs->tabBar()->mapToGlobal(position));
+    });
     connect(m_sftpButton, &QPushButton::clicked, this, &MainWindow::openSftpBrowser);
     connect(m_forwardButton, &QPushButton::clicked, this, &MainWindow::openLocalForwardDialog);
     connect(m_paste, &QPushButton::clicked, this, &MainWindow::openPasteDialog);
@@ -753,6 +791,29 @@ void MainWindow::closeWorkspaceTab(int index)
                                  .arg(tab->profile().name), 8000);
 }
 
+bool MainWindow::closeWorkspaceTabById(const QString &tabId)
+{
+    if (m_closeRequested || m_workspaceCloseStarted)
+        return false;
+    for (int index = 0; index < m_workspaceTabs.size(); ++index) {
+        WorkspaceTab *tab = m_workspaceTabs.at(index);
+        if (tab->id() != tabId || tab->isRetired() || tab->isClosing())
+            continue;
+        closeWorkspaceTab(index);
+        return true;
+    }
+    return false;
+}
+
+QVector<WorkspaceTabCloseEntry> MainWindow::workspaceCloseEntries() const
+{
+    QVector<WorkspaceTabCloseEntry> entries;
+    entries.reserve(m_workspaceTabs.size());
+    for (WorkspaceTab *tab : m_workspaceTabs)
+        entries.push_back({tab->id(), tab->profile().id, tab->isClosing(), tab->isRetired()});
+    return entries;
+}
+
 void MainWindow::handleWorkspaceRetired(WorkspaceTab *tab)
 {
     const int index = m_workspaceTabs.indexOf(tab);
@@ -760,6 +821,8 @@ void MainWindow::handleWorkspaceRetired(WorkspaceTab *tab)
     QWidget *page = m_terminalTabs->widget(index);
     m_terminalTabs->removeTab(index);
     m_workspaceTabs.removeAt(index);
+    if (m_closeRightTabsController)
+        m_closeRightTabsController->tabRetired(tab->id());
     m_sftpBindings.forget(tab);
     if (page) page->deleteLater();
     if (m_currentWorkspaceTab == tab) m_currentWorkspaceTab = nullptr;
@@ -846,6 +909,8 @@ void MainWindow::beginWorkspaceClose()
 {
     if (m_workspaceCloseStarted) return;
     m_workspaceCloseStarted = true;
+    if (m_closeRightTabsController)
+        m_closeRightTabsController->cancelPending();
     if (m_restoringWorkspace) {
         // Retire the restore transaction synchronously with the close wave.
         // A later Stay action must not inherit selection or write-arming state
@@ -1215,19 +1280,16 @@ bool MainWindow::saveWorkspaceState(bool reportFailure, bool forceFailureReport)
         return false;
     if (!m_workspaceStateStore.isWritable())
         return false;
-    QStringList profileIds;
-    int selectedIndex = -1;
+    QVector<WorkspaceStatePolicy::TabSnapshotRef> tabs;
+    tabs.reserve(m_workspaceTabs.size());
     for (WorkspaceTab *tab : std::as_const(m_workspaceTabs)) {
-        if (!tab || tab->isRetired() || tab->isClosing())
+        if (!tab)
             continue;
-        if (tab == m_currentWorkspaceTab)
-            selectedIndex = profileIds.size();
-        profileIds.append(tab->profile().id);
+        tabs.push_back({tab->id(), tab->profile().id, tab->isClosing(), tab->isRetired()});
     }
-    if (selectedIndex < 0 && !profileIds.isEmpty())
-        selectedIndex = 0;
     QString error;
-    const WorkspaceState state = WorkspaceStatePolicy::capture(profileIds, selectedIndex, &error);
+    const WorkspaceState state = WorkspaceStatePolicy::captureLiveTabs(
+        tabs, m_currentWorkspaceTab ? m_currentWorkspaceTab->id() : QString(), &error);
     if (!error.isEmpty() || !m_workspaceStateWriteCoordinator.saveIfAllowed(
             m_workspaceStateStore, state, &error)) {
         if (reportFailure && (forceFailureReport || !m_workspaceStateSaveErrorNotified)) {
