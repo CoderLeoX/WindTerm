@@ -396,109 +396,7 @@ EnvironmentSnapshot minimalCmdEnvironmentSnapshot(const EnvironmentSnapshot &sou
     return snapshot;
 }
 
-bool isDriveDCurrentDirectoryVariableName(const QString &name)
-{
-    return name.compare(QStringLiteral("=D:"), Qt::CaseInsensitive) == 0;
-}
-
-EnvironmentSnapshot withoutDriveDCurrentDirectoryEntry(const EnvironmentSnapshot &source,
-                                                        QStringList &removedNames)
-{
-    EnvironmentSnapshot snapshot = source;
-    if (!source.valid) {
-        snapshot.valid = false;
-        snapshot.error = QStringLiteral("Production environment snapshot is invalid");
-        return snapshot;
-    }
-
-    snapshot.names.clear();
-    for (const QString &name : source.names) {
-        if (isDriveDCurrentDirectoryVariableName(name)) {
-            removedNames.append(name);
-            snapshot.variables.remove(name.toUpper());
-        } else {
-            snapshot.names.append(name);
-        }
-    }
-    removedNames = sortedEnvironmentVariableNames(removedNames);
-    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
-    if (!rebuildEnvironmentBlock(snapshot))
-        return snapshot;
-    return snapshot;
-}
-
-bool isDriveCCurrentDirectoryVariableName(const QString &name)
-{
-    return name.compare(QStringLiteral("=C:"), Qt::CaseInsensitive) == 0;
-}
-
 bool sameWindowsPath(const QString &left, const QString &right);
-
-bool isAbsoluteCPath(const QString &path)
-{
-    return path.size() >= 3 && path.at(0).toUpper() == QLatin1Char('C')
-        && path.at(1) == QLatin1Char(':')
-        && (path.at(2) == QLatin1Char('\\') || path.at(2) == QLatin1Char('/'));
-}
-
-EnvironmentSnapshot withDriveCCurrentDirectory(const EnvironmentSnapshot &source,
-                                                const QString &workingDirectory,
-                                                bool &presentBefore,
-                                                bool &matchesWorkingDirectoryBefore,
-                                                bool &matchesWorkingDirectoryAfter)
-{
-    EnvironmentSnapshot snapshot = source;
-    presentBefore = false;
-    matchesWorkingDirectoryBefore = false;
-    matchesWorkingDirectoryAfter = false;
-    if (!source.valid || !isAbsoluteCPath(workingDirectory)) {
-        snapshot.valid = false;
-        snapshot.error = QStringLiteral("Diagnostic cwd is not an absolute C: path");
-        return snapshot;
-    }
-
-    QStringList driveCNames;
-    for (const QString &name : source.names) {
-        if (isDriveCCurrentDirectoryVariableName(name))
-            driveCNames.append(name);
-    }
-    if (driveCNames.size() > 1) {
-        snapshot.valid = false;
-        snapshot.error = QStringLiteral("Production environment has duplicate =C: entries");
-        return snapshot;
-    }
-
-    const QString key = QStringLiteral("=C:");
-    const QString normalizedName = key.toUpper();
-    presentBefore = driveCNames.size() == 1;
-    if (presentBefore) {
-        const auto value = source.variables.constFind(normalizedName);
-        if (value == source.variables.cend()) {
-            snapshot.valid = false;
-            snapshot.error = QStringLiteral("Production environment =C: entry has no parsed value");
-            return snapshot;
-        }
-        matchesWorkingDirectoryBefore = sameWindowsPath(value.value(), workingDirectory);
-    }
-
-    if (!presentBefore) {
-        snapshot.names.append(key);
-    } else {
-        for (QString &name : snapshot.names) {
-            if (isDriveCCurrentDirectoryVariableName(name)) {
-                name = key;
-                break;
-            }
-        }
-    }
-    snapshot.variables.insert(normalizedName, workingDirectory);
-    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
-    if (!rebuildEnvironmentBlock(snapshot))
-        return snapshot;
-    matchesWorkingDirectoryAfter = sameWindowsPath(
-        snapshot.variables.value(normalizedName), workingDirectory);
-    return snapshot;
-}
 
 EnvironmentSnapshot environmentSnapshotWithOverride(const EnvironmentSnapshot &source,
                                                      const QString &name,
@@ -540,22 +438,6 @@ bool environmentSnapshotsEqualExcept(const EnvironmentSnapshot &left,
     const QString normalizedName = excludedName.toUpper();
     leftValues.remove(normalizedName);
     rightValues.remove(normalizedName);
-    return leftValues == rightValues;
-}
-
-bool environmentSnapshotsEqualExceptNames(const EnvironmentSnapshot &left,
-                                          const EnvironmentSnapshot &right,
-                                          const QStringList &excludedNames)
-{
-    if (!left.valid || !right.valid)
-        return false;
-    QMap<QString, QString> leftValues = left.variables;
-    QMap<QString, QString> rightValues = right.variables;
-    for (const QString &name : excludedNames) {
-        const QString normalizedName = name.toUpper();
-        leftValues.remove(normalizedName);
-        rightValues.remove(normalizedName);
-    }
     return leftValues == rightValues;
 }
 
@@ -611,11 +493,46 @@ QString pwshProfileSummary(const QString &pwshPath)
     const QString psHome = QFileInfo(pwshPath).absolutePath();
     candidates << QDir(psHome).filePath(QStringLiteral("profile.ps1"))
                << QDir(psHome).filePath(QStringLiteral("Microsoft.PowerShell_profile.ps1"));
-    QStringList result;
+    QStringList presence;
     for (const QString &path : candidates)
-        result << QStringLiteral("%1=%2").arg(QDir::toNativeSeparators(path),
-                    QFileInfo::exists(path) ? QStringLiteral("present") : QStringLiteral("absent"));
-    return result.join(QStringLiteral(";"));
+        presence << (QFileInfo::exists(path) ? QStringLiteral("1") : QStringLiteral("0"));
+    return QStringLiteral("checked=%1 present-bits=%2")
+        .arg(presence.size()).arg(presence.join(QString()));
+}
+
+bool containsAbsoluteWindowsPath(const QString &value)
+{
+    for (int index = 0; index < value.size(); ++index) {
+        if (value.at(index) == QLatin1Char('\\') && index + 1 < value.size()
+            && value.at(index + 1) == QLatin1Char('\\')) {
+            return true;
+        }
+        if (index + 2 < value.size()
+            && ((value.at(index) >= QLatin1Char('A') && value.at(index) <= QLatin1Char('Z'))
+                || (value.at(index) >= QLatin1Char('a') && value.at(index) <= QLatin1Char('z')))
+            && value.at(index + 1) == QLatin1Char(':')
+            && (value.at(index + 2) == QLatin1Char('\\')
+                || value.at(index + 2) == QLatin1Char('/'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList redactedDiagnosticArguments(const QStringList &arguments)
+{
+    QStringList redacted = arguments;
+    bool redactNextPath = false;
+    for (QString &argument : redacted) {
+        if (redactNextPath || containsAbsoluteWindowsPath(argument)) {
+            argument = QStringLiteral("<redacted path>");
+            redactNextPath = false;
+            continue;
+        }
+        if (argument == QStringLiteral("--diagnostic-status-file"))
+            redactNextPath = true;
+    }
+    return redacted;
 }
 
 struct EventLog {
@@ -664,9 +581,11 @@ struct Scenario {
     QString environmentOverrideValue;
     bool cmdStartupResultMarker = false;
     bool minimalCmdEnvironment = false;
-    QString environmentEntryToRemove;
-    bool matchDriveCCurrentDirectory = false;
-    bool redactLaunchPaths = false;
+};
+
+struct ScenarioResult {
+    bool harnessPassed = false;
+    bool behavioralGatePassed = false;
 };
 
 enum ControlStatusField : size_t {
@@ -862,9 +781,9 @@ HandleIdentityResult compareChildHandleIdentity(HANDLE childProcess, quint64 chi
     return result;
 }
 
-bool runScenario(const Scenario &scenario, const QString &workingDirectory,
-                const EnvironmentSnapshot &parentEnvironment,
-                const EnvironmentSnapshot &productionEnvironment)
+ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirectory,
+                           const EnvironmentSnapshot &parentEnvironment,
+                           const EnvironmentSnapshot &productionEnvironment)
 {
     const QString effectiveWorkingDirectory = scenario.workingDirectoryOverride.isEmpty()
         ? workingDirectory : scenario.workingDirectoryOverride;
@@ -887,6 +806,10 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     std::thread closeThread;
     QString sideChannelPath;
     bool failed = false;
+    bool behavioralPrerequisitePassed = true;
+    bool behavioralGateEvaluated = false;
+    bool behavioralGatePassed = true;
+    bool processWasCreated = false;
     bool childHandleIdentityCheckPassed = false;
     bool parentStartupConfigCheckPassed = false;
     bool cmdCanaryWriteAttempted = false;
@@ -1001,6 +924,34 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                 .arg(processExited ? 1 : 0)
                 .arg(completedExitCode));
         }
+        behavioralGateEvaluated = processWasCreated
+            && (scenario.controlChild || scenario.cmdStartupResultMarker || scenario.cmdInputCanary);
+        behavioralGatePassed = true;
+        if (behavioralGateEvaluated && scenario.controlChild) {
+            behavioralGatePassed = markerFound && sideChannelFileRead && writeStatus.present
+                && parentStartupConfigCheckPassed && childHandleIdentityCheckPassed
+                && writeStatus.fields[StdOutWriteAttempted] == 1
+                && writeStatus.fields[StdOutWriteOk] == 1
+                && writeStatus.fields[StdOutWritten] == writeStatus.fields[StdOutExpected]
+                && writeStatus.fields[StdOutWriteError] == ERROR_SUCCESS
+                && conOutMarkerFound && writeStatus.fields[ConOutOpenOk] == 1
+                && writeStatus.fields[ConOutWriteAttempted] == 1
+                && writeStatus.fields[ConOutWriteOk] == 1
+                && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
+                && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
+        } else if (behavioralGateEvaluated && scenario.cmdStartupResultMarker) {
+            behavioralGatePassed = parentStartupConfigCheckPassed && cmdCanaryFound
+                && processExited && completedExitCode == 0;
+        } else if (behavioralGateEvaluated && scenario.cmdInputCanary) {
+            behavioralGatePassed = parentStartupConfigCheckPassed && cmdCanaryWritePassed
+                && cmdCanaryFound && cmdCanaryAliveThroughObservation
+                && !cmdCanaryInputContainsResult;
+        }
+        behavioralGatePassed = behavioralGatePassed && behavioralPrerequisitePassed;
+        events->add(QStringLiteral("scenario-gates harness=%1 behavioral=%2")
+            .arg(failed ? QStringLiteral("failed") : QStringLiteral("passed"))
+            .arg(!behavioralGateEvaluated ? QStringLiteral("not-evaluated")
+                : (behavioralGatePassed ? QStringLiteral("passed") : QStringLiteral("failed"))));
         std::cout << "\n=== Windows shell launch diagnostic: "
                   << scenario.label.toUtf8().constData() << " ===\n";
         for (const QString &line : events->snapshot())
@@ -1023,26 +974,11 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                   << " status-file-read=" << (sideChannelFileRead ? "yes" : "no")
                   << "\n"
                   << "=== end diagnostic ===\n" << std::flush;
-        if (scenario.controlChild)
-            return markerFound && sideChannelFileRead && writeStatus.present
-                && parentStartupConfigCheckPassed && childHandleIdentityCheckPassed
-                && writeStatus.fields[StdOutWriteAttempted] == 1
-                && writeStatus.fields[StdOutWriteOk] == 1
-                && writeStatus.fields[StdOutWritten] == writeStatus.fields[StdOutExpected]
-                && writeStatus.fields[StdOutWriteError] == ERROR_SUCCESS
-                && conOutMarkerFound && writeStatus.fields[ConOutOpenOk] == 1
-                && writeStatus.fields[ConOutWriteAttempted] == 1
-                && writeStatus.fields[ConOutWriteOk] == 1
-                && writeStatus.fields[ConOutWritten] == writeStatus.fields[ConOutExpected]
-                && writeStatus.fields[ConOutWriteError] == ERROR_SUCCESS && inputProbePassed;
-        if (scenario.cmdStartupResultMarker)
-            return parentStartupConfigCheckPassed && cmdCanaryFound
-                && processExited && completedExitCode == 0;
-        if (scenario.cmdInputCanary)
-            return parentStartupConfigCheckPassed && cmdCanaryWritePassed
-                && cmdCanaryFound && cmdCanaryAliveThroughObservation
-                && !cmdCanaryInputContainsResult;
-        return true;
+        return behavioralGatePassed;
+    };
+    const auto finishScenario = [&] {
+        printResult();
+        return ScenarioResult{!failed, !behavioralGateEvaluated || behavioralGatePassed};
     };
     const auto cleanupBeforePumps = [&] {
         if (attributes)
@@ -1070,8 +1006,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         statusFile.setAutoRemove(false);
         if (!statusFile.open()) {
             recordFailure(QStringLiteral("control-status-file-create"), ERROR_CANNOT_MAKE);
-            printResult();
-            return false;
+            return finishScenario();
         }
         sideChannelPath = statusFile.fileName();
         statusFile.close();
@@ -1083,8 +1018,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         .arg(scenario.controlChild ? 1 : 0).arg(scenario.withJob ? 1 : 0));
     if (!scenario.stdioPipe && (!api.create || !api.close)) {
         recordFailure(QStringLiteral("conpty-api"), ERROR_PROC_NOT_FOUND);
-        printResult();
-        return false;
+        return finishScenario();
     }
     SECURITY_ATTRIBUTES inheritablePipeSecurity{};
     inheritablePipeSecurity.nLength = sizeof(inheritablePipeSecurity);
@@ -1099,8 +1033,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         const DWORD error = GetLastError();
         recordFailure(QStringLiteral("pipe-create"), error);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     if (scenario.stdioPipe) {
         const bool parentEndsNonInheritable = SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0)
@@ -1110,8 +1043,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             const DWORD error = GetLastError();
             recordFailure(QStringLiteral("stdio-parent-handle-inheritance"), error);
             cleanupBeforePumps();
-            printResult();
-            return false;
+            return finishScenario();
         }
         events->add(QStringLiteral("stdio-pipes:create-done inheritable-child-ends=1 "
                                    "noninheritable-parent-ends=1 stdout-stderr=separate"));
@@ -1122,8 +1054,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         if (FAILED(createdConsole)) {
             recordFailure(QStringLiteral("pseudoconsole-create-hr"), static_cast<DWORD>(createdConsole));
             cleanupBeforePumps();
-            printResult();
-            return false;
+            return finishScenario();
         }
         events->add(QStringLiteral("pseudoconsole-create:done"));
     }
@@ -1136,8 +1067,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         const DWORD error = GetLastError();
         recordFailure(QStringLiteral("attribute-list-init"), error);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     HANDLE stdioChildHandles[] = {inputRead, outputWrite, errorWrite};
     const bool attributeUpdated = scenario.stdioPipe
@@ -1150,8 +1080,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         recordFailure(scenario.stdioPipe ? QStringLiteral("attribute-handle-list")
                                          : QStringLiteral("attribute-console"), error);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     events->add(scenario.stdioPipe
         ? QStringLiteral("startup-attribute:explicit-handle-list=stdin,stdout,stderr")
@@ -1167,18 +1096,14 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
     const std::wstring executablePath = scenario.executable.toStdWString();
     const std::wstring workingDirectoryPath = effectiveWorkingDirectory.toStdWString();
-    const QString loggedExecutable = scenario.redactLaunchPaths
-        ? QStringLiteral("<redacted>")
-        : QDir::toNativeSeparators(scenario.executable);
-    const QString loggedCommandLine = scenario.redactLaunchPaths
-        ? QStringLiteral("<redacted executable> %1").arg(arguments.join(QLatin1Char(' ')))
-        : wideString(commandLine);
-    const QString loggedWorkingDirectory = scenario.redactLaunchPaths
-        ? QStringLiteral("<redacted>")
-        : QDir::toNativeSeparators(effectiveWorkingDirectory);
+    const QStringList loggedArguments = redactedDiagnosticArguments(arguments);
+    const QString loggedExecutable = QStringLiteral("<redacted executable>");
+    const QString loggedCommandLine = wideString(
+        makeCommandLine(loggedExecutable, loggedArguments));
+    const QString loggedWorkingDirectory = QStringLiteral("<redacted cwd>");
     events->add(QStringLiteral("executable=%1").arg(loggedExecutable));
     events->add(QStringLiteral("arguments=%1")
-        .arg(arguments.join(QLatin1Char(' '))));
+        .arg(loggedArguments.join(QLatin1Char(' '))));
     events->add(QStringLiteral("command-line=%1").arg(loggedCommandLine));
     events->add(QStringLiteral("CreateProcessW-application-name=explicit resolved executable"));
     if (scenario.cmdInputCanary) {
@@ -1224,8 +1149,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                                          : QStringLiteral("working-directory-validation"),
                       !executableIsFile ? executableAttributeError : workingDirectoryAttributeError);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
 
     const EnvironmentSnapshot currentParentEnvironment = captureParentEnvironment();
@@ -1249,8 +1173,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     if (!environmentCheckPassed) {
         recordFailure(QStringLiteral("environment-equivalence-check"), ERROR_INVALID_DATA);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     EnvironmentSnapshot launchEnvironment = productionEnvironment;
     bool launchEnvironmentOverridePassed = true;
@@ -1270,70 +1193,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         if (!launchEnvironment.valid) {
             recordFailure(QStringLiteral("scenario-minimal-environment-validation"), ERROR_INVALID_DATA);
             cleanupBeforePumps();
-            printResult();
-            return false;
-        }
-    } else if (!scenario.environmentEntryToRemove.isEmpty()) {
-        QStringList removedNames;
-        const bool targetIsDriveD = isDriveDCurrentDirectoryVariableName(
-            scenario.environmentEntryToRemove);
-        launchEnvironment = targetIsDriveD
-            ? withoutDriveDCurrentDirectoryEntry(productionEnvironment, removedNames)
-            : EnvironmentSnapshot{};
-        bool removedNamesAbsent = removedNames.size() == 1;
-        for (const QString &name : removedNames) {
-            if (!isDriveDCurrentDirectoryVariableName(name)
-                || launchEnvironment.variables.contains(name.toUpper()))
-                removedNamesAbsent = false;
-        }
-        const bool otherValuesEqual = environmentSnapshotsEqualExceptNames(
-            productionEnvironment, launchEnvironment, removedNames);
-        launchEnvironmentOverridePassed = launchEnvironment.valid && removedNamesAbsent
-            && targetIsDriveD && otherValuesEqual;
-        events->add(QStringLiteral("scenario-environment mode=production-block-with-exact-drive-entry-removed "
-                                   "target-name=%1 variable-count=%2 removed-count=%3 removed-names=%4 "
-                                   "other-values-equal=%5 values-logged=0 block=sorted-UTF16-double-NUL")
-            .arg(scenario.environmentEntryToRemove)
-            .arg(launchEnvironment.names.size())
-            .arg(removedNames.size())
-            .arg(removedNames.isEmpty() ? QStringLiteral("(none)")
-                                        : removedNames.join(QLatin1Char(',')))
-            .arg(otherValuesEqual ? 1 : 0));
-        if (!launchEnvironmentOverridePassed) {
-            recordFailure(QStringLiteral("scenario-drive-D-environment-validation"),
-                          ERROR_INVALID_DATA);
-            cleanupBeforePumps();
-            printResult();
-            return false;
-        }
-    } else if (scenario.matchDriveCCurrentDirectory) {
-        bool presentBefore = false;
-        bool matchesCwdBefore = false;
-        bool matchesCwdAfter = false;
-        launchEnvironment = withDriveCCurrentDirectory(productionEnvironment,
-            effectiveWorkingDirectory, presentBefore, matchesCwdBefore, matchesCwdAfter);
-        const bool cwdExists = QFileInfo(effectiveWorkingDirectory).isDir();
-        const bool otherValuesEqual = environmentSnapshotsEqualExcept(
-            productionEnvironment, launchEnvironment, QStringLiteral("=C:"));
-        launchEnvironmentOverridePassed = launchEnvironment.valid && cwdExists
-            && (!presentBefore || !matchesCwdBefore)
-            && matchesCwdAfter && otherValuesEqual;
-        events->add(QStringLiteral("scenario-environment mode=production-block-drive-C-entry-matches-cwd "
-                                   "drive-entry=C: present-before=%1 matches-cwd-before=%2 "
-                                   "cwd-exists=%3 variable-count=%4 matches-cwd-after=%5 "
-                                   "other-values-equal=%6 values-logged=0 "
-                                   "block=sorted-UTF16-double-NUL")
-            .arg(presentBefore ? 1 : 0)
-            .arg(matchesCwdBefore ? 1 : 0)
-            .arg(cwdExists ? 1 : 0)
-            .arg(launchEnvironment.names.size())
-            .arg(matchesCwdAfter ? 1 : 0)
-            .arg(otherValuesEqual ? 1 : 0));
-        if (!launchEnvironmentOverridePassed) {
-            recordFailure(QStringLiteral("scenario-drive-C-environment-validation"), ERROR_INVALID_DATA);
-            cleanupBeforePumps();
-            printResult();
-            return false;
+            return finishScenario();
         }
     } else if (!scenario.environmentOverrideName.isEmpty()) {
         launchEnvironment = environmentSnapshotWithOverride(productionEnvironment,
@@ -1354,8 +1214,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         if (!launchEnvironmentOverridePassed) {
             recordFailure(QStringLiteral("scenario-environment-override-validation"), ERROR_INVALID_DATA);
             cleanupBeforePumps();
-            printResult();
-            return false;
+            return finishScenario();
         }
     } else {
         events->add(QStringLiteral("scenario-environment mode=production-qprocess-block "
@@ -1422,8 +1281,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
     if (!parentStartupConfigCheckPassed) {
         recordFailure(QStringLiteral("parent-startup-config-check"), ERROR_INVALID_DATA);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     PROCESS_INFORMATION processInfo{};
     std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
@@ -1448,11 +1306,11 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         const DWORD error = GetLastError();
         recordFailure(QStringLiteral("CreateProcessW-result"), error);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     process = processInfo.hProcess;
     primaryThread = processInfo.hThread;
+    processWasCreated = true;
     events->add(QStringLiteral("CreateProcessW:result=success pid=%1")
         .arg(processInfo.dwProcessId));
     closeHandle(inputRead);
@@ -1468,8 +1326,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             const DWORD error = GetLastError();
             recordFailure(QStringLiteral("job-create"), error);
             cleanupBeforePumps();
-            printResult();
-            return false;
+            return finishScenario();
         }
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1479,8 +1336,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
             const DWORD error = GetLastError();
             recordFailure(QStringLiteral("job-assign-or-configure"), error);
             cleanupBeforePumps();
-            printResult();
-            return false;
+            return finishScenario();
         }
         events->add(QStringLiteral("job-assign:done kill-on-close=1"));
     } else {
@@ -1491,8 +1347,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         const DWORD error = GetLastError();
         recordFailure(QStringLiteral("ResumeThread"), error);
         cleanupBeforePumps();
-        printResult();
-        return false;
+        return finishScenario();
     }
     events->add(QStringLiteral("ResumeThread:done previous-count=%1").arg(resumeCount));
     const auto processRunStarted = Clock::now();
@@ -1598,7 +1453,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                                              ? QStringLiteral("distinct-from-parent-standard-handles")
                                              : QStringLiteral("identity-comparison-incomplete"))));
             if (!childHandleIdentityCheckPassed)
-                failed = true;
+                behavioralPrerequisitePassed = false;
         } else {
             events->add(QStringLiteral("handle-identity:skipped reason=child-not-confirmed-alive-with-status"));
         }
@@ -1616,7 +1471,7 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
                 .arg(sizeof(inputToken) - 1)
                 .arg(inputWriteError));
             if (!inputWriteOk || inputWritten != sizeof(inputToken) - 1)
-                failed = true;
+                behavioralPrerequisitePassed = false;
 
             const auto inputWaitStarted = Clock::now();
             ControlWriteStatus inputStatus = aliveStatus;
@@ -1773,12 +1628,11 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
 
     if (scenario.controlChild && !reportedAlive) {
         events->add(QStringLiteral("CONTROL-FAIL:waiting child was not observed alive at 300ms"));
-        failed = true;
+        behavioralPrerequisitePassed = false;
     } else if (scenario.controlChild) {
         events->add(QStringLiteral("CONTROL-PASS:waiting child survived beyond 300ms"));
     }
-    const bool markerPassed = printResult();
-    return !failed && markerPassed;
+    return finishScenario();
 }
 
 QString currentExecutablePath()
@@ -1910,7 +1764,7 @@ int main(int argc, char **argv)
               << "; HKCU AutoRun " << registryAutoRunPresence(HKEY_CURRENT_USER, L"HKCU").toUtf8().constData()
               << '\n';
     if (!pwsh.isEmpty())
-        std::cout << "PowerShell profile paths/existence (contents never read): "
+        std::cout << "PowerShell profile existence only (paths and contents not logged): "
                   << pwshProfileSummary(pwsh).toUtf8().constData() << '\n';
     else
         std::cout << "PowerShell profile paths unavailable: pwsh.exe not found\n";
@@ -1969,38 +1823,11 @@ int main(int argc, char **argv)
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
         scenarios.push_back(cmdBaseline);
 
-        const bool cwdIsCDrive = isAbsoluteCPath(diagnosticCwd);
-        const bool cwdExists = QFileInfo(diagnosticCwd).isDir();
-        int driveCEntryCount = 0;
-        QString driveCValue;
-        for (const QString &name : productionEnvironment.names) {
-            if (isDriveCCurrentDirectoryVariableName(name)) {
-                ++driveCEntryCount;
-                driveCValue = productionEnvironment.variables.value(name.toUpper());
-            }
-        }
-        const bool driveCMatchesCwd = driveCEntryCount == 1
-            && sameWindowsPath(driveCValue, diagnosticCwd);
-        const bool driveCComparisonUseful = cwdIsCDrive && cwdExists
-            && driveCEntryCount <= 1 && !driveCMatchesCwd;
-        std::cout << "cmd-drive-C-current-directory-preflight entry-count="
-                  << driveCEntryCount
-                  << " present=" << (driveCEntryCount == 1 ? 1 : 0)
-                  << " matches-cwd=" << (driveCMatchesCwd ? 1 : 0)
-                  << " cwd-is-C-drive=" << (cwdIsCDrive ? 1 : 0)
-                  << " cwd-exists=" << (cwdExists ? 1 : 0)
-                  << " comparison=" << (driveCComparisonUseful ? "added" : "none")
-                  << " values-logged=0\n";
-        if (driveCComparisonUseful) {
-            Scenario cmdDriveCCurrentDirectory = cmdBaseline;
-            cmdDriveCCurrentDirectory.label = QStringLiteral(
-                "cmd/conpty/product-quoted-keep-open/drive-C-current-directory-matches-cwd/job");
-            cmdDriveCCurrentDirectory.matchDriveCCurrentDirectory = true;
-            cmdDriveCCurrentDirectory.redactLaunchPaths = true;
-            scenarios.push_back(cmdDriveCCurrentDirectory);
-        } else {
-            std::cout << "SKIP: no useful exact =C: versus cwd comparison; this run provides no causal evidence\n";
-        }
+        Scenario cmdMinimalEnvironment = cmdBaseline;
+        cmdMinimalEnvironment.label = QStringLiteral(
+            "cmd/conpty/product-quoted-keep-open/minimal-env/job");
+        cmdMinimalEnvironment.minimalCmdEnvironment = true;
+        scenarios.push_back(cmdMinimalEnvironment);
 
         const QString comspec = productionEnvironment.variables.value(QStringLiteral("COMSPEC"));
         const bool comspecMatchesExecutable = !comspec.isEmpty() && sameWindowsPath(comspec, cmd);
@@ -2028,27 +1855,6 @@ int main(int argc, char **argv)
             "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job");
         cmdCommandMarkerMinimalEnvironment.minimalCmdEnvironment = true;
         scenarios.push_back(cmdCommandMarkerMinimalEnvironment);
-
-        QStringList driveDNames;
-        for (const QString &name : productionEnvironment.names) {
-            if (isDriveDCurrentDirectoryVariableName(name))
-                driveDNames.append(name);
-        }
-        const bool oneDriveDEntryPresent = driveDNames.size() == 1;
-        std::cout << "cmd-drive-D-current-directory-preflight exact-count="
-                  << driveDNames.size()
-                  << " present-exactly-once=" << (oneDriveDEntryPresent ? 1 : 0)
-                  << " causal-probe=" << (oneDriveDEntryPresent ? "added" : "none")
-                  << " values-logged=0\n";
-        if (oneDriveDEntryPresent) {
-            Scenario cmdWithoutDriveD = cmdBaseline;
-            cmdWithoutDriveD.label = QStringLiteral(
-                "cmd/conpty/product-quoted-keep-open/no-drive-D-current-directory-env/job");
-            cmdWithoutDriveD.environmentEntryToRemove = QStringLiteral("=D:");
-            scenarios.push_back(cmdWithoutDriveD);
-        } else {
-            std::cout << "SKIP: expected exactly one =D: entry; this run provides no causal evidence\n";
-        }
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;
@@ -2057,28 +1863,28 @@ int main(int argc, char **argv)
     std::cout << "diagnostic-scenario-count=" << scenarios.size()
               << " cmd-stdio-pipe-repeat=skipped (covered by run #25)\n";
 
-    bool allControlsPassed = true;
     bool allHarnessRunsPassed = true;
+    bool allBehavioralGatesPassed = true;
     for (const Scenario &scenario : scenarios) {
-        const bool passed = runScenario(scenario, diagnosticCwd, parentEnvironment,
-                                        productionEnvironment);
-        if (!passed)
+        const ScenarioResult result = runScenario(scenario, diagnosticCwd, parentEnvironment,
+                                                  productionEnvironment);
+        if (!result.harnessPassed)
             allHarnessRunsPassed = false;
-        if (scenario.controlChild && !passed)
-            allControlsPassed = false;
+        if (!result.behavioralGatePassed)
+            allBehavioralGatesPassed = false;
     }
     if (!diagnosticEnvironment.restore()) {
         std::cerr << "FAIL: could not restore diagnostic-only environment overrides\n";
         allHarnessRunsPassed = false;
     }
     if (!allHarnessRunsPassed) {
-        std::cerr << "FAIL: one or more Windows launch diagnostic scenarios failed to create, drain, or close cleanly\n";
-        return 1;
+        std::cerr << "FAIL: one or more diagnostic harness operations failed (setup/create/drain/close)\n";
     }
-    if (!allControlsPassed) {
-        std::cerr << "FAIL: deterministic waiting-child control did not survive in every job mode\n";
-        return 1;
+    if (!allBehavioralGatesPassed) {
+        std::cerr << "FAIL: one or more behavioral gates failed (control probe, prompt/canary, or marker)\n";
     }
+    if (!allHarnessRunsPassed || !allBehavioralGatesPassed)
+        return 1;
     std::cout << "Diagnostic matrix complete. Shell early-exit outcomes are observational, not pass/fail fixes.\n";
     return 0;
 }

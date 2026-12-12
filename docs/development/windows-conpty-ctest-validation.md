@@ -149,19 +149,11 @@ exited 1 shortly after Connected with no TX. Both control scenarios, stdin
 probe, PowerShell cases, and the other seven project tests passed. The flag
 comparison did not distinguish the failure; the cause remains unknown.
 
-The next diagnostic candidate keeps exactly two cmd `/K` cases: the existing
-ConPTY path and a plain stdio-pipe path. Both use the same resolved executable,
-product-quoted command line, cwd, production `QProcessEnvironment` block,
-Job policy, bounded observation, and canary. The plain case uses a child stdin
-read handle plus separate stdout/stderr write handles, marks only those three
-child endpoints inheritable, and supplies them through
-`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; parent ends are noninheritable and output
-pumps drain stdout and stderr concurrently. It sets `STARTF_USESTDHANDLES` with
-those valid handles. This compares two launch architectures, not a strict
-single-variable change; conclusions are limited to whether the observed error
-is specific to the ConPTY path or also occurs with the common cmd, environment,
-and cwd inputs. No product shell behavior changes. The new probe has not yet
-been compiled or run on Windows.
+Run #25 later executed the ConPTY-versus-stdio-pipe architecture comparison.
+Both product-quoted cmd `/K` launches exited 1 after about 28–29 ms; the pipe
+case captured only “The system cannot find the path specified.” The comparison
+did not distinguish the launch architectures. This route is historical
+evidence and is not repeated in the current candidate.
 
 The earlier standard-handle hypothesis was informed by the redirected-parent
 behavior discussed in [Microsoft Terminal issue #11276](https://github.com/microsoft/terminal/issues/11276)
@@ -252,14 +244,18 @@ The diagnostic environment block adds one fixed canary variable for all child
 scenarios; the cmd input asks for its expansion, so the expected output bytes
 are absent from the typed command. Only a boolean assertion records whether
 the input contained the result token.
-The harness logs the resolved executable and complete command line. Before
-launch it records whether the executable is a file and whether the requested
-cwd exists and has the directory attribute; it also records the actual
-`CreateProcessW` result. Each scenario logs the cwd it passes. Environment
+The harness logs fixed placeholders for the executable and cwd. Its displayed
+command line preserves safe switches and fixed command text while replacing
+the executable, absolute path arguments, and the control child's temporary
+status-file path with fixed placeholders. The child still receives the
+original paths; only logging is redacted. Before launch it records whether the
+executable is a file and whether the requested cwd exists and has the directory
+attribute; it also records the actual `CreateProcessW` result. Environment
 maps are compared in memory; logs show only equality booleans, variable counts,
 and selected variable names, never values or hashes. AutoRun value presence is
-recorded without contents, as are PowerShell profile paths/existence without
-contents. Process exit code/time, captured-output byte count, and whether any
+recorded without contents. PowerShell profile probes log only the count and
+presence bits; profile paths and contents are not logged. Process exit
+code/time, captured-output byte count, and whether any
 output arrived are logged. It does not log arbitrary shell output;
 for each control child it independently reports whether the fixed stdout token
 and the distinct fixed `CONOUT$` token were received in the ConPTY capture.
@@ -300,16 +296,16 @@ candidate also allowed a COMSPEC-only override when the original differed from
 the resolved executable; Run #27 found them equal and skipped that case.
 The diagnostic target has a 240-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for up to eleven diagnostic scenarios is:
+budget for up to ten diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to eight shell cases (two pwsh; three fixed cmd cases: `/K` baseline and two `/C`; three conditional cmd cases: `=C:` cwd entry, `COMSPEC`, and `=D:` entry) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 155.2s |
-| **Maximum bounded waits** |  | **217.3s** |
+| Up to seven shell cases (two pwsh; four fixed cmd cases: full-env `/K`, minimal-env `/K`, and two `/C`; one conditional `COMSPEC` cmd case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 135.8s |
+| **Maximum bounded waits** |  | **197.9s** |
 
-The 240-second target timeout leaves about 22.7 seconds beyond those per-scenario
+The 240-second target timeout leaves about 42.1 seconds beyond those per-scenario
 waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
 wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
@@ -399,31 +395,35 @@ The run8–run13 fixes are already ancestors of `c8ddece`; replaying them would
 not change this baseline. Prior Windows runs have also compared cwd,
 environment inheritance and constructed blocks, `COMSPEC`, `=D:`, `/D`,
 argv[0] quoting, startup handles, and ConPTY versus ordinary stdio pipes. The
-next candidate replaces the already-tested argv[0]-unquoted case with one
-special environment-entry comparison. It keeps the product executable and
-quoted `/K` command line, cwd, all ordinary environment entries, ConPTY, Job,
-startup flags, observation window, and survival/input-canary checks fixed. The
-comparison copies the production-style environment block and changes only
-`=C:`: it adds the entry if absent, or changes its value to the exact diagnostic
-cwd if present but different. A preflight requires the cwd to exist on C: and
-the existing entry count to be at most one. It logs only entry presence,
-whether the value matches cwd, cwd existence, and whether all other parsed
-environment values match; it never logs the environment value. For this
-scenario the executable, cwd, and command-line path fields use fixed redaction
-placeholders (the argument log retains `/K`); captured shell output is not
-printed, only fixed-marker status and byte counts. The path is used internally
-for launch and comparison but is not included in scenario events or failure
-output. If `=C:` is already present and matches cwd, the case is skipped because
-it would not change the block. A changed result would support this entry as a
-contributing factor, without identifying why; an unchanged result would rule
-out only this specific change. This is diagnostic-only and does not alter
-production startup. The argv[0] quoting comparison is removed because Run #32
-already showed quoted and unquoted argv[0] both exit 1. The scenario maximum
-remains eleven and the 240-second CTest timeout remains unchanged; the
-conservative bounded-wait budget remains 217.3 seconds. Linux builds do not
-compile this Windows-only diagnostic, so native Windows build and execution
-are still required.
+Run #44 on Windows Server 2022/MSVC built successfully and passed 13/15
+CTests; only `windows-conpty-launch-diagnostic` and
+`windows-local-shell-conpty-integration` failed. The `=C:` comparison ran: the
+production environment had 207 entries and no `=C:` entry; the cwd existed on
+C:, and the scenario added an entry matching that cwd, producing 208 entries
+with all other values equal. The `/K` baseline and this changed block both
+started `cmd.exe` successfully, then exited 1 after about 13 ms before canary
+input; each captured 92 bytes. Thus adding this exact `=C:` value did not
+rescue startup and does not support it as a sufficient cause. The prior `=D:`
+removal comparison also exited 1. `COMSPEC` already matched the resolved
+executable and was correctly skipped. For `/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%`,
+the full environment exited 1 without the marker; the minimal environment
+reached the marker but also exited 1. The production `/K` integration exited 1
+about 18 ms after `CreateProcessW`, accepted/wrote no input, and captured “The
+system cannot find the path specified.” The root cause remains unknown.
 
+The current diagnostic-only candidate keeps the product executable, quoted `/K`
+command line, cwd, ConPTY, Job, startup flags, observation window, and canary
+fixed. It compares the production-style environment block to the existing
+minimal environment snapshot, making the environment block the only changed
+launch input. Both cases use the same survival and canary gates. The already
+tested `=C:` and `=D:` scenarios are removed from the matrix, with their Run
+#44 results retained above. The diagnostic reports behavioral-gate
+failures separately from harness setup/create/drain/close failures; failed
+prompt/canary/marker gates remain CTest failures. The scenario maximum is ten,
+the conservative bounded-wait budget is 197.9 seconds, and the diagnostic
+CTest timeout remains 240 seconds. The Windows-only source still requires
+native compilation and execution; Linux does not compile it, and macOS has not
+been natively verified.
 ## Acceptance levels
 
 - **Build:** native Windows MSVC compiles the application and test targets.
