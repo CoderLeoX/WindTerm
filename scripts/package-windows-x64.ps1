@@ -65,8 +65,8 @@ Copy-Item -LiteralPath $sshDll -Destination (Join-Path $stage 'ssh.dll')
 
 $requiredFiles = @(
     'serial-session.exe', 'Qt5Core.dll', 'Qt5Gui.dll', 'Qt5Widgets.dll',
-    'Qt5Network.dll', 'Qt5SerialPort.dll', 'ssh.dll', 'vcruntime140.dll',
-    'msvcp140.dll', 'platforms\qwindows.dll'
+    'Qt5Network.dll', 'Qt5SerialPort.dll', 'ssh.dll', 'vc_redist.x64.exe',
+    'platforms\qwindows.dll'
 )
 foreach ($relative in $requiredFiles) {
     $path = Join-Path $stage $relative
@@ -81,7 +81,9 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\development\third-party-notice
 Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\development\source-provenance-ledger.md') `
     -Destination (Join-Path $stage 'SOURCE-PROVENANCE.md')
 @('Launch serial-session.exe from this folder.',
-  'Keep the runtime DLLs and platforms folder alongside the executable.') |
+  'Keep the runtime DLLs and platforms folder alongside the executable.',
+  'If the Microsoft Visual C++ x64 runtime is missing, open an elevated PowerShell here and run: .\vc_redist.x64.exe /install /passive /norestart',
+  'To check it, query HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64 and inspect Version.') |
     Set-Content -LiteralPath (Join-Path $stage 'START-HERE.txt') -Encoding UTF8
 
 $commit = 'unknown'
@@ -95,6 +97,7 @@ try { $version = (& (Join-Path $qt 'bin\qmake.exe') -query QT_VERSION).Trim() } 
     'Architecture: x64',
     'Configuration: Release',
     'Qt deployment: windeployqt --release --compiler-runtime',
+    'MSVC runtime prerequisite: vc_redist.x64.exe (run only if the x64 runtime is absent)',
     'libssh runtime: patched shared libssh 0.12.2 (ssh.dll)',
     'OpenSSL: statically linked into workflow-built libssh; verify this for other builds.',
     'This staging process does not publish or upload the package.'

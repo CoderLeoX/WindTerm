@@ -15,8 +15,27 @@ unambiguous `windeployqt.exe` match.
 `scripts/package-windows-x64.ps1` installs the Release application to a fresh
 staging directory, runs Qt 5.15 `windeployqt --release --compiler-runtime`,
 places `serial-session.exe` at the package root, copies the exact
-workflow-built `ssh.dll`, verifies the executable, required
-Qt modules, Windows platform plugin, MSVC runtime DLLs, and libssh DLL, then creates a ZIP. The
+workflow-built `ssh.dll`, verifies the executable, required Qt modules,
+Windows platform plugin, the `vc_redist.x64.exe` Microsoft Visual C++ runtime
+installer emitted by `windeployqt`, and libssh DLL, then creates a ZIP. If the
+target machine lacks the x64 Visual C++ runtime, run
+`vc_redist.x64.exe /install /passive /norestart` from an elevated PowerShell
+before the application; UAC elevation may be required. To check for an
+existing installation, use 64-bit PowerShell and inspect the `Installed` and
+`Version` values under
+`HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64`:
+
+```powershell
+$runtime = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
+$runtime.Installed -eq 1
+$runtime.Version
+```
+
+Microsoft documents this redistributable as the recommended central deployment
+path and maintains binary compatibility across the v14 toolsets
+([Microsoft deployment guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)).
+The smoke test does not install the redistributable; the hosted runner already
+has the MSVC runtime available. The
 staged runtime includes third-party notices and the source provenance ledger.
 The workflow's OpenSSL build uses static libraries for libssh, so the package
 does not copy OpenSSL DLLs; the script records this assumption and is not a
@@ -53,8 +72,15 @@ was therefore absent from the expected Qt root. The workflow installed
 `qmake.exe` at `D:\a\_temp\Qt\5.15.2\msvc2019_64\bin\qmake.exe` and reported
 that root as `QT_INSTALL_PREFIX`; its aqt command omitted `qttools`. The next
 candidate adds that pinned archive and resolves the tool beneath `QtRoot`.
-Run #52 did not reach startup smoke, create the ZIP, or run CTest. The corrected
-candidate has not yet had a second native run. Linux is a helper build/test target;
+Run #52 did not reach startup smoke, create the ZIP, or run CTest. Run [#53](https://github.com/CoderLeoX/WindTerm/actions/runs/48986769535)
+on the same runner built the application, installed `qttools`, found
+`bin\windeployqt.exe` beneath `QtRoot`, and completed Qt deployment. Staging
+then stopped because the packaging script expected loose `vcruntime140.dll`
+and `msvcp140.dll`; the observed Qt deployment instead included
+`vc_redist.x64.exe`, the documented MSVC runtime deployment form for this
+kit. This follow-up validates that installer and tells local users when to run
+it. Run #53 stopped before startup smoke, ZIP creation, or CTest; this candidate
+has not been natively rerun. Linux is a helper build/test target;
 the actual x64 staging and startup check must be validated by the native fixed
 workflow choice. The current repository does not yet pin a final release
 license/compliance selection, sign binaries, or publish packages. Do not
