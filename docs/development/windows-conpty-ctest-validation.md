@@ -302,7 +302,7 @@ budget for up to nine diagnostic scenarios is:
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to six shell cases (two pwsh; four cmd cases: minimal `/K`, minimal-plus-`=D:` `/K`, minimal `/C`, and minimal-plus-`=D:` `/C`) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 116.4s |
+| Up to six shell cases (two pwsh; four cmd cases: minimal `/K`, minimal `/K @echo` startup-marker, minimal `/C`, and minimal-plus-`=D:` `/C`) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 116.4s |
 | **Maximum bounded waits** |  | **178.5s** |
 
 The 240-second target timeout leaves about 61.5 seconds beyond those per-scenario
@@ -424,19 +424,40 @@ integration reported `The system cannot find the path specified.` and accepted
 no input. These results show environment-dependent `/C` output but do not
 explain the common `/K` early exit.
 
+Run #46 used the exact dependency-cache hit and built successfully; CTest again
+passed 13/15, with only the diagnostic and Local Shell integration failing.
+Its strict minimal-versus-minimal-plus-`=D:` preflight passed: the full snapshot
+had exactly one `=D:` item, minimal had none, other mappings were equal, and
+the copied value matched. Both `/K` cases exited 1 after about 12 ms, captured
+92 bytes, and failed before typed canary input with `path-not-found`. For `/C`,
+minimal captured the fixed marker (267 bytes), while minimal plus `=D:` did not
+(140 bytes); both still exited 1 with the same fixed error class. The
+production integration exited 1 before input, with zero accepted input bytes
+and ConPTY read EOF (`winerr=109`). Thus `=D:` changed the `/C` marker result in
+this controlled pair but did not explain or change `/K` early exit.
+
 The next diagnostic-only candidate uses at most nine scenarios: three controls,
-two pwsh cases, and four cmd cases. The cmd pair compares the existing minimal
-environment against the same minimal snapshot plus the one `=D:` entry copied
-from the full snapshot, for each of `/K` and `/C`. Within each pair, the
-executable, quoted command line, cwd, ConPTY, Job, startup flags, observation
-windows and gates remain identical; only the environment block changes. A
-strict preflight requires exactly one `=D:` entry in the full snapshot, none in
-the minimal snapshot, and identical mappings for every other variable. It also
-checks that the copied value matches the full snapshot. If any check fails,
-both `=D:` comparison cases are omitted and the report explicitly makes no
-causal claim. Run #45 remains the full-environment historical baseline; the
-candidate does not repeat its full-environment `/K` or `/C` scenarios, nor the
-previously tested `=C:`, `=D:`-removal or COMSPEC comparisons.
+two pwsh cases, and four cmd cases. It retains the minimal `/K` baseline and
+replaces the no-difference minimal-plus-`=D:` `/K` case with `/K @echo` and a
+fixed startup marker. This pair has the same executable, cwd, minimal
+environment, ConPTY, Job, startup flags and observation window; only the
+command arguments differ. No new environment variable is added. The startup
+marker is a distinct literal from the later typed-input canary. The candidate
+requires the startup marker to be observed while keeping the existing survival,
+typed input and typed-canary echo gates unchanged; it logs only marker
+seen/order booleans, canary state, exit/time/byte count and fixed error class.
+`before-path-error` is `yes`/`no` only when both tokens are present, otherwise
+`not-applicable`.
+
+The two `/C` cases retain the controlled environment comparison: minimal versus
+minimal plus the one `=D:` entry copied from the full snapshot. A strict
+preflight requires exactly one `=D:` entry in the full snapshot, none in the
+minimal snapshot, identical mappings for every other variable, and a matching
+copied value. If any check fails, both `/C` comparison cases are omitted and
+the report explicitly makes no causal claim. Run #45 remains the historical
+full-environment baseline; the candidate does not repeat its full-environment
+`/K` or `/C` scenarios, nor the previously tested `=C:`, `=D:`-removal or
+COMSPEC comparisons.
 
 Results include exit code, elapsed time, fixed-marker/canary match, captured
 byte count, and a fixed output classification: `path-not-found`, `other-output`,

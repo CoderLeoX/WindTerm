@@ -538,6 +538,8 @@ QStringList redactedDiagnosticArguments(const QStringList &arguments)
         }
         if (argument == QStringLiteral("--diagnostic-status-file"))
             redactNextPath = true;
+        argument.replace(QStringLiteral("WT_CMD_INITIAL_COMMAND_MARKER"),
+                         QStringLiteral("<fixed startup marker>"));
     }
     return redacted;
 }
@@ -585,6 +587,7 @@ struct Scenario {
     bool stdioPipe = false;
     QString workingDirectoryOverride;
     bool cmdStartupResultMarker = false;
+    bool cmdStartupCommandMarker = false;
     bool minimalCmdEnvironment = false;
     bool minimalCmdEnvironmentWithDriveD = false;
 };
@@ -857,11 +860,22 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
         const QByteArray expectedMarker("WT_CONPTY_WAIT_CONTROL_STARTED");
         const QByteArray expectedConOutMarker("WT_CONPTY_CONOUT_PROBE");
         const QByteArray expectedCmdCanary("WT_CMD_PERSISTENCE_CANARY");
+        const QByteArray expectedStartupCommandMarker("WT_CMD_INITIAL_COMMAND_MARKER");
         const QString decodedOutput = QString::fromLocal8Bit(raw);
         const bool markerFound = raw.contains(expectedMarker);
         const bool conOutMarkerFound = raw.contains(expectedConOutMarker);
         const bool cmdCanaryFound = decodedOutput.contains(
             QString::fromLatin1(expectedCmdCanary.constData(), expectedCmdCanary.size()));
+        const bool startupCommandMarkerFound = raw.contains(expectedStartupCommandMarker);
+        const QString pathError = QStringLiteral("The system cannot find the path specified.");
+        const int startupMarkerOffset = decodedOutput.indexOf(
+            QString::fromLatin1(expectedStartupCommandMarker.constData(),
+                                expectedStartupCommandMarker.size()), 0, Qt::CaseInsensitive);
+        const int pathErrorOffset = decodedOutput.indexOf(pathError, 0, Qt::CaseInsensitive);
+        const QString startupMarkerBeforePathError = startupMarkerOffset < 0 || pathErrorOffset < 0
+            ? QStringLiteral("not-applicable")
+            : (startupMarkerOffset < pathErrorOffset ? QStringLiteral("yes")
+                                                     : QStringLiteral("no"));
         QByteArray sideChannelRecord;
         bool sideChannelFileRead = false;
         if (scenario.controlChild && !sideChannelPath.isEmpty()) {
@@ -930,8 +944,16 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
                 .arg(processExited ? 1 : 0)
                 .arg(completedExitCode));
         }
-        if (scenario.cmdInputCanary || scenario.cmdStartupResultMarker) {
-            const QString pathError = QStringLiteral("The system cannot find the path specified.");
+        if (scenario.cmdStartupCommandMarker) {
+            events->add(QStringLiteral("cmd-startup-command-marker seen=%1 before-path-error=%2 "
+                                       "marker-bytes=%3 typed-canary=%4")
+                .arg(startupCommandMarkerFound ? 1 : 0)
+                .arg(startupMarkerBeforePathError)
+                .arg(expectedStartupCommandMarker.size())
+                .arg(cmdCanaryFound ? QStringLiteral("matched") : QStringLiteral("not-matched")));
+        }
+        if (scenario.cmdInputCanary || scenario.cmdStartupResultMarker
+            || scenario.cmdStartupCommandMarker) {
             const QString failureClass = raw.isEmpty()
                 ? QStringLiteral("no-output")
                 : (decodedOutput.contains(pathError, Qt::CaseInsensitive)
@@ -939,7 +961,8 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
             events->add(QStringLiteral("cmd-fixed-error-class=%1").arg(failureClass));
         }
         behavioralGateEvaluated = processWasCreated
-            && (scenario.controlChild || scenario.cmdStartupResultMarker || scenario.cmdInputCanary);
+            && (scenario.controlChild || scenario.cmdStartupResultMarker
+                || scenario.cmdStartupCommandMarker || scenario.cmdInputCanary);
         behavioralGatePassed = true;
         if (behavioralGateEvaluated && scenario.controlChild) {
             behavioralGatePassed = markerFound && sideChannelFileRead && writeStatus.present
@@ -956,6 +979,10 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
         } else if (behavioralGateEvaluated && scenario.cmdStartupResultMarker) {
             behavioralGatePassed = parentStartupConfigCheckPassed && cmdCanaryFound
                 && processExited && completedExitCode == 0;
+        } else if (behavioralGateEvaluated && scenario.cmdStartupCommandMarker) {
+            behavioralGatePassed = parentStartupConfigCheckPassed && startupCommandMarkerFound
+                && cmdCanaryWritePassed && cmdCanaryFound && cmdCanaryAliveThroughObservation
+                && !cmdCanaryInputContainsResult;
         } else if (behavioralGateEvaluated && scenario.cmdInputCanary) {
             behavioralGatePassed = parentStartupConfigCheckPassed && cmdCanaryWritePassed
                 && cmdCanaryFound && cmdCanaryAliveThroughObservation
@@ -980,8 +1007,15 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
                   << (scenario.inputProbe ? (inputProbePassed ? "passed" : "failed-or-incomplete") : "not-applicable")
                   << " cmd-input-canary="
                   << (scenario.cmdInputCanary ? (cmdCanaryFound ? "matched" : "not-matched") : "not-applicable")
+                  << " cmd-startup-marker="
+                  << (scenario.cmdStartupCommandMarker
+                          ? (startupCommandMarkerFound ? "seen" : "not-seen") : "not-applicable")
+                  << " cmd-startup-marker-before-path-error="
+                  << (scenario.cmdStartupCommandMarker
+                          ? startupMarkerBeforePathError.toUtf8().constData() : "not-applicable")
                   << " decoded-cmd-result-marker="
-                  << ((scenario.cmdInputCanary || scenario.cmdStartupResultMarker)
+                  << ((scenario.cmdInputCanary || scenario.cmdStartupResultMarker
+                       || scenario.cmdStartupCommandMarker)
                           ? (cmdCanaryFound ? "matched" : "not-matched") : "not-applicable")
                   << " process-exited=" << (processExited ? "yes" : "no")
                   << " process-exit-code=" << completedExitCode
@@ -1861,15 +1895,14 @@ int main(int argc, char **argv)
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
         cmdMinimalK.minimalCmdEnvironment = true;
         scenarios.push_back(cmdMinimalK);
-        if (driveDPairReady) {
-            Scenario cmdMinimalDriveDK = cmdMinimalK;
-            cmdMinimalDriveDK.label = QStringLiteral(
-                "cmd/conpty/product-quoted-keep-open/minimal-plus-drive-d-env/job");
-            cmdMinimalDriveDK.minimalCmdEnvironmentWithDriveD = true;
-            scenarios.push_back(cmdMinimalDriveDK);
-        } else {
-            std::cout << "SKIP: minimal versus minimal-plus-=D: pair is invalid; no causal evidence\n";
-        }
+        Scenario cmdMinimalKStartupMarker = cmdMinimalK;
+        cmdMinimalKStartupMarker.label = QStringLiteral(
+            "cmd/conpty/product-quoted-keep-open/minimal-env/initial-command-marker/job");
+        cmdMinimalKStartupMarker.arguments = {
+            QStringLiteral("/K"),
+            QStringLiteral("@echo WT_CMD_INITIAL_COMMAND_MARKER")};
+        cmdMinimalKStartupMarker.cmdStartupCommandMarker = true;
+        scenarios.push_back(cmdMinimalKStartupMarker);
 
         Scenario cmdCommandMarker{QStringLiteral(
             "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job"),
