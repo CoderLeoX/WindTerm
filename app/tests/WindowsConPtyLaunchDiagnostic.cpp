@@ -396,35 +396,14 @@ EnvironmentSnapshot minimalCmdEnvironmentSnapshot(const EnvironmentSnapshot &sou
     return snapshot;
 }
 
-bool sameWindowsPath(const QString &left, const QString &right);
-
-EnvironmentSnapshot environmentSnapshotWithOverride(const EnvironmentSnapshot &source,
-                                                     const QString &name,
-                                                     const QString &value)
+int environmentEntryCount(const EnvironmentSnapshot &snapshot, const QString &name)
 {
-    EnvironmentSnapshot snapshot = source;
-    if (!snapshot.valid || name.isEmpty() || name.contains(QLatin1Char('='))) {
-        snapshot.valid = false;
-        snapshot.error = QStringLiteral("Invalid environment override request");
-        return snapshot;
+    int count = 0;
+    for (const QString &entryName : snapshot.names) {
+        if (entryName.compare(name, Qt::CaseInsensitive) == 0)
+            ++count;
     }
-
-    const QString normalizedName = name.toUpper();
-    QString storedName;
-    for (const QString &existingName : snapshot.names) {
-        if (existingName.compare(name, Qt::CaseInsensitive) == 0) {
-            storedName = existingName;
-            break;
-        }
-    }
-    if (storedName.isEmpty()) {
-        storedName = name;
-        snapshot.names.append(storedName);
-    }
-    snapshot.variables.insert(normalizedName, value);
-    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
-    rebuildEnvironmentBlock(snapshot);
-    return snapshot;
+    return count;
 }
 
 bool environmentSnapshotsEqualExcept(const EnvironmentSnapshot &left,
@@ -441,25 +420,53 @@ bool environmentSnapshotsEqualExcept(const EnvironmentSnapshot &left,
     return leftValues == rightValues;
 }
 
-QString normalizedWindowsPath(QString path)
+EnvironmentSnapshot minimalCmdEnvironmentWithDriveD(const EnvironmentSnapshot &fullEnvironment,
+                                                     const EnvironmentSnapshot &minimalEnvironment,
+                                                     bool &fullHasSingleDriveEntry,
+                                                     bool &minimalHasNoDriveEntry,
+                                                     bool &otherMappingsEqual,
+                                                     bool &copiedValueMatches)
 {
-    path = path.trimmed();
-    if (path.size() >= 2 && path.front() == QLatin1Char('"')
-        && path.back() == QLatin1Char('"'))
-        path = path.mid(1, path.size() - 2);
-    QFileInfo info(path);
-    QString normalized = info.canonicalFilePath();
-    if (normalized.isEmpty())
-        normalized = info.absoluteFilePath();
-    return QDir::cleanPath(normalized);
-}
+    EnvironmentSnapshot snapshot = minimalEnvironment;
+    const QString driveName = QStringLiteral("=D:");
+    fullHasSingleDriveEntry = environmentEntryCount(fullEnvironment, driveName) == 1;
+    minimalHasNoDriveEntry = environmentEntryCount(minimalEnvironment, driveName) == 0;
+    otherMappingsEqual = false;
+    copiedValueMatches = false;
+    if (!fullEnvironment.valid || !minimalEnvironment.valid
+        || !fullHasSingleDriveEntry || !minimalHasNoDriveEntry) {
+        snapshot.valid = false;
+        snapshot.error = QStringLiteral("Drive-entry pair preflight failed");
+        return snapshot;
+    }
 
-bool sameWindowsPath(const QString &left, const QString &right)
-{
-    const QString normalizedLeft = normalizedWindowsPath(left);
-    const QString normalizedRight = normalizedWindowsPath(right);
-    return !normalizedLeft.isEmpty() && !normalizedRight.isEmpty()
-        && normalizedLeft.compare(normalizedRight, Qt::CaseInsensitive) == 0;
+    const auto sourceValue = fullEnvironment.variables.constFind(driveName.toUpper());
+    if (sourceValue == fullEnvironment.variables.cend()) {
+        snapshot.valid = false;
+        snapshot.error = QStringLiteral("Drive-entry pair value is unavailable");
+        return snapshot;
+    }
+    QString sourceName = driveName;
+    for (const QString &name : fullEnvironment.names) {
+        if (name.compare(driveName, Qt::CaseInsensitive) == 0) {
+            sourceName = name;
+            break;
+        }
+    }
+    snapshot.names.append(sourceName);
+    snapshot.variables.insert(driveName.toUpper(), sourceValue.value());
+    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
+    if (!rebuildEnvironmentBlock(snapshot))
+        return snapshot;
+
+    otherMappingsEqual = environmentSnapshotsEqualExcept(
+        minimalEnvironment, snapshot, driveName);
+    copiedValueMatches = snapshot.variables.value(driveName.toUpper()) == sourceValue.value();
+    if (!otherMappingsEqual || !copiedValueMatches) {
+        snapshot.valid = false;
+        snapshot.error = QStringLiteral("Drive-entry pair equality check failed");
+    }
+    return snapshot;
 }
 
 QString registryAutoRunPresence(HKEY hive, const wchar_t *hiveName)
@@ -577,10 +584,9 @@ struct Scenario {
     bool useStartfUseStdHandles = true;
     bool stdioPipe = false;
     QString workingDirectoryOverride;
-    QString environmentOverrideName;
-    QString environmentOverrideValue;
     bool cmdStartupResultMarker = false;
     bool minimalCmdEnvironment = false;
+    bool minimalCmdEnvironmentWithDriveD = false;
 };
 
 struct ScenarioResult {
@@ -924,6 +930,14 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
                 .arg(processExited ? 1 : 0)
                 .arg(completedExitCode));
         }
+        if (scenario.cmdInputCanary || scenario.cmdStartupResultMarker) {
+            const QString pathError = QStringLiteral("The system cannot find the path specified.");
+            const QString failureClass = raw.isEmpty()
+                ? QStringLiteral("no-output")
+                : (decodedOutput.contains(pathError, Qt::CaseInsensitive)
+                       ? QStringLiteral("path-not-found") : QStringLiteral("other-output"));
+            events->add(QStringLiteral("cmd-fixed-error-class=%1").arg(failureClass));
+        }
         behavioralGateEvaluated = processWasCreated
             && (scenario.controlChild || scenario.cmdStartupResultMarker || scenario.cmdInputCanary);
         behavioralGatePassed = true;
@@ -1176,15 +1190,38 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
         return finishScenario();
     }
     EnvironmentSnapshot launchEnvironment = productionEnvironment;
-    bool launchEnvironmentOverridePassed = true;
     if (scenario.minimalCmdEnvironment) {
         QStringList omittedOptionalNames;
         launchEnvironment = minimalCmdEnvironmentSnapshot(productionEnvironment,
                                                           omittedOptionalNames);
-        events->add(QStringLiteral("scenario-environment mode=minimal-from-production-qprocess-block "
-                                   "variable-count=%1 required-names=%2 included-names=%3 "
-                                   "omitted-optional-names=%4 values-copied-from-production=1 "
-                                   "values-logged=0 block=sorted-UTF16-double-NUL selection-error=%5")
+        if (scenario.minimalCmdEnvironmentWithDriveD) {
+            bool fullHasSingleDriveEntry = false;
+            bool minimalHasNoDriveEntry = false;
+            bool otherMappingsEqual = false;
+            bool copiedValueMatches = false;
+            const EnvironmentSnapshot minimalEnvironment = launchEnvironment;
+            launchEnvironment = minimalCmdEnvironmentWithDriveD(
+                productionEnvironment, minimalEnvironment, fullHasSingleDriveEntry,
+                minimalHasNoDriveEntry, otherMappingsEqual, copiedValueMatches);
+            events->add(QStringLiteral("scenario-environment mode=minimal-plus-drive-d "
+                                       "full-drive-d-count=%1 minimal-drive-d-count=%2 "
+                                       "other-mappings-equal=%3 copied-value-matches=%4 "
+                                       "variable-count=%5 values-logged=0 "
+                                       "block=sorted-UTF16-double-NUL pair-valid=%6")
+                .arg(environmentEntryCount(productionEnvironment, QStringLiteral("=D:")))
+                .arg(environmentEntryCount(minimalEnvironment, QStringLiteral("=D:")))
+                .arg(otherMappingsEqual ? 1 : 0)
+                .arg(copiedValueMatches ? 1 : 0)
+                .arg(launchEnvironment.names.size())
+                .arg(launchEnvironment.valid ? 1 : 0));
+        }
+        events->add(QStringLiteral("scenario-environment mode=%1 "
+                                   "variable-count=%2 required-names=%3 included-names=%4 "
+                                   "omitted-optional-names=%5 values-copied-from-production=1 "
+                                   "values-logged=0 block=sorted-UTF16-double-NUL selection-error=%6")
+            .arg(scenario.minimalCmdEnvironmentWithDriveD
+                     ? QStringLiteral("minimal-plus-drive-d-from-production-qprocess-block")
+                     : QStringLiteral("minimal-from-production-qprocess-block"))
             .arg(launchEnvironment.names.size())
             .arg(minimalCmdRequiredEnvironmentNames().join(QLatin1Char(',')))
             .arg(launchEnvironment.names.join(QLatin1Char(',')))
@@ -1192,27 +1229,6 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
             .arg(launchEnvironment.error));
         if (!launchEnvironment.valid) {
             recordFailure(QStringLiteral("scenario-minimal-environment-validation"), ERROR_INVALID_DATA);
-            cleanupBeforePumps();
-            return finishScenario();
-        }
-    } else if (!scenario.environmentOverrideName.isEmpty()) {
-        launchEnvironment = environmentSnapshotWithOverride(productionEnvironment,
-            scenario.environmentOverrideName, scenario.environmentOverrideValue);
-        const QString targetName = scenario.environmentOverrideName.toUpper();
-        const QString actualOverrideValue = launchEnvironment.variables.value(targetName);
-        const bool otherVariablesEqual = environmentSnapshotsEqualExcept(
-            productionEnvironment, launchEnvironment, scenario.environmentOverrideName);
-        const bool overrideValueMatches = actualOverrideValue == scenario.environmentOverrideValue;
-        launchEnvironmentOverridePassed = launchEnvironment.valid && otherVariablesEqual
-            && overrideValueMatches;
-        events->add(QStringLiteral("scenario-environment override-name=%1 variable-count=%2 "
-                                   "other-values-equal=%3 override-value-matches=%4")
-            .arg(scenario.environmentOverrideName)
-            .arg(launchEnvironment.names.size())
-            .arg(otherVariablesEqual ? 1 : 0)
-            .arg(overrideValueMatches ? 1 : 0));
-        if (!launchEnvironmentOverridePassed) {
-            recordFailure(QStringLiteral("scenario-environment-override-validation"), ERROR_INVALID_DATA);
             cleanupBeforePumps();
             return finishScenario();
         }
@@ -1806,6 +1822,28 @@ int main(int argc, char **argv)
         std::cerr << "FAIL: production-style environment differs from the parent snapshot\n";
         return 1;
     }
+    QStringList omittedOptionalNames;
+    const EnvironmentSnapshot minimalEnvironment = minimalCmdEnvironmentSnapshot(
+        productionEnvironment, omittedOptionalNames);
+    bool fullHasSingleDriveEntry = false;
+    bool minimalHasNoDriveEntry = false;
+    bool driveEntryOtherMappingsEqual = false;
+    bool driveEntryValueMatches = false;
+    const EnvironmentSnapshot minimalWithDriveD = minimalCmdEnvironmentWithDriveD(
+        productionEnvironment, minimalEnvironment, fullHasSingleDriveEntry,
+        minimalHasNoDriveEntry, driveEntryOtherMappingsEqual, driveEntryValueMatches);
+    const bool driveDPairReady = minimalEnvironment.valid && minimalWithDriveD.valid
+        && fullHasSingleDriveEntry && minimalHasNoDriveEntry
+        && driveEntryOtherMappingsEqual && driveEntryValueMatches;
+    std::cout << "cmd-drive-d-pair-preflight full-count="
+              << environmentEntryCount(productionEnvironment, QStringLiteral("=D:"))
+              << " minimal-count="
+              << environmentEntryCount(minimalEnvironment, QStringLiteral("=D:"))
+              << " full-single=" << (fullHasSingleDriveEntry ? 1 : 0)
+              << " minimal-absent=" << (minimalHasNoDriveEntry ? 1 : 0)
+              << " other-mappings-equal=" << (driveEntryOtherMappingsEqual ? 1 : 0)
+              << " copied-value-matches=" << (driveEntryValueMatches ? 1 : 0)
+              << " pair=" << (driveDPairReady ? "enabled" : "skipped") << '\n';
     std::vector<Scenario> scenarios;
     scenarios.push_back({QStringLiteral("control-child/no-job"), self, {}, true, false, 800});
     scenarios.push_back({QStringLiteral("control-child/job"), self, {}, true, true, 800});
@@ -1819,42 +1857,35 @@ int main(int argc, char **argv)
         std::cout << "SKIP: pwsh.exe not installed; PowerShell scenarios unavailable\n";
     }
     if (!cmd.isEmpty()) {
-        Scenario cmdBaseline{QStringLiteral("cmd/conpty/product-quoted-keep-open/job"),
+        Scenario cmdMinimalK{QStringLiteral("cmd/conpty/product-quoted-keep-open/minimal-env/job"),
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
-        scenarios.push_back(cmdBaseline);
-
-        Scenario cmdMinimalEnvironment = cmdBaseline;
-        cmdMinimalEnvironment.label = QStringLiteral(
-            "cmd/conpty/product-quoted-keep-open/minimal-env/job");
-        cmdMinimalEnvironment.minimalCmdEnvironment = true;
-        scenarios.push_back(cmdMinimalEnvironment);
-
-        const QString comspec = productionEnvironment.variables.value(QStringLiteral("COMSPEC"));
-        const bool comspecMatchesExecutable = !comspec.isEmpty() && sameWindowsPath(comspec, cmd);
-        std::cout << "cmd-comspec-preflight present=" << (!comspec.isEmpty() ? 1 : 0)
-                  << " matches-resolved-executable=" << (comspecMatchesExecutable ? 1 : 0)
-                  << '\n';
-        if (!comspecMatchesExecutable) {
-            Scenario cmdComspecOverride = cmdBaseline;
-            cmdComspecOverride.label = QStringLiteral("cmd/conpty/comspec-overridden-to-resolved-executable/job");
-            cmdComspecOverride.environmentOverrideName = QStringLiteral("COMSPEC");
-            cmdComspecOverride.environmentOverrideValue = cmd;
-            scenarios.push_back(cmdComspecOverride);
+        cmdMinimalK.minimalCmdEnvironment = true;
+        scenarios.push_back(cmdMinimalK);
+        if (driveDPairReady) {
+            Scenario cmdMinimalDriveDK = cmdMinimalK;
+            cmdMinimalDriveDK.label = QStringLiteral(
+                "cmd/conpty/product-quoted-keep-open/minimal-plus-drive-d-env/job");
+            cmdMinimalDriveDK.minimalCmdEnvironmentWithDriveD = true;
+            scenarios.push_back(cmdMinimalDriveDK);
         } else {
-            std::cout << "SKIP: COMSPEC already matches the resolved cmd.exe path; override case not added\n";
+            std::cout << "SKIP: minimal versus minimal-plus-=D: pair is invalid; no causal evidence\n";
         }
 
-        Scenario cmdCommandMarker{QStringLiteral("cmd/conpty/command-vector-cmd-c-echo-marker/job"),
+        Scenario cmdCommandMarker{QStringLiteral(
+            "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job"),
             cmd, {QStringLiteral("/C"),
                   QStringLiteral("echo %WT_CONPTY_DIAGNOSTIC_CANARY%")}, false, true, 1400};
         cmdCommandMarker.cmdStartupResultMarker = true;
+        cmdCommandMarker.minimalCmdEnvironment = true;
         scenarios.push_back(cmdCommandMarker);
 
-        Scenario cmdCommandMarkerMinimalEnvironment = cmdCommandMarker;
-        cmdCommandMarkerMinimalEnvironment.label = QStringLiteral(
-            "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job");
-        cmdCommandMarkerMinimalEnvironment.minimalCmdEnvironment = true;
-        scenarios.push_back(cmdCommandMarkerMinimalEnvironment);
+        if (driveDPairReady) {
+            Scenario cmdCommandMarkerDriveD = cmdCommandMarker;
+            cmdCommandMarkerDriveD.label = QStringLiteral(
+                "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-plus-drive-d-env/job");
+            cmdCommandMarkerDriveD.minimalCmdEnvironmentWithDriveD = true;
+            scenarios.push_back(cmdCommandMarkerDriveD);
+        }
     } else {
         std::cout << "FAIL: cmd.exe not found\n";
         return 1;

@@ -296,16 +296,16 @@ candidate also allowed a COMSPEC-only override when the original differed from
 the resolved executable; Run #27 found them equal and skipped that case.
 The diagnostic target has a 240-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for up to ten diagnostic scenarios is:
+budget for up to nine diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to seven shell cases (two pwsh; four fixed cmd cases: full-env `/K`, minimal-env `/K`, and two `/C`; one conditional `COMSPEC` cmd case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 135.8s |
-| **Maximum bounded waits** |  | **197.9s** |
+| Up to six shell cases (two pwsh; four cmd cases: minimal `/K`, minimal-plus-`=D:` `/K`, minimal `/C`, and minimal-plus-`=D:` `/C`) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 116.4s |
+| **Maximum bounded waits** |  | **178.5s** |
 
-The 240-second target timeout leaves about 42.1 seconds beyond those per-scenario
+The 240-second target timeout leaves about 61.5 seconds beyond those per-scenario
 waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
 wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
@@ -411,19 +411,42 @@ reached the marker but also exited 1. The production `/K` integration exited 1
 about 18 ms after `CreateProcessW`, accepted/wrote no input, and captured “The
 system cannot find the path specified.” The root cause remains unknown.
 
-The current diagnostic-only candidate keeps the product executable, quoted `/K`
-command line, cwd, ConPTY, Job, startup flags, observation window, and canary
-fixed. It compares the production-style environment block to the existing
-minimal environment snapshot, making the environment block the only changed
-launch input. Both cases use the same survival and canary gates. The already
-tested `=C:` and `=D:` scenarios are removed from the matrix, with their Run
-#44 results retained above. The diagnostic reports behavioral-gate
-failures separately from harness setup/create/drain/close failures; failed
-prompt/canary/marker gates remain CTest failures. The scenario maximum is ten,
-the conservative bounded-wait budget is 197.9 seconds, and the diagnostic
-CTest timeout remains 240 seconds. The Windows-only source still requires
-native compilation and execution; Linux does not compile it, and macOS has not
-been natively verified.
+Run #45 on Windows Server 2022/MSVC built successfully and passed 13/15 CTests;
+only `windows-conpty-launch-diagnostic` and
+`windows-local-shell-conpty-integration` failed. The dependency cache missed,
+provisioning completed, and the workflow saved the cache for a later run. This
+is the historical full-environment comparison. With 207 variables, `/K` exited 1 after about
+28 ms, captured 92 bytes, and exited before canary input. Full-environment
+`/C echo %WT_CONPTY_DIAGNOSTIC_CANARY%` exited 1 without its marker. The
+existing 13-variable minimal environment also produced `/K` exit 1 before
+input; its `/C` case captured the marker but still exited 1. The production
+integration reported `The system cannot find the path specified.` and accepted
+no input. These results show environment-dependent `/C` output but do not
+explain the common `/K` early exit.
+
+The next diagnostic-only candidate uses at most nine scenarios: three controls,
+two pwsh cases, and four cmd cases. The cmd pair compares the existing minimal
+environment against the same minimal snapshot plus the one `=D:` entry copied
+from the full snapshot, for each of `/K` and `/C`. Within each pair, the
+executable, quoted command line, cwd, ConPTY, Job, startup flags, observation
+windows and gates remain identical; only the environment block changes. A
+strict preflight requires exactly one `=D:` entry in the full snapshot, none in
+the minimal snapshot, and identical mappings for every other variable. It also
+checks that the copied value matches the full snapshot. If any check fails,
+both `=D:` comparison cases are omitted and the report explicitly makes no
+causal claim. Run #45 remains the full-environment historical baseline; the
+candidate does not repeat its full-environment `/K` or `/C` scenarios, nor the
+previously tested `=C:`, `=D:`-removal or COMSPEC comparisons.
+
+Results include exit code, elapsed time, fixed-marker/canary match, captured
+byte count, and a fixed output classification: `path-not-found`, `other-output`,
+or `no-output`. No raw shell text, environment values, executable/cwd paths or
+command-line paths are emitted. Behavioral prompt/canary/marker failures remain
+CTest failures and are reported separately from harness setup/create/drain/close
+failures. The scenario maximum is nine, the conservative bounded-wait budget is
+178.5 seconds, and the diagnostic CTest timeout remains 240 seconds. The
+Windows-only source still requires native compilation and execution; Linux does
+not compile it, and macOS has not been natively verified.
 ## Acceptance levels
 
 - **Build:** native Windows MSVC compiles the application and test targets.
