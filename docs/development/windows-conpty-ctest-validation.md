@@ -516,6 +516,90 @@ not change process arguments, handles, flags, environment, ordering, or error
 handling. It has not yet been compiled or run on Windows; Linux validation
 cannot compile this Windows-only path.
 
+## One-run FileIo ETW diagnostic spike
+
+The baseline is commit `1ddee0e8b82ceed2953c279bd0a9d1f0de657dd1`. In hosted
+Windows Run #50, the native app/test build succeeded and CTest passed 13/15;
+the only failures were `windows-conpty-launch-diagnostic` and
+`windows-local-shell-conpty-integration` ([run #50](https://github.com/CoderLeoX/WindTerm/actions/runs/48965056732)).
+The LocalShell audit reported a matching application token, valid environment
+block, ConPTY attribute present, null standard handles, and no impersonation
+token. `ResumeThread` returned prior suspend count 1; the first captured output
+was 92 bytes after 14 ms; the child exited with code 1 at 19 ms before input,
+and the output pump then observed EOF (`winerr=109`). These observations have
+not identified the failing path access or its cause.
+
+The current isolated spike adds a test-only ETW observer to the existing
+`windows-conpty-launch-diagnostic` CTest. It starts one named system-trace
+session before the selected minimal `/K` child is created. A session is treated
+as owned only after `StartTraceW` succeeds; if start fails because of access,
+capacity, or a name collision, the observer does not query or stop that
+session. The child is created suspended, its PID is assigned to the observer,
+and only then is `ResumeThread` called. This is intended to include startup
+file activity without changing the production `LocalShellWorker` launch.
+
+The observer consumes the system FileIo stream in memory and processes only
+FileIo Create (opcode 64) and OpEnd (opcode 76) records for that child PID.
+Provider, version, opcode, event metadata and required property names/types
+are checked before reading fields; malformed or unexpected schema makes the
+evidence invalid. Create and completion records are correlated by IRP. Bounded
+limits are 8,192 pre-PID callbacks, 1,024 target-PID events, 128 pending creates,
+16 failure records and 64 KiB per TDH property/metadata request. Any callback
+or ETW-reported event/buffer loss, limit overflow, unresolved create or failed
+stop/close invalidates the evidence.
+
+The session requests 64 KiB buffers, two minimum/four maximum buffers and
+`EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING`, then queries the actual properties.
+The reported configured buffer-pool ceiling is computed from the actual
+buffer size and maximum count, and evidence is invalid if the returned mode or
+values exceed the requested bounds. This is a bound on the configured ETW
+buffer pool only; it is not a claim about total OS or process memory. Microsoft
+documents that no-per-processor buffering changes the minimum reservation to
+at least two buffers, while ordinary mode can reserve two per logical
+processor, and that ETW may adjust requested buffer settings ([buffer
+properties](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties)).
+The named system-provider session model and its custom logger name/GUID follow
+the documented approach ([SystemTraceProvider
+session](https://learn.microsoft.com/en-us/windows/win32/etw/configuring-and-starting-a-systemtraceprovider-session)).
+FileIo event fields and the 64/76 opcodes follow Microsoft's [FileIo
+schema](https://learn.microsoft.com/en-us/windows/win32/etw/fileio), [Create
+record](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create) and
+[OpEnd record](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend).
+Session creation can be denied by runner privileges or system logger limits;
+the spike does not elevate, alter security settings, or install a driver, and
+such a denial is reported as unavailable evidence.
+
+Only a fixed coarse path category, NTSTATUS and counts may be reported. The
+observer does not log a path, leaf name, PID, handle, environment value, raw
+shell output or command line, and it does not write an ETL file. Path text is
+used transiently in memory only to select a category. The trace callback
+continues until the owned session is stopped; it has no cancellation path.
+`finish()` issues at most one stop for the owned session, requests consumer
+close, and joins the consumer thread. [`CloseTrace`](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-closetrace)
+returning `ERROR_CTX_CLOSE_PENDING` is treated as an accepted close request; validity
+still requires the consumer thread to finish and `ProcessTrace` to return
+`ERROR_SUCCESS`. `ERROR_CANCELLED` is not accepted as successful processing. A
+failed stop/close or incomplete join yields invalid/no evidence; the code does
+not retry stop, detach a thread, or act on an unowned session. Path-category
+matching normalizes separators before checking the `SystemRoot` alias and
+emits only a fixed category.
+
+Timing reports the capture window separately from stop/close/join cleanup and
+start-to-finish elapsed time. The 2.5-second capture-window threshold only
+invalidates a late result; it cannot interrupt a synchronous ETW API call.
+The existing 240-second CTest process timeout is the only outer process-level
+limit. If ETW stop or close blocks until that timeout, hosted-runner teardown
+contains the attempt but does not prove the logger was cleanly stopped. This
+spike is intended for one disposable hosted Windows run only; it is not a
+user-machine diagnostic and must not be retried if session cleanup is
+uncertain.
+
+This candidate has not been compiled or run on Windows. Linux cannot compile
+the Windows-only observer. Native validation must verify API behavior,
+privilege/session availability, actual queried buffer settings, schema fields,
+callback loss reporting, and successful owned-session cleanup. Until then,
+the ETW result is unverified and cannot establish a root cause.
+
 ## Acceptance levels
 
 - **Build:** native Windows MSVC compiles the application and test targets.

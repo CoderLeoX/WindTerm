@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 
 #include "../EnvironmentVariableNames.h"
+#include "WindowsFileIoEtwCapture.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -599,6 +600,7 @@ struct Scenario {
     bool cmdRawCommandTail = false;
     bool minimalCmdEnvironment = false;
     bool minimalCmdEnvironmentWithDriveD = false;
+    bool captureFileIoEtw = false;
 };
 
 struct ScenarioResult {
@@ -823,6 +825,7 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
     std::vector<std::thread> outputPumps;
     std::thread closeThread;
     QString sideChannelPath;
+    std::unique_ptr<WindowsFileIoEtwCapture> fileIoEtw;
     bool failed = false;
     bool behavioralPrerequisitePassed = true;
     bool behavioralGateEvaluated = false;
@@ -848,6 +851,11 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
         }
     };
     auto printResult = [&] {
+        if (fileIoEtw) {
+            fileIoEtw->finish();
+            for (const QString &line : fileIoEtw->report())
+                events->add(line);
+        }
         for (std::thread &pump : outputPumps) {
             if (!pump.joinable())
                 continue;
@@ -1366,6 +1374,16 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
         .arg(inheritHandles ? 1 : 0)
         .arg(startup.StartupInfo.dwFlags)
         .arg(stdHandlesNull ? 1 : 0));
+    if (scenario.captureFileIoEtw) {
+        try {
+            fileIoEtw = std::make_unique<WindowsFileIoEtwCapture>();
+            const bool traceStarted = fileIoEtw->start();
+            events->add(QStringLiteral("file-io-etw:observer-start=%1")
+                .arg(traceStarted ? QStringLiteral("ready") : QStringLiteral("unavailable")));
+        } catch (...) {
+            events->add(QStringLiteral("file-io-etw:observer-start=unavailable"));
+        }
+    }
     const BOOL processCreated = CreateProcessW(executablePath.c_str(),
         mutableCommand.data(), nullptr, nullptr, inheritHandles, creationFlags,
         environmentPointer,
@@ -1381,6 +1399,8 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
     process = processInfo.hProcess;
     primaryThread = processInfo.hThread;
     processWasCreated = true;
+    if (fileIoEtw)
+        fileIoEtw->setTargetProcessId(processInfo.dwProcessId);
     events->add(QStringLiteral("CreateProcessW:result=success pid=%1")
         .arg(processInfo.dwProcessId));
     closeHandle(inputRead);
@@ -1914,6 +1934,7 @@ int main(int argc, char **argv)
         Scenario cmdMinimalK{QStringLiteral("cmd/conpty/product-quoted-keep-open/minimal-env/job"),
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
         cmdMinimalK.minimalCmdEnvironment = true;
+        cmdMinimalK.captureFileIoEtw = true;
         scenarios.push_back(cmdMinimalK);
         Scenario cmdMinimalKStartupMarker = cmdMinimalK;
         cmdMinimalKStartupMarker.label = QStringLiteral(

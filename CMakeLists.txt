@@ -464,8 +464,11 @@ if(BUILD_TESTING)
     if(WIN32 AND LOCAL_SHELL_HAS_CONPTY)
         add_executable(windows-conpty-launch-diagnostic-tests
             app/tests/WindowsConPtyLaunchDiagnostic.cpp
+            app/tests/WindowsFileIoEtwCapture.cpp
+            app/tests/WindowsFileIoEtwCapture.h
         )
-        target_link_libraries(windows-conpty-launch-diagnostic-tests PRIVATE Qt5::Core)
+        target_link_libraries(windows-conpty-launch-diagnostic-tests PRIVATE
+            Qt5::Core Advapi32 Tdh Ole32)
         configure_windows_application_target(windows-conpty-launch-diagnostic-tests)
         add_test(NAME windows-conpty-launch-diagnostic
             COMMAND windows-conpty-launch-diagnostic-tests)
