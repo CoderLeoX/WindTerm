@@ -85,13 +85,10 @@ std::wstring quoteArgument(const std::wstring &value)
     return result;
 }
 
-std::wstring makeCommandLine(const QString &executable, const QStringList &arguments,
-                             bool quoteExecutableToken = true)
+std::wstring makeCommandLine(const QString &executable, const QStringList &arguments)
 {
-    // Quote every product argv token; the diagnostic can isolate argv[0] quoting.
-    const std::wstring executableToken = executable.toStdWString();
-    std::wstring result = quoteExecutableToken
-        ? quoteArgument(executableToken) : executableToken;
+    // Quote every product argv token.
+    std::wstring result = quoteArgument(executable.toStdWString());
     for (const QString &argument : arguments) {
         result.push_back(L' ');
         result += quoteArgument(argument.toStdWString());
@@ -430,6 +427,79 @@ EnvironmentSnapshot withoutDriveDCurrentDirectoryEntry(const EnvironmentSnapshot
     return snapshot;
 }
 
+bool isDriveCCurrentDirectoryVariableName(const QString &name)
+{
+    return name.compare(QStringLiteral("=C:"), Qt::CaseInsensitive) == 0;
+}
+
+bool sameWindowsPath(const QString &left, const QString &right);
+
+bool isAbsoluteCPath(const QString &path)
+{
+    return path.size() >= 3 && path.at(0).toUpper() == QLatin1Char('C')
+        && path.at(1) == QLatin1Char(':')
+        && (path.at(2) == QLatin1Char('\\') || path.at(2) == QLatin1Char('/'));
+}
+
+EnvironmentSnapshot withDriveCCurrentDirectory(const EnvironmentSnapshot &source,
+                                                const QString &workingDirectory,
+                                                bool &presentBefore,
+                                                bool &matchesWorkingDirectoryBefore,
+                                                bool &matchesWorkingDirectoryAfter)
+{
+    EnvironmentSnapshot snapshot = source;
+    presentBefore = false;
+    matchesWorkingDirectoryBefore = false;
+    matchesWorkingDirectoryAfter = false;
+    if (!source.valid || !isAbsoluteCPath(workingDirectory)) {
+        snapshot.valid = false;
+        snapshot.error = QStringLiteral("Diagnostic cwd is not an absolute C: path");
+        return snapshot;
+    }
+
+    QStringList driveCNames;
+    for (const QString &name : source.names) {
+        if (isDriveCCurrentDirectoryVariableName(name))
+            driveCNames.append(name);
+    }
+    if (driveCNames.size() > 1) {
+        snapshot.valid = false;
+        snapshot.error = QStringLiteral("Production environment has duplicate =C: entries");
+        return snapshot;
+    }
+
+    const QString key = QStringLiteral("=C:");
+    const QString normalizedName = key.toUpper();
+    presentBefore = driveCNames.size() == 1;
+    if (presentBefore) {
+        const auto value = source.variables.constFind(normalizedName);
+        if (value == source.variables.cend()) {
+            snapshot.valid = false;
+            snapshot.error = QStringLiteral("Production environment =C: entry has no parsed value");
+            return snapshot;
+        }
+        matchesWorkingDirectoryBefore = sameWindowsPath(value.value(), workingDirectory);
+    }
+
+    if (!presentBefore) {
+        snapshot.names.append(key);
+    } else {
+        for (QString &name : snapshot.names) {
+            if (isDriveCCurrentDirectoryVariableName(name)) {
+                name = key;
+                break;
+            }
+        }
+    }
+    snapshot.variables.insert(normalizedName, workingDirectory);
+    snapshot.names = sortedEnvironmentVariableNames(snapshot.names);
+    if (!rebuildEnvironmentBlock(snapshot))
+        return snapshot;
+    matchesWorkingDirectoryAfter = sameWindowsPath(
+        snapshot.variables.value(normalizedName), workingDirectory);
+    return snapshot;
+}
+
 EnvironmentSnapshot environmentSnapshotWithOverride(const EnvironmentSnapshot &source,
                                                      const QString &name,
                                                      const QString &value)
@@ -508,15 +578,6 @@ bool sameWindowsPath(const QString &left, const QString &right)
     const QString normalizedRight = normalizedWindowsPath(right);
     return !normalizedLeft.isEmpty() && !normalizedRight.isEmpty()
         && normalizedLeft.compare(normalizedRight, Qt::CaseInsensitive) == 0;
-}
-
-QString windowsSystemDirectory()
-{
-    std::vector<wchar_t> buffer(32768);
-    const UINT length = GetSystemDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
-    if (length == 0 || length >= buffer.size())
-        return {};
-    return QString::fromWCharArray(buffer.data(), static_cast<int>(length));
 }
 
 QString registryAutoRunPresence(HKEY hive, const wchar_t *hiveName)
@@ -604,7 +665,8 @@ struct Scenario {
     bool cmdStartupResultMarker = false;
     bool minimalCmdEnvironment = false;
     QString environmentEntryToRemove;
-    bool quoteExecutableToken = true;
+    bool matchDriveCCurrentDirectory = false;
+    bool redactLaunchPaths = false;
 };
 
 enum ControlStatusField : size_t {
@@ -1102,29 +1164,36 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         if (scenario.inputProbe)
             arguments << QStringLiteral("--diagnostic-input-probe");
     }
-    const std::wstring commandLine = makeCommandLine(
-        scenario.executable, arguments, scenario.quoteExecutableToken);
+    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
     const std::wstring executablePath = scenario.executable.toStdWString();
     const std::wstring workingDirectoryPath = effectiveWorkingDirectory.toStdWString();
-    events->add(QStringLiteral("executable=%1")
-        .arg(QDir::toNativeSeparators(scenario.executable)));
+    const QString loggedExecutable = scenario.redactLaunchPaths
+        ? QStringLiteral("<redacted>")
+        : QDir::toNativeSeparators(scenario.executable);
+    const QString loggedCommandLine = scenario.redactLaunchPaths
+        ? QStringLiteral("<redacted executable> %1").arg(arguments.join(QLatin1Char(' ')))
+        : wideString(commandLine);
+    const QString loggedWorkingDirectory = scenario.redactLaunchPaths
+        ? QStringLiteral("<redacted>")
+        : QDir::toNativeSeparators(effectiveWorkingDirectory);
+    events->add(QStringLiteral("executable=%1").arg(loggedExecutable));
     events->add(QStringLiteral("arguments=%1")
         .arg(arguments.join(QLatin1Char(' '))));
-    events->add(QStringLiteral("command-line=%1").arg(wideString(commandLine)));
+    events->add(QStringLiteral("command-line=%1").arg(loggedCommandLine));
+    events->add(QStringLiteral("CreateProcessW-application-name=explicit resolved executable"));
     if (scenario.cmdInputCanary) {
         const bool expectedSwitchPresent = scenario.arguments.contains(QStringLiteral("/K"));
-        events->add(QStringLiteral("cmd-switch-serialization=product-quoted argv0-quoted=%1 "
-                                   "expected-/K-present=%2 canary-assertion=required "
-                                   "launch-architecture=%3 startup-std-handles-flag=%4 "
-                                   "std-handle-layout=%5")
-            .arg(scenario.quoteExecutableToken ? 1 : 0)
+        events->add(QStringLiteral("cmd-switch-serialization=product-quoted argv0-quoted=1 "
+                                   "expected-/K-present=%1 canary-assertion=required "
+                                   "launch-architecture=%2 startup-std-handles-flag=%3 "
+                                   "std-handle-layout=%4")
             .arg(expectedSwitchPresent ? 1 : 0)
             .arg(scenario.stdioPipe ? QStringLiteral("stdio-pipes") : QStringLiteral("conpty"))
             .arg(scenario.stdioPipe || scenario.useStartfUseStdHandles ? 1 : 0)
             .arg(scenario.stdioPipe ? QStringLiteral("explicit-inherited-handles")
                                     : QStringLiteral("all-null")));
     }
-    events->add(QStringLiteral("cwd=%1").arg(QDir::toNativeSeparators(effectiveWorkingDirectory)));
+    events->add(QStringLiteral("cwd=%1").arg(loggedWorkingDirectory));
 
     const DWORD executableAttributes = GetFileAttributesW(executablePath.c_str());
     const DWORD executableAttributeError = executableAttributes == INVALID_FILE_ATTRIBUTES
@@ -1233,6 +1302,35 @@ bool runScenario(const Scenario &scenario, const QString &workingDirectory,
         if (!launchEnvironmentOverridePassed) {
             recordFailure(QStringLiteral("scenario-drive-D-environment-validation"),
                           ERROR_INVALID_DATA);
+            cleanupBeforePumps();
+            printResult();
+            return false;
+        }
+    } else if (scenario.matchDriveCCurrentDirectory) {
+        bool presentBefore = false;
+        bool matchesCwdBefore = false;
+        bool matchesCwdAfter = false;
+        launchEnvironment = withDriveCCurrentDirectory(productionEnvironment,
+            effectiveWorkingDirectory, presentBefore, matchesCwdBefore, matchesCwdAfter);
+        const bool cwdExists = QFileInfo(effectiveWorkingDirectory).isDir();
+        const bool otherValuesEqual = environmentSnapshotsEqualExcept(
+            productionEnvironment, launchEnvironment, QStringLiteral("=C:"));
+        launchEnvironmentOverridePassed = launchEnvironment.valid && cwdExists
+            && (!presentBefore || !matchesCwdBefore)
+            && matchesCwdAfter && otherValuesEqual;
+        events->add(QStringLiteral("scenario-environment mode=production-block-drive-C-entry-matches-cwd "
+                                   "drive-entry=C: present-before=%1 matches-cwd-before=%2 "
+                                   "cwd-exists=%3 variable-count=%4 matches-cwd-after=%5 "
+                                   "other-values-equal=%6 values-logged=0 "
+                                   "block=sorted-UTF16-double-NUL")
+            .arg(presentBefore ? 1 : 0)
+            .arg(matchesCwdBefore ? 1 : 0)
+            .arg(cwdExists ? 1 : 0)
+            .arg(launchEnvironment.names.size())
+            .arg(matchesCwdAfter ? 1 : 0)
+            .arg(otherValuesEqual ? 1 : 0));
+        if (!launchEnvironmentOverridePassed) {
+            recordFailure(QStringLiteral("scenario-drive-C-environment-validation"), ERROR_INVALID_DATA);
             cleanupBeforePumps();
             printResult();
             return false;
@@ -1807,13 +1905,6 @@ int main(int argc, char **argv)
     const QString self = currentExecutablePath();
     const QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh.exe"));
     const QString cmd = QStandardPaths::findExecutable(QStringLiteral("cmd.exe"));
-    const QString systemDirectory = windowsSystemDirectory();
-    const QString systemCmd = systemDirectory.isEmpty()
-        ? QString() : QDir(systemDirectory).filePath(QStringLiteral("cmd.exe"));
-    const bool systemCmdPathIsEligible = !systemCmd.isEmpty()
-        && QFileInfo(systemDirectory).isDir()
-        && sameWindowsPath(cmd, systemCmd)
-        && !cmd.contains(QLatin1Char(' '));
     std::cout << "ConPTY launch diagnostic metadata: "
               << "HKLM AutoRun " << registryAutoRunPresence(HKEY_LOCAL_MACHINE, L"HKLM").toUtf8().constData()
               << "; HKCU AutoRun " << registryAutoRunPresence(HKEY_CURRENT_USER, L"HKCU").toUtf8().constData()
@@ -1878,20 +1969,37 @@ int main(int argc, char **argv)
             cmd, {QStringLiteral("/K")}, false, true, 1400, false, true};
         scenarios.push_back(cmdBaseline);
 
-        std::cout << "cmd-argv0-quote-preflight system-cmd-path="
-                  << (systemCmdPathIsEligible ? 1 : 0)
-                  << " executable-path-has-spaces=" << (cmd.contains(QLatin1Char(' ')) ? 1 : 0)
-                  << " quote-comparison=" << (systemCmdPathIsEligible ? "added" : "none")
-                  << '\n';
-        if (systemCmdPathIsEligible) {
-            Scenario cmdUnquotedArgv0 = cmdBaseline;
-            cmdUnquotedArgv0.label = QStringLiteral(
-                "cmd/conpty/argv0-unquoted/product-quoted-keep-open/job");
-            cmdUnquotedArgv0.quoteExecutableToken = false;
-            scenarios.push_back(cmdUnquotedArgv0);
+        const bool cwdIsCDrive = isAbsoluteCPath(diagnosticCwd);
+        const bool cwdExists = QFileInfo(diagnosticCwd).isDir();
+        int driveCEntryCount = 0;
+        QString driveCValue;
+        for (const QString &name : productionEnvironment.names) {
+            if (isDriveCCurrentDirectoryVariableName(name)) {
+                ++driveCEntryCount;
+                driveCValue = productionEnvironment.variables.value(name.toUpper());
+            }
+        }
+        const bool driveCMatchesCwd = driveCEntryCount == 1
+            && sameWindowsPath(driveCValue, diagnosticCwd);
+        const bool driveCComparisonUseful = cwdIsCDrive && cwdExists
+            && driveCEntryCount <= 1 && !driveCMatchesCwd;
+        std::cout << "cmd-drive-C-current-directory-preflight entry-count="
+                  << driveCEntryCount
+                  << " present=" << (driveCEntryCount == 1 ? 1 : 0)
+                  << " matches-cwd=" << (driveCMatchesCwd ? 1 : 0)
+                  << " cwd-is-C-drive=" << (cwdIsCDrive ? 1 : 0)
+                  << " cwd-exists=" << (cwdExists ? 1 : 0)
+                  << " comparison=" << (driveCComparisonUseful ? "added" : "none")
+                  << " values-logged=0\n";
+        if (driveCComparisonUseful) {
+            Scenario cmdDriveCCurrentDirectory = cmdBaseline;
+            cmdDriveCCurrentDirectory.label = QStringLiteral(
+                "cmd/conpty/product-quoted-keep-open/drive-C-current-directory-matches-cwd/job");
+            cmdDriveCCurrentDirectory.matchDriveCCurrentDirectory = true;
+            cmdDriveCCurrentDirectory.redactLaunchPaths = true;
+            scenarios.push_back(cmdDriveCCurrentDirectory);
         } else {
-            std::cout << "SKIP: resolved executable is not a no-space system cmd.exe path; "
-                         "argv[0] quote comparison is not run\n";
+            std::cout << "SKIP: no useful exact =C: versus cwd comparison; this run provides no causal evidence\n";
         }
 
         const QString comspec = productionEnvironment.variables.value(QStringLiteral("COMSPEC"));

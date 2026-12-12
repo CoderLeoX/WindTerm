@@ -306,7 +306,7 @@ budget for up to eleven diagnostic scenarios is:
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to eight shell cases (two pwsh, five fixed cmd cases, one conditional COMSPEC case) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 155.2s |
+| Up to eight shell cases (two pwsh; three fixed cmd cases: `/K` baseline and two `/C`; three conditional cmd cases: `=C:` cwd entry, `COMSPEC`, and `=D:` entry) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 155.2s |
 | **Maximum bounded waits** |  | **217.3s** |
 
 The 240-second target timeout leaves about 22.7 seconds beyond those per-scenario
@@ -383,20 +383,46 @@ expected and parsed entries. The production `cmd.exe` still exited 1 about
 27 ms after creation, before input, so the environment-block serialization
 path is not the cause established by this evidence.
 
-The next candidate replaces the already-tested system-directory-CWD case with
-one argv[0] quoting comparison. It keeps the same system `cmd.exe` path (only
-when the resolved path matches the system `cmd.exe` and contains no spaces),
-`lpApplicationName`, `/K` argument (including its product-style quoting), cwd,
-environment, ConPTY, Job, startup flags, observation window, input canary, and
-survival/echo assertions. The only changed launch input is whether the
-command-line argv[0] executable token itself has surrounding quotes. This is
-not a production change. A different result would isolate argv[0] quoting as a
-candidate cause; identical early exits would rule out this specific
-distinction. The previously measured system-directory CWD comparison and the
-other prior routes are not repeated. The diagnostic scenario count and the
-240-second timeout remain unchanged (the existing maximum bounded-wait budget
-is 217.3 seconds). Linux builds do not compile this Windows-only diagnostic;
-the candidate still requires native Windows compilation and execution.
+Run #34 was based on `c8ddece` on Windows Server 2022. The native application
+build succeeded and CTest passed 13/15; only
+`windows-conpty-launch-diagnostic` and
+`windows-local-shell-conpty-integration` failed. In the production integration,
+`cmd.exe /K` was created and resumed, then exited with code 1 about 27 ms later
+before input (`accepted=0`, `written=0`); the captured text included
+`The system cannot find the path specified.`. The diagnostic's product-style
+`/K` baseline also exited 1 after about 28 ms. Its `/C echo` full-environment
+and minimal-environment cases both exited 1, although only the minimal case
+captured the fixed canary marker. The full-environment `/K` case with exactly
+`=D:` removed also exited 1. These results do not identify the failing path.
+
+The run8–run13 fixes are already ancestors of `c8ddece`; replaying them would
+not change this baseline. Prior Windows runs have also compared cwd,
+environment inheritance and constructed blocks, `COMSPEC`, `=D:`, `/D`,
+argv[0] quoting, startup handles, and ConPTY versus ordinary stdio pipes. The
+next candidate replaces the already-tested argv[0]-unquoted case with one
+special environment-entry comparison. It keeps the product executable and
+quoted `/K` command line, cwd, all ordinary environment entries, ConPTY, Job,
+startup flags, observation window, and survival/input-canary checks fixed. The
+comparison copies the production-style environment block and changes only
+`=C:`: it adds the entry if absent, or changes its value to the exact diagnostic
+cwd if present but different. A preflight requires the cwd to exist on C: and
+the existing entry count to be at most one. It logs only entry presence,
+whether the value matches cwd, cwd existence, and whether all other parsed
+environment values match; it never logs the environment value. For this
+scenario the executable, cwd, and command-line path fields use fixed redaction
+placeholders (the argument log retains `/K`); captured shell output is not
+printed, only fixed-marker status and byte counts. The path is used internally
+for launch and comparison but is not included in scenario events or failure
+output. If `=C:` is already present and matches cwd, the case is skipped because
+it would not change the block. A changed result would support this entry as a
+contributing factor, without identifying why; an unchanged result would rule
+out only this specific change. This is diagnostic-only and does not alter
+production startup. The argv[0] quoting comparison is removed because Run #32
+already showed quoted and unquoted argv[0] both exit 1. The scenario maximum
+remains eleven and the 240-second CTest timeout remains unchanged; the
+conservative bounded-wait budget remains 217.3 seconds. Linux builds do not
+compile this Windows-only diagnostic, so native Windows build and execution
+are still required.
 
 ## Acceptance levels
 
