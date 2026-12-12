@@ -483,6 +483,39 @@ timeout remains 240 seconds, leaving 42.1 seconds beyond the bounded waits for
 setup, logging, and cleanup. The Windows-only source still requires native
 compilation and execution; Linux does not compile it, and macOS has not been
 natively verified.
+
+## Production LocalShell launch-site telemetry
+
+The production `LocalShellWorker` now records a redacted snapshot immediately
+before `CreateProcessW`. This complements the diagnostic harness: the harness
+constructs its own process call from the CTest thread, while the product call
+runs through the actual worker path. The record compares the serialized first
+application token with the known `lpApplicationName` using a boolean only; it
+also records creation/startup flags, whether the ConPTY attribute was added,
+whether each supplied standard handle is null, `bInheritHandles`, and whether
+the selected working directory exists. Environment evidence reuses the
+existing double-NUL, UTF-16, parse, map-match, and entry-count audit. It does
+not emit executable/cwd paths, command-line text, environment names or values,
+or native handle values.
+
+The worker also reports the current thread impersonation-token state as
+`present`, `none`, or `unavailable`. Parent stdin/stdout/stderr are summarized
+by handle type (`null`, `invalid`, `char`, `pipe`, `disk`, or `unknown`) and a
+`GetConsoleMode` result (`yes`, `no`, or `unavailable`). These fields can reveal
+whether the real worker thread or parent standard-handle context differs from
+the harness without identifying a handle or path. `unavailable` means the
+query could not be made reliably; it is not inferred from another field.
+
+Existing startup stages retain the Job assignment and `ResumeThread` result;
+the output pump adds the first read byte count and elapsed time from backend
+startup (or records that no bytes arrived before the pump ended). The first
+observed child exit records the exit code when the query succeeds, otherwise
+`unavailable`, and elapsed time from the same startup origin. No output bytes
+or shell text are logged. This instrumentation is diagnostic only: it does
+not change process arguments, handles, flags, environment, ordering, or error
+handling. It has not yet been compiled or run on Windows; Linux validation
+cannot compile this Windows-only path.
+
 ## Acceptance levels
 
 - **Build:** native Windows MSVC compiles the application and test targets.

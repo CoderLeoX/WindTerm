@@ -138,6 +138,40 @@ bool validNativeHandle(HANDLE handle)
     return handle != nullptr && handle != INVALID_HANDLE_VALUE;
 }
 
+QString nativeHandleType(HANDLE handle)
+{
+    if (handle == nullptr)
+        return QStringLiteral("null");
+    if (handle == INVALID_HANDLE_VALUE)
+        return QStringLiteral("invalid");
+    switch (GetFileType(handle)) {
+    case FILE_TYPE_CHAR: return QStringLiteral("char");
+    case FILE_TYPE_PIPE: return QStringLiteral("pipe");
+    case FILE_TYPE_DISK: return QStringLiteral("disk");
+    default: return QStringLiteral("unknown");
+    }
+}
+
+QString consoleModeResult(HANDLE handle)
+{
+    if (!validNativeHandle(handle))
+        return QStringLiteral("unavailable");
+    DWORD mode = 0;
+    return GetConsoleMode(handle, &mode)
+        ? QStringLiteral("yes") : QStringLiteral("no");
+}
+
+QString currentThreadImpersonationToken()
+{
+    HANDLE token = nullptr;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+        CloseHandle(token);
+        return QStringLiteral("present");
+    }
+    return GetLastError() == ERROR_NO_TOKEN
+        ? QStringLiteral("none") : QStringLiteral("unavailable");
+}
+
 struct EnvironmentBlockAudit {
     bool doubleNulTerminated = false;
     bool utf16Valid = false;
@@ -748,13 +782,6 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     // Leave hStdInput/Output/Error null so the pseudoconsole supplies them.
     startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes;
-    PROCESS_INFORMATION processInfo{};
-    recordWindowsStage(backend,
-        QStringLiteral("create-process:launch-context executable=%1 cwd=%2 command-line=%3")
-            .arg(QDir::toNativeSeparators(executable))
-            .arg(QDir::toNativeSeparators(cwd.absolutePath()))
-            .arg(commandLine));
-    recordWindowsStage(backend, QStringLiteral("create-process:start suspended=1 inheritHandles=0"));
     const EnvironmentBlockAudit environmentAudit = auditWindowsEnvironmentBlock(
         environmentBlock, environment);
     recordWindowsStage(backend,
@@ -767,9 +794,43 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
             .arg(environmentAudit.mapMatches ? 1 : 0)
             .arg(static_cast<qulonglong>(environmentAudit.expectedEntries))
             .arg(static_cast<qulonglong>(environmentAudit.parsedEntries)));
+    PROCESS_INFORMATION processInfo{};
+    const QString serializedApplicationToken = quoteWindowsArgument(executable);
+    const bool applicationTokenMatches = commandLine == serializedApplicationToken
+        || commandLine.startsWith(serializedApplicationToken + QLatin1Char(' '));
+    const HANDLE parentStdin = GetStdHandle(STD_INPUT_HANDLE);
+    const HANDLE parentStdout = GetStdHandle(STD_OUTPUT_HANDLE);
+    const HANDLE parentStderr = GetStdHandle(STD_ERROR_HANDLE);
+    const DWORD creationFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
+        | CREATE_UNICODE_ENVIRONMENT;
+    recordWindowsStage(backend,
+        QStringLiteral("create-process:launch-audit app-token-match=%1 creation-flags=0x%2 "
+                       "startup-flags=0x%3 pseudoconsole-attribute=1 std-handles-null=%4,%5,%6 "
+                       "inherit-handles=0 cwd-exists=%7 impersonation-token=%8 "
+                       "env-pass=%9 env-double-nul=%10 env-utf16=%11 env-parsed=%12 "
+                       "env-map-match=%13 env-expected=%14 env-parsed-count=%15 "
+                       "parent-stdin=%16/%17 parent-stdout=%18/%19 parent-stderr=%20/%21")
+            .arg(applicationTokenMatches ? 1 : 0)
+            .arg(static_cast<qulonglong>(creationFlags), 0, 16)
+            .arg(static_cast<qulonglong>(startup.StartupInfo.dwFlags), 0, 16)
+            .arg(startup.StartupInfo.hStdInput == nullptr ? 1 : 0)
+            .arg(startup.StartupInfo.hStdOutput == nullptr ? 1 : 0)
+            .arg(startup.StartupInfo.hStdError == nullptr ? 1 : 0)
+            .arg(cwd.exists() ? 1 : 0)
+            .arg(currentThreadImpersonationToken())
+            .arg(environmentAudit.passed() ? 1 : 0)
+            .arg(environmentAudit.doubleNulTerminated ? 1 : 0)
+            .arg(environmentAudit.utf16Valid ? 1 : 0)
+            .arg(environmentAudit.entriesParsed ? 1 : 0)
+            .arg(environmentAudit.mapMatches ? 1 : 0)
+            .arg(static_cast<qulonglong>(environmentAudit.expectedEntries))
+            .arg(static_cast<qulonglong>(environmentAudit.parsedEntries))
+            .arg(nativeHandleType(parentStdin)).arg(consoleModeResult(parentStdin))
+            .arg(nativeHandleType(parentStdout)).arg(consoleModeResult(parentStdout))
+            .arg(nativeHandleType(parentStderr)).arg(consoleModeResult(parentStderr)));
+    recordWindowsStage(backend, QStringLiteral("create-process:start suspended=1"));
     const BOOL created = CreateProcessW(executable.toStdWString().c_str(), mutableCommand.data(),
-        nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
-            | CREATE_UNICODE_ENVIRONMENT,
+        nullptr, nullptr, FALSE, creationFlags,
         environmentBlock.data(), cwd.absolutePath().toStdWString().c_str(),
         &startup.StartupInfo, &processInfo);
     DeleteProcThreadAttributeList(attributes);
@@ -866,6 +927,7 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
     backend->outputPump = std::thread([backend] {
         recordWindowsStage(backend, QStringLiteral("output-pump:start"));
         char buffer[16 * 1024];
+        bool firstOutputRecorded = false;
         for (;;) {
             DWORD count = 0;
             const BOOL readOk = ReadFile(backend->outputRead, buffer, sizeof(buffer), &count, nullptr);
@@ -879,6 +941,14 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
                     .arg(readOk ? 1 : 0).arg(count).arg(error));
                 break;
             }
+            if (!firstOutputRecorded) {
+                firstOutputRecorded = true;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - backend->startupStarted).count();
+                recordWindowsStage(backend,
+                    QStringLiteral("first-output bytes=%1 elapsed-ms=%2")
+                        .arg(count).arg(elapsed));
+            }
             std::lock_guard<std::mutex> lock(backend->mutex);
             if (backend->rxSealed) {
                 backend->rxDropped += count;
@@ -890,6 +960,12 @@ void LocalShellWorker::startSession(quint64 generation, const QString &shell,
             backend->rxDropped += count - keep;
             if (keep < count)
                 backend->rxDroppedTotal->fetch_add(count - keep, std::memory_order_relaxed);
+        }
+        if (!firstOutputRecorded) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - backend->startupStarted).count();
+            recordWindowsStage(backend,
+                QStringLiteral("first-output none elapsed-ms=%1").arg(elapsed));
         }
         closeNativeHandle(backend->outputRead);
         backend->outputEof.store(true, std::memory_order_release);
@@ -1208,11 +1284,18 @@ void LocalShellWorker::processWindowsIo()
         && WaitForSingleObject(backend->process, 0) == WAIT_OBJECT_0) {
         backend->processExited.store(true, std::memory_order_release);
         DWORD exitCode = STILL_ACTIVE;
-        if (GetExitCodeProcess(backend->process, &exitCode))
+        const bool exitCodeAvailable = GetExitCodeProcess(backend->process, &exitCode) != 0;
+        if (exitCodeAvailable)
             backend->processExitCode.store(exitCode, std::memory_order_release);
-        if (!backend->processExitStageRecorded.exchange(true, std::memory_order_acq_rel))
+        if (!backend->processExitStageRecorded.exchange(true, std::memory_order_acq_rel)) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - backend->startupStarted).count();
             recordWindowsStage(backend,
-                QStringLiteral("shell-process:signaled exit=%1").arg(exitCode));
+                QStringLiteral("shell-process:signaled exit=%1 elapsed-ms=%2")
+                    .arg(exitCodeAvailable ? QString::number(exitCode)
+                                           : QStringLiteral("unavailable"))
+                    .arg(elapsed));
+        }
     }
 
     if (!m_closing && backend->processExited.load(std::memory_order_acquire)) {
