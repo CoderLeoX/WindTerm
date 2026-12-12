@@ -1898,7 +1898,7 @@ int main(int argc, char **argv)
         Scenario cmdMinimalKStartupMarker = cmdMinimalK;
         cmdMinimalKStartupMarker.label = QStringLiteral(
             "cmd/conpty/product-quoted-keep-open/minimal-env/initial-command-marker/job");
-        cmdMinimalKStartupMarker.arguments = {
+        cmdMinimalKStartupMarker.arguments = QStringList{
             QStringLiteral("/K"),
             QStringLiteral("@echo WT_CMD_INITIAL_COMMAND_MARKER")};
         cmdMinimalKStartupMarker.cmdStartupCommandMarker = true;
