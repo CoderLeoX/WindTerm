@@ -1,4 +1,13 @@
-# Windows native ConPTY CTest validation
+# Historical Windows ConPTY diagnostic record
+
+This file preserves evidence from earlier candidates, including the
+ETW-backed `windows-conpty-launch-diagnostic` experiment. Both
+`windows-conpty-launch-diagnostic` and the functional
+`windows-local-shell-conpty-integration` remain registered in this candidate's
+full CTest suite. The package-only workflow choice builds only the application
+target and skips CTest, so neither test runs in that mode. Historical test
+counts and ETW observations below refer to the candidates and runs named in
+their sections.
 
 The ConPTY integration target and
 `app/tests/WindowsLocalShellIntegrationTests.cpp` are in the project. The

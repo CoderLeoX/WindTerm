@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       test_suite:
-        description: CTest suite to run after the complete native Windows build
+        description: Full CTest, fixed targeted CTest, or Windows x64 package smoke after native build
         type: choice
         options:
           - full
@@ -30,6 +30,7 @@ on:
           - terminal-middle-click-paste-v1
           - terminal-right-click-paste-v1
           - session-tab-color-v1
+          - windows-x64-package-v1
         default: full
         required: true
 
@@ -587,8 +588,8 @@ jobs:
             $registeredTestNames = @($registeredTests | ForEach-Object { ($_ -split ':\s*', 2)[1] })
             "WINDOWS_CTEST_COUNT=$($registeredTestNames.Count)"
             "WINDOWS_CTEST_NAMES=$($registeredTestNames -join ',')"
-            "WINDOWS_CONPTY_DIAGNOSTIC_CTEST_TIMEOUT_SECONDS=240"
             "WINDOWS_LOCAL_SHELL_CONPTY_CTEST_TIMEOUT_SECONDS=120"
+            "WINDOWS_CONPTY_DIAGNOSTIC_CTEST_TIMEOUT_SECONDS=240"
             # This fixed Windows subset is checked against the names registered
             # by the CMake configuration immediately above.
             $expectedWindowsTests = @(
@@ -671,7 +672,7 @@ jobs:
             ${{ runner.temp }}\deps\libssh-install
           key: ${{ steps.dependency-toolchain.outputs.dependency-cache-key }}
 
-      - name: Build complete application and test targets
+      - name: Build selected Windows application and test targets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -679,7 +680,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'Application build'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1', 'terminal-middle-click-paste-v1', 'terminal-right-click-paste-v1', 'session-tab-color-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1', 'terminal-middle-click-paste-v1', 'terminal-right-click-paste-v1', 'session-tab-color-v1', 'windows-x64-package-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             "TEST_SUITE=$env:TEST_SUITE"
@@ -691,7 +692,13 @@ jobs:
               if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
             }
             $env:PATH = "$(Join-Path $env:QT_ROOT 'bin');$(Join-Path $env:LIBSSH_PREFIX 'bin');$env:PATH"
-            cmake --build $env:APP_BUILD --config $buildSpec.libssh.configuration --parallel
+            if ($env:TEST_SUITE -eq 'windows-x64-package-v1') {
+              'NATIVE_BUILD_MODE=application-target-only'
+              cmake --build $env:APP_BUILD --config $buildSpec.libssh.configuration --target serial-session --parallel
+            } else {
+              'NATIVE_BUILD_MODE=complete-application-and-test-targets'
+              cmake --build $env:APP_BUILD --config $buildSpec.libssh.configuration --parallel
+            }
             if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
             'NATIVE_BUILD_RESULT=PASS'
           } catch {
@@ -701,7 +708,32 @@ jobs:
             throw
           } finally { Stop-Transcript }
 
+      - name: Stage and smoke-test Windows x64 runtime package
+        if: success() && inputs.test_suite == 'windows-x64-package-v1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:QT_ROOT = Join-Path $env:RUNNER_TEMP 'Qt\5.15.2\msvc2019_64'
+          $packageOutput = Join-Path $env:RUNNER_TEMP 'windterm-package-output'
+          Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
+          try {
+            $vsDevCmd = Join-Path $env:VS_ROOT 'Common7\Tools\VsDevCmd.bat'
+            $vsEnv = & $env:ComSpec /d /s /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -vcvars_ver=14.29 >nul && set"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not load the x64 MSVC v142 environment for package staging.' }
+            foreach ($line in $vsEnv) {
+              if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
+            }
+            $env:PATH = "$(Join-Path $env:QT_ROOT 'bin');$(Join-Path $env:LIBSSH_PREFIX 'bin');$env:PATH"
+            & (Join-Path $env:GITHUB_WORKSPACE 'scripts\package-windows-x64.ps1') `
+              -BuildDirectory $env:APP_BUILD -QtRoot $env:QT_ROOT `
+              -LibsshBin (Join-Path $env:LIBSSH_PREFIX 'bin') `
+              -OutputDirectory $packageOutput -StartupSmokeTest
+            if ($LASTEXITCODE -ne 0) { throw 'Windows x64 package staging/smoke check failed.' }
+            'CTEST_MODE=NOT_RUN_PACKAGE_ONLY'
+          } finally { Stop-Transcript }
+
       - name: Run selected CTest suite
+        if: success() && inputs.test_suite != 'windows-x64-package-v1'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -709,7 +741,7 @@ jobs:
           Start-Transcript -Path (Join-Path $env:LOG_ROOT 'run-transcript.txt') -Append
           $stage = 'CTest'
           try {
-            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1', 'terminal-middle-click-paste-v1', 'terminal-right-click-paste-v1', 'session-tab-color-v1') -notcontains $env:TEST_SUITE) {
+            if (@('full', 'terminal-mouse-reporting', 'application-state-autosave-v1', 'close-right-tabs-v1', 'terminal-color-scheme-v1', 'terminal-middle-click-paste-v1', 'terminal-right-click-paste-v1', 'session-tab-color-v1', 'windows-x64-package-v1') -notcontains $env:TEST_SUITE) {
               throw "Unsupported test suite choice '$env:TEST_SUITE'."
             }
             $buildSpec = ConvertFrom-Json -InputObject $env:DEPENDENCY_BUILD_SPEC_JSON -AsHashtable
