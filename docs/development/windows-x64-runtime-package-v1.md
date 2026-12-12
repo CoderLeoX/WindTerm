@@ -3,7 +3,12 @@
 This is a clean-room package layout for the current application. It does not
 claim to reproduce WindTerm's installer, directory layout, defaults, or
 runtime behavior. The native workflow uses its existing Windows Server 2022,
-MSVC x64, Qt 5.15.2, and patched shared libssh 0.12.2 build chain.
+MSVC x64, Qt 5.15.2, and patched shared libssh 0.12.2 build chain. The
+workflow installs the pinned `qtbase`, `qtserialport`, and `qttools` archives;
+[Qt's deployment documentation](https://doc.qt.io/archives/qt-5.15/windows-deployment.html)
+places `windeployqt` under `QTDIR/bin`. The
+package script searches only beneath the resolved `QtRoot` and requires one
+unambiguous `windeployqt.exe` match.
 
 ## Package contents
 
@@ -40,7 +45,16 @@ rerun them.
 
 ## Status and release limits
 
-This candidate has not yet run on Windows. Linux is a helper build/test target;
+Windows run [#52](https://github.com/CoderLeoX/WindTerm/actions/runs/48984592907)
+on Windows Server 2022 built the application target successfully, but package
+staging stopped before deployment: the workflow installed `qtbase` and
+`qtserialport`, while its archive listing also showed `qttools`; `windeployqt`
+was therefore absent from the expected Qt root. The workflow installed
+`qmake.exe` at `D:\a\_temp\Qt\5.15.2\msvc2019_64\bin\qmake.exe` and reported
+that root as `QT_INSTALL_PREFIX`; its aqt command omitted `qttools`. The next
+candidate adds that pinned archive and resolves the tool beneath `QtRoot`.
+Run #52 did not reach startup smoke, create the ZIP, or run CTest. The corrected
+candidate has not yet had a second native run. Linux is a helper build/test target;
 the actual x64 staging and startup check must be validated by the native fixed
 workflow choice. The current repository does not yet pin a final release
 license/compliance selection, sign binaries, or publish packages. Do not

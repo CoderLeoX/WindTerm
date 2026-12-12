@@ -43,8 +43,18 @@ if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) { throw 'Install
 $exe = Join-Path $stage 'serial-session.exe'
 Move-Item -LiteralPath $installedExe -Destination $exe
 Remove-Item -LiteralPath (Join-Path $stage 'bin') -Recurse -Force
-$windeployqt = Join-Path $qt 'bin\windeployqt.exe'
-if (-not (Test-Path -LiteralPath $windeployqt -PathType Leaf)) { throw 'Pinned Qt windeployqt.exe is missing.' }
+$qtPrefix = $qt.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+$deployTools = @(Get-ChildItem -LiteralPath $qt -Filter 'windeployqt.exe' -File -Recurse -ErrorAction Stop)
+$deployTools = @($deployTools | Where-Object {
+    $resolvedTool = (Resolve-Path -LiteralPath $_.FullName).Path
+    $resolvedTool.StartsWith($qtPrefix, [StringComparison]::OrdinalIgnoreCase)
+})
+if ($deployTools.Count -ne 1) {
+    throw "Expected exactly one windeployqt.exe inside QtRoot; found $($deployTools.Count)."
+}
+$windeployqt = (Resolve-Path -LiteralPath $deployTools[0].FullName).Path
+$relativeDeployTool = $windeployqt.Substring($qtPrefix.Length)
+"QT_WINDEPLOYQT_RELATIVE_PATH=$relativeDeployTool"
 
 & $windeployqt --release --compiler-runtime --dir $stage $exe
 if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed to deploy Qt libraries, platform plugin, and MSVC runtime.' }

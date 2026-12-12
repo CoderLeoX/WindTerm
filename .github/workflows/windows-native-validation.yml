@@ -317,9 +317,10 @@ jobs:
             $qtArchives = (& $aqtExe list-qt windows desktop --archives 5.15.2 win64_msvc2019_64) -split '\s+'
             if ($LASTEXITCODE -ne 0) { throw 'Listing Qt archives failed.' }
             if ($qtArchives -notcontains 'qtserialport') { throw 'The official Qt archive list does not include qtserialport for the pinned MSVC kit.' }
+            if ($qtArchives -notcontains 'qttools') { throw 'The official Qt archive list does not include qttools for the pinned MSVC kit.' }
             "QT_ARCHIVES=$($qtArchives -join ',')"
-            & $aqtExe install-qt --outputdir $qtOutputRoot windows desktop 5.15.2 win64_msvc2019_64 --archives qtbase qtserialport
-            if ($LASTEXITCODE -ne 0) { throw 'Qt base and SerialPort archive installation failed.' }
+            & $aqtExe install-qt --outputdir $qtOutputRoot windows desktop 5.15.2 win64_msvc2019_64 --archives qtbase qtserialport qttools
+            if ($LASTEXITCODE -ne 0) { throw 'Qt base, SerialPort, and Tools archive installation failed.' }
             $qmake = Join-Path $env:QT_ROOT 'bin\qmake.exe'
             $qtVersion = (& $qmake -query QT_VERSION) -join ''
             if ($LASTEXITCODE -ne 0) { throw 'Could not query the installed Qt version with qmake.' }
@@ -329,6 +330,9 @@ jobs:
             $qtInstallPrefix = (& $qmake -query QT_INSTALL_PREFIX) -join ''
             if ($LASTEXITCODE -ne 0) { throw 'Could not query the Qt install prefix with qmake.' }
             "QT_INSTALL_PREFIX=$($qtInstallPrefix.Trim())"
+            $windeployqt = Join-Path $env:QT_ROOT 'bin\windeployqt.exe'
+            if (-not (Test-Path -LiteralPath $windeployqt -PathType Leaf)) { throw 'The installed Qt Tools archive did not provide windeployqt.exe under QT_ROOT\bin.' }
+            'QT_WINDEPLOYQT=present-under-QtRoot-bin'
             $serialPortCmakeConfig = Join-Path $env:QT_ROOT 'lib\cmake\Qt5SerialPort\Qt5SerialPortConfig.cmake'
             $serialPortHeader = Join-Path $env:QT_ROOT 'include\QtSerialPort\QSerialPort'
             if (-not (Test-Path -LiteralPath $serialPortCmakeConfig -PathType Leaf)) {
