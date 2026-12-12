@@ -96,6 +96,14 @@ std::wstring makeCommandLine(const QString &executable, const QStringList &argum
     return result;
 }
 
+std::wstring makeCmdRawTailCommandLine(const QString &executable,
+                                       const QString &rawCommandTail)
+{
+    std::wstring result = quoteArgument(executable.toStdWString());
+    result += rawCommandTail.toStdWString();
+    return result;
+}
+
 struct EnvironmentSnapshot {
     std::vector<wchar_t> block;
     QStringList names;
@@ -588,6 +596,7 @@ struct Scenario {
     QString workingDirectoryOverride;
     bool cmdStartupResultMarker = false;
     bool cmdStartupCommandMarker = false;
+    bool cmdRawCommandTail = false;
     bool minimalCmdEnvironment = false;
     bool minimalCmdEnvironmentWithDriveD = false;
 };
@@ -1141,17 +1150,23 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
         if (scenario.inputProbe)
             arguments << QStringLiteral("--diagnostic-input-probe");
     }
-    const std::wstring commandLine = makeCommandLine(scenario.executable, arguments);
+    const std::wstring commandLine = scenario.cmdRawCommandTail
+        ? makeCmdRawTailCommandLine(scenario.executable,
+                                    QStringLiteral(" /K @echo WT_CMD_INITIAL_COMMAND_MARKER"))
+        : makeCommandLine(scenario.executable, arguments);
     const std::wstring executablePath = scenario.executable.toStdWString();
     const std::wstring workingDirectoryPath = effectiveWorkingDirectory.toStdWString();
     const QStringList loggedArguments = redactedDiagnosticArguments(arguments);
     const QString loggedExecutable = QStringLiteral("<redacted executable>");
-    const QString loggedCommandLine = wideString(
-        makeCommandLine(loggedExecutable, loggedArguments));
+    const QString loggedArgumentsValue = scenario.cmdRawCommandTail
+        ? QStringLiteral("<redacted cmd raw tail>")
+        : loggedArguments.join(QLatin1Char(' '));
+    const QString loggedCommandLine = scenario.cmdRawCommandTail
+        ? QStringLiteral("%1 <redacted cmd raw tail>").arg(loggedExecutable)
+        : wideString(makeCommandLine(loggedExecutable, loggedArguments));
     const QString loggedWorkingDirectory = QStringLiteral("<redacted cwd>");
     events->add(QStringLiteral("executable=%1").arg(loggedExecutable));
-    events->add(QStringLiteral("arguments=%1")
-        .arg(loggedArguments.join(QLatin1Char(' '))));
+    events->add(QStringLiteral("arguments=%1").arg(loggedArgumentsValue));
     events->add(QStringLiteral("command-line=%1").arg(loggedCommandLine));
     events->add(QStringLiteral("CreateProcessW-application-name=explicit resolved executable"));
     if (scenario.cmdInputCanary) {
@@ -1165,6 +1180,11 @@ ScenarioResult runScenario(const Scenario &scenario, const QString &workingDirec
             .arg(scenario.stdioPipe || scenario.useStartfUseStdHandles ? 1 : 0)
             .arg(scenario.stdioPipe ? QStringLiteral("explicit-inherited-handles")
                                     : QStringLiteral("all-null")));
+    }
+    if (scenario.cmdRawCommandTail) {
+        events->add(QStringLiteral("cmd-command-tail-serialization=raw-cmd-tail ")
+                    + QStringLiteral("quoted-executable=1 intended-command-text-matches=1 ")
+                    + QStringLiteral("raw-tail-logged=0"));
     }
     events->add(QStringLiteral("cwd=%1").arg(loggedWorkingDirectory));
 
@@ -1903,6 +1923,12 @@ int main(int argc, char **argv)
             QStringLiteral("@echo WT_CMD_INITIAL_COMMAND_MARKER")};
         cmdMinimalKStartupMarker.cmdStartupCommandMarker = true;
         scenarios.push_back(cmdMinimalKStartupMarker);
+
+        Scenario cmdMinimalKRawTail = cmdMinimalKStartupMarker;
+        cmdMinimalKRawTail.label = QStringLiteral(
+            "cmd/conpty/raw-command-tail-keep-open/minimal-env/initial-command-marker/job");
+        cmdMinimalKRawTail.cmdRawCommandTail = true;
+        scenarios.push_back(cmdMinimalKRawTail);
 
         Scenario cmdCommandMarker{QStringLiteral(
             "cmd/conpty/command-vector-cmd-c-echo-marker/minimal-env/job"),

@@ -296,16 +296,16 @@ candidate also allowed a COMSPEC-only override when the original differed from
 the resolved executable; Run #27 found them equal and skipped that case.
 The diagnostic target has a 240-second CTest timeout; the integration test
 retains its separate 120-second timeout. A conservative serial worst-case
-budget for up to nine diagnostic scenarios is:
+budget for up to ten diagnostic scenarios is:
 
 | Scenarios | Per-scenario bounded waits | Subtotal |
 | --- | --- | ---: |
 | Two output controls | status 1.5s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 40.6s |
 | One stdin control | status 1.5s + input 1.2s + observe 0.8s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 21.5s |
-| Up to six shell cases (two pwsh; four cmd cases: minimal `/K`, minimal `/K @echo` startup-marker, minimal `/C`, and minimal-plus-`=D:` `/C`) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 116.4s |
-| **Maximum bounded waits** |  | **178.5s** |
+| Up to seven shell cases (two pwsh; five cmd cases: minimal `/K`, generic quoted-args `/K @echo` startup-marker, raw cmd-tail `/K @echo` startup-marker, minimal `/C`, and minimal-plus-`=D:` `/C`) | observe 1.4s + close grace 1s + process wait 5s + close wait 6s + EOF wait 6s | 135.8s |
+| **Maximum bounded waits** |  | **197.9s** |
 
-The 240-second target timeout leaves about 61.5 seconds beyond those per-scenario
+The 240-second target timeout leaves about 42.1 seconds beyond those per-scenario
 waits for setup, logging, and cleanup. Cmd's 300 ms survival check and marker
 wait run inside each existing 1.4-second observation window, so they add no
 separate timeout budget. The Windows workflow prints the same 240-second
@@ -430,24 +430,37 @@ Its strict minimal-versus-minimal-plus-`=D:` preflight passed: the full snapshot
 had exactly one `=D:` item, minimal had none, other mappings were equal, and
 the copied value matched. Both `/K` cases exited 1 after about 12 ms, captured
 92 bytes, and failed before typed canary input with `path-not-found`. For `/C`,
-minimal captured the fixed marker (267 bytes), while minimal plus `=D:` did not
-(140 bytes); both still exited 1 with the same fixed error class. The
+minimal did not emit the fixed marker (140 bytes), while minimal plus `=D:` did
+(267 bytes); both still exited 1 with the same fixed error class. The
 production integration exited 1 before input, with zero accepted input bytes
 and ConPTY read EOF (`winerr=109`). Thus `=D:` changed the `/C` marker result in
 this controlled pair but did not explain or change `/K` early exit.
 
-The next diagnostic-only candidate uses at most nine scenarios: three controls,
-two pwsh cases, and four cmd cases. It retains the minimal `/K` baseline and
-replaces the no-difference minimal-plus-`=D:` `/K` case with `/K @echo` and a
-fixed startup marker. This pair has the same executable, cwd, minimal
-environment, ConPTY, Job, startup flags and observation window; only the
-command arguments differ. No new environment variable is added. The startup
-marker is a distinct literal from the later typed-input canary. The candidate
-requires the startup marker to be observed while keeping the existing survival,
-typed input and typed-canary echo gates unchanged; it logs only marker
-seen/order booleans, canary state, exit/time/byte count and fixed error class.
-`before-path-error` is `yes`/`no` only when both tokens are present, otherwise
-`not-applicable`.
+Run #48 repeated those `/C` outcomes on a cache hit. The native app/test build
+passed and CTest passed 13/15; only the diagnostic and Local Shell integration
+failed. The generic quoted-args `/K @echo` startup-marker scenario exited 1
+after about 13 ms, captured 141 bytes, and did not emit its marker before the
+fixed path error. The minimal `/K` baseline exited 1 after about 12 ms with
+92 bytes before typed input. The production integration exited 1 before input,
+with zero accepted input bytes and ConPTY read EOF (`winerr=109`).
+
+The next diagnostic-only candidate uses at most ten scenarios: three controls,
+two pwsh cases, and five cmd cases. It retains both the minimal `/K` baseline
+and the generic quoted-args `/K @echo` startup-marker scenario, then adds a
+paired cmd-specific raw command-tail scenario. The generic and raw-tail cases
+use the same explicit `lpApplicationName` and executable, cwd, minimal
+environment, ConPTY, Job, startup flags, observation and input/canary gates.
+Both intend the same command text; the command line passed to `cmd.exe` differs,
+so its actual parsing result is what the experiment measures. Only
+command-line serialization changes: the generic
+case quotes every argument token, while the raw-tail case uses a quoted
+executable followed by the raw `/K @echo WT_CMD_INITIAL_COMMAND_MARKER` tail.
+The fixed startup marker remains distinct from the typed-input canary. The raw
+tail and its arguments are redacted from logs; the harness reports marker
+presence/order, typed-canary state, exit/time/byte count and fixed error class.
+Existing survival, typed-input, startup-marker and typed-canary failure gates
+remain unchanged. `before-path-error` is `yes`/`no` only when both tokens are
+present, otherwise `not-applicable`.
 
 The two `/C` cases retain the controlled environment comparison: minimal versus
 minimal plus the one `=D:` entry copied from the full snapshot. A strict
@@ -461,13 +474,15 @@ COMSPEC comparisons.
 
 Results include exit code, elapsed time, fixed-marker/canary match, captured
 byte count, and a fixed output classification: `path-not-found`, `other-output`,
-or `no-output`. No raw shell text, environment values, executable/cwd paths or
-command-line paths are emitted. Behavioral prompt/canary/marker failures remain
-CTest failures and are reported separately from harness setup/create/drain/close
-failures. The scenario maximum is nine, the conservative bounded-wait budget is
-178.5 seconds, and the diagnostic CTest timeout remains 240 seconds. The
-Windows-only source still requires native compilation and execution; Linux does
-not compile it, and macOS has not been natively verified.
+or `no-output`. No raw shell text, raw command arguments, environment values,
+executable/cwd paths or command-line paths are emitted. Behavioral
+prompt/canary/marker failures remain CTest failures and are reported separately
+from harness setup/create/drain/close failures. The scenario maximum is ten,
+the conservative bounded-wait budget is 197.9 seconds, and the diagnostic CTest
+timeout remains 240 seconds, leaving 42.1 seconds beyond the bounded waits for
+setup, logging, and cleanup. The Windows-only source still requires native
+compilation and execution; Linux does not compile it, and macOS has not been
+natively verified.
 ## Acceptance levels
 
 - **Build:** native Windows MSVC compiles the application and test targets.
