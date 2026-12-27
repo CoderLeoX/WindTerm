@@ -1,0 +1,521 @@
+diff --git a/app/lib/sentry.ts b/app/lib/sentry.ts
+index a474397261c69adae305d1052ff091fca036ecf8..644b690aca776082dfbf666c40ddcfd0b80c3437 100755
+--- a/app/lib/sentry.ts
++++ b/app/lib/sentry.ts
+@@ -1,19 +1,4 @@
+-const { init } = String(process.type) === 'main' ? require('@sentry/electron/dist/main') : require('@sentry/electron/dist/renderer')
+-
+-const SENTRY_DSN = 'https://4717a0a7ee0b4429bd3a0f06c3d7eec3@sentry.io/181876'
+-let release = null
+-try {
+-    release = require('electron').app.getVersion()
+-} catch {
+-    release = require('@electron/remote').app.getVersion()
+-}
+-
+-if (!process.env.TABBY_DEV) {
+-    init({
+-        dsn: SENTRY_DSN,
+-        release,
+-        integrations (integrations) {
+-            return integrations.filter(integration => integration.name !== 'Breadcrumbs')
+-        },
+-    })
+-}
++// Experimental fork: no third-party crash collector is configured or authorized.
++// Keep this module as a no-op for the main import and renderer preload.
++// Local main-process error logging is unchanged (errors.ts).
++export {}
+diff --git a/app/lib/window.ts b/app/lib/window.ts
+index 356026d9b08c072b3dc4f984a7e5c5aab3d12e72..18093238891fe726658c21bfa8939fdf80e8bb48 100644
+--- a/app/lib/window.ts
++++ b/app/lib/window.ts
+@@ -1,5 +1,4 @@
+ import * as glasstron from 'glasstron'
+-import { autoUpdater } from 'electron-updater'
+ import { Subject, Observable, debounceTime } from 'rxjs'
+ import { BrowserWindow, app, ipcMain, Rectangle, Menu, screen, BrowserWindowConstructorOptions, TouchBar, nativeImage, WebContents, nativeTheme } from 'electron'
+ import ElectronConfig = require('electron-config')
+@@ -540,35 +539,12 @@ export class Window {
+     }
+ 
+     private setupUpdater () {
+-        autoUpdater.autoDownload = true
+-        autoUpdater.autoInstallOnAppQuit = true
+-
+-        autoUpdater.on('update-available', () => {
+-            this.send('updater:update-available')
+-        })
+-
+-        autoUpdater.on('update-not-available', () => {
+-            this.send('updater:update-not-available')
+-        })
+-
+-        autoUpdater.on('error', err => {
+-            this.send('updater:error', err)
+-        })
+-
+-        autoUpdater.on('update-downloaded', () => {
+-            this.send('updater:update-downloaded')
+-        })
+-
++        // Retain the harmless IPC response contract for older renderers/plugins.
++        // The experimental fork must not contact or install from the upstream feed.
+         this.on('updater:check-for-updates', () => {
+-            // The error event above already informs the renderer. Handle the rejected promise too.
+-            void autoUpdater.checkForUpdates().catch(error => {
+-                console.warn('Update check failed', error)
+-            })
+-        })
+-
+-        this.on('updater:quit-and-install', () => {
+-            autoUpdater.quitAndInstall()
++            this.send('updater:update-not-available')
+         })
++        this.on('updater:quit-and-install', () => null)
+     }
+ 
+     private destroy () {
+diff --git a/tabby-core/src/components/appRoot.component.ts b/tabby-core/src/components/appRoot.component.ts
+index 8d6ab5a8f624aba6395b91a83a7e6fd577b7ac4c..6821dae886f0c844970a789ece7e967cf3ee53d6 100644
+--- a/tabby-core/src/components/appRoot.component.ts
++++ b/tabby-core/src/components/appRoot.component.ts
+@@ -153,7 +153,7 @@ export class AppRootComponent {
+             this.rightToolbarButtons = await this.getToolbarButtons(true)
+ 
+             setInterval(() => {
+-                if (this.config.store.enableAutomaticUpdates) {
++                if (this.updater.available && this.config.store.enableAutomaticUpdates) {
+                     this.updater.check().then(available => {
+                         this.updatesAvailable = available
+                     })
+diff --git a/tabby-core/src/components/welcomeTab.component.pug b/tabby-core/src/components/welcomeTab.component.pug
+index 11543e1616b7fc9c8bcf55223831287970564d10..29956f3f957b22fc526fd874b7bbcd8f93aa0aa8 100644
+--- a/tabby-core/src/components/welcomeTab.component.pug
++++ b/tabby-core/src/components/welcomeTab.component.pug
+@@ -61,8 +61,9 @@
+     .form-line
+         .header
+             .title(translate) Enable analytics
+-            .description(translate) Help track the number of Tabby installs across the world!
+-        toggle([(ngModel)]='config.store.enableAnalytics')
++            .description(*ngIf='analyticsAvailable') Optional project install and launch analytics.
++            .description(*ngIf='!analyticsAvailable') Analytics unavailable: no project collector is configured.
++        toggle(*ngIf='analyticsAvailable', [(ngModel)]='config.store.enableAnalytics')
+ 
+     .form-line
+         .header
+diff --git a/tabby-core/src/components/welcomeTab.component.ts b/tabby-core/src/components/welcomeTab.component.ts
+index 756167b4dc795472d3316c565f58061f65c4d936..2e06d7d5aad9aef9b18506a42d32c9de1b413f24 100644
+--- a/tabby-core/src/components/welcomeTab.component.ts
++++ b/tabby-core/src/components/welcomeTab.component.ts
+@@ -13,6 +13,7 @@ import { LocaleService } from '../services/locale.service'
+ })
+ export class WelcomeTabComponent extends BaseTabComponent {
+     enableGlobalHotkey = true
++    analyticsAvailable = !!process.env.WINDTERM_ANALYTICS_TOKEN?.trim()
+     allLanguages = LocaleService.allLanguages
+ 
+     constructor (
+diff --git a/tabby-core/src/configDefaults.yaml b/tabby-core/src/configDefaults.yaml
+index c6a763cafcf58538fa5adfcbb41ebb40a2bc76dc..7de06e6db54e266528102589fb85fda445447121 100644
+--- a/tabby-core/src/configDefaults.yaml
++++ b/tabby-core/src/configDefaults.yaml
+@@ -40,7 +40,7 @@ profileDefaults:
+   ssh:
+     disableDynamicTitle: true
+ recoverTabs: true
+-enableAnalytics: true
++enableAnalytics: false
+ enableWelcomeTab: true
+ electronFlags: []
+ enableAutomaticUpdates: false
+diff --git a/tabby-core/src/services/homeBase.service.ts b/tabby-core/src/services/homeBase.service.ts
+index 1196a0c53128ead560d1c1ad6daed7cc396611ba..752a3f6ab1a6251540eb405a52361d6bc038577c 100644
+--- a/tabby-core/src/services/homeBase.service.ts
++++ b/tabby-core/src/services/homeBase.service.ts
+@@ -9,6 +9,10 @@ export class HomeBaseService {
+     appVersion: string
+     mixpanel: any
+ 
++    get analyticsAvailable (): boolean {
++        return !!process.env.WINDTERM_ANALYTICS_TOKEN?.trim()
++    }
++
+     /** @hidden */
+     private constructor (
+         private config: ConfigService,
+@@ -18,7 +22,7 @@ export class HomeBaseService {
+     ) {
+         this.appVersion = platform.getAppVersion()
+ 
+-        if (this.config.store.enableAnalytics && !this.config.store.enableWelcomeTab) {
++        if (this.config.store.enableAnalytics === true && !this.config.store.enableWelcomeTab) {
+             this.enableAnalytics()
+         }
+     }
+@@ -45,10 +49,15 @@ export class HomeBaseService {
+     }
+ 
+     enableAnalytics (): void {
++        // An imported opt-in must never send data to the upstream project.
++        const token = process.env.WINDTERM_ANALYTICS_TOKEN?.trim()
++        if (this.config.store.enableAnalytics !== true || !token || process.env.TABBY_DEV) {
++            return
++        }
+         if (!window.localStorage.analyticsUserID) {
+             window.localStorage.analyticsUserID = uuidv4()
+         }
+-        this.mixpanel = (mixpanel as any).init('bb4638b0860eef14c04d4fbc5eb365fa')
++        this.mixpanel = (mixpanel as any).init(token)
+         if (!window.localStorage.installEventSent) {
+             this.mixpanel.track('freshInstall', this.getAnalyticsProperties())
+             window.localStorage.installEventSent = true
+diff --git a/tabby-core/src/services/updater.service.ts b/tabby-core/src/services/updater.service.ts
+index d2cf428f7ae64c2da0110bd9332f54cae8d6079d..74e68db63c481df65fb6488b7cc2f7dea17c03bc 100644
+--- a/tabby-core/src/services/updater.service.ts
++++ b/tabby-core/src/services/updater.service.ts
+@@ -1,4 +1,5 @@
+ export abstract class UpdaterService {
++    readonly available: boolean = true
+     abstract check (): Promise<boolean>
+     abstract update (): Promise<void>
+ }
+diff --git a/tabby-core/test/experimentalPrivacy.test.mjs b/tabby-core/test/experimentalPrivacy.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b5d5c67a62c691d00103573baf7ad228531003c
+--- /dev/null
++++ b/tabby-core/test/experimentalPrivacy.test.mjs
+@@ -0,0 +1,130 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { createRequire } from 'node:module'
++
++const require = createRequire(import.meta.url)
++const ts = require('typescript')
++const root = new URL('../../', import.meta.url)
++const read = file => readFileSync(new URL(file, root), 'utf8')
++const decorators = { Injectable: () => x => x, Inject: () => () => undefined }
++
++function load (source, stubs = {}, environment = {}, window = {}, fetch = () => assert.fail('Unexpected fetch')) {
++    const { outputText } = ts.transpileModule(source, {
++        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true, experimentalDecorators: true },
++    })
++    const module = { exports: {} }
++    const isolatedRequire = name => {
++        assert.ok(Object.hasOwn(stubs, name), 'Unexpected module: ' + name)
++        return stubs[name]
++    }
++    new Function('require', 'module', 'exports', 'process', 'window', 'fetch', outputText)(
++        isolatedRequire, module, module.exports, { env: environment, platform: 'win32' }, window, fetch,
++    )
++    return module.exports
++}
++
++function analytics (enableAnalytics, environment = {}, storage = {}) {
++    const calls = []
++    const { HomeBaseService } = load(read('tabby-core/src/services/homeBase.service.ts'), {
++        '@angular/core': decorators,
++        mixpanel: { init: token => { calls.push(['init', token]); return { track: (...args) => calls.push(['track', ...args]) } } },
++        uuid: { v4: () => 'synthetic-uuid' },
++        './config.service': {},
++        '../api': { BOOTSTRAP_DATA: 'test' },
++    }, environment, { localStorage: storage })
++    const config = { store: { enableAnalytics, enableWelcomeTab: false } }
++    const service = new HomeBaseService(config, { getAppVersion: () => 'test-version', getOSRelease: () => 'test-os' }, {}, {})
++    return { service, calls, storage, config }
++}
++
++test('fresh defaults disable analytics and upstream automatic update preference', () => {
++    const defaults = read('tabby-core/src/configDefaults.yaml')
++    assert.match(defaults, /^enableAnalytics: false$/m)
++    assert.match(defaults, /^enableAutomaticUpdates: false$/m)
++})
++
++test('persisted analytics opt-in without an explicit project collector initializes nothing', () => {
++    for (const env of [{}, { WINDTERM_ANALYTICS_TOKEN: '' }, { WINDTERM_ANALYTICS_TOKEN: '   ' }]) {
++        const { service, calls, storage } = analytics(true, env)
++        assert.equal(service.analyticsAvailable, false)
++        service.enableAnalytics()
++        assert.deepEqual(calls, [])
++        assert.deepEqual(storage, {})
++    }
++})
++
++test('a collector alone cannot activate analytics; only boolean consent and configured collector may track', () => {
++    for (const value of [false, 'true', 'false', 1, undefined, null]) {
++        const { service, calls, storage } = analytics(value, { WINDTERM_ANALYTICS_TOKEN: 'test-project-token' })
++        service.enableAnalytics()
++        assert.deepEqual(calls, [])
++        assert.deepEqual(storage, {})
++    }
++    const { calls, service } = analytics(true, { WINDTERM_ANALYTICS_TOKEN: ' test-project-token ' })
++    assert.equal(service.analyticsAvailable, true)
++    assert.deepEqual(calls, [
++        ['init', 'test-project-token'],
++        ['track', 'freshInstall', { distinct_id: 'synthetic-uuid', platform: 'win32', os: 'test-os', version: 'test-version' }],
++        ['track', 'launch', { distinct_id: 'synthetic-uuid', platform: 'win32', os: 'test-os', version: 'test-version' }],
++    ])
++})
++
++test('development analytics stays inert even if config and project collector are enabled', () => {
++    const { calls } = analytics(true, { WINDTERM_ANALYTICS_TOKEN: 'test-project-token', TABBY_DEV: '1' })
++    assert.deepEqual(calls, [])
++})
++
++test('normal packaged main/preload crash integration is inert and retains local error logger', () => {
++    const sentry = read('app/lib/sentry.ts')
++    for (const type of ['main', 'renderer']) {
++        assert.deepEqual(load(sentry, {}, { type }), {})
++    }
++    assert.doesNotMatch(sentry, /sentry\.io|@sentry\/electron|\.init\(/i)
++    assert.match(read('app/lib/errors.ts'), /main-process-errors\.log/)
++    assert.match(read('app/lib/index.ts'), /import '\.\/sentry'/)
++    assert.match(read('app/lib/window.ts'), /preload: path\.join\(__dirname, 'sentry\.js'\)/)
++})
++
++test('old auto-update true cannot trigger runtime network; manual check and apply inert', async () => {
++    class UpdaterService { available = true }
++    const { ElectronUpdaterService } = load(read('tabby-electron/src/services/updater.service.ts'), {
++        '@angular/core': decorators, 'tabby-core': { UpdaterService },
++    })
++    let subscriptions = 0
++    const config = { store: { enableAutomaticUpdates: true }, ready$: { toPromise () { subscriptions++; return Promise.resolve() } } }
++    const updater = new ElectronUpdaterService({}, config, {}, {}, {})
++    assert.equal(updater.available, false)
++    assert.equal(await updater.check(), false)
++    await updater.update()
++    assert.equal(subscriptions, 0)
++})
++
++test('old renderer updater IPC still gets harmless unavailable response; installation no-op', () => {
++    const source = read('app/lib/window.ts')
++    assert.doesNotMatch(source, /from 'electron-updater'|autoUpdater\.checkForUpdates\(|autoUpdater\.quitAndInstall\(/)
++    const start = source.indexOf('    private setupUpdater () {')
++    const end = source.indexOf('\n    private destroy () {', start)
++    assert.ok(start >= 0 && end > start)
++    const method = source.slice(start, end)
++    const { Fixture } = load(`export class Fixture { ${method} }`)
++    const handlers = {}, responses = []
++    const fixture = new Fixture()
++    fixture.on = (name, handler) => { handlers[name] = handler }
++    fixture.send = name => responses.push(name)
++    fixture.setupUpdater()
++    handlers['updater:check-for-updates']()
++    handlers['updater:quit-and-install']()
++    assert.deepEqual(responses, ['updater:update-not-available'])
++})
++
++test('normal renderer uses production plugins and unavailable controls are labeled', () => {
++    assert.match(read('app/src/plugins.ts'), /resourcesPath, 'builtin-plugins'/)
++    assert.match(read('tabby-core/src/components/appRoot.component.ts'), /this\.updater\.available && this\.config\.store\.enableAutomaticUpdates/)
++    assert.match(read('tabby-core/src/components/welcomeTab.component.pug'), /Analytics unavailable/)
++    const settings = read('tabby-settings/src/components/settingsTab.component.pug')
++    assert.match(settings, /updater\.available && !updateAvailable/)
++    assert.match(settings, /No independent update feed is configured/)
++    assert.match(settings, /homeBase\.analyticsAvailable/)
++    assert.match(settings, /Updates unavailable in this experimental build/)
++})
+diff --git a/tabby-electron/src/services/updater.service.ts b/tabby-electron/src/services/updater.service.ts
+index 3b5431ba17560b44caf81a781879302283b8e42d..830abddca72c95acd66ed2924cc3dc5f9e32a813 100644
+--- a/tabby-electron/src/services/updater.service.ts
++++ b/tabby-electron/src/services/updater.service.ts
+@@ -1,138 +1,15 @@
+ import { Injectable } from '@angular/core'
++import { UpdaterService } from 'tabby-core'
+ 
+-import { Logger, LogService, ConfigService, UpdaterService, PlatformService, TranslateService } from 'tabby-core'
+-import { ElectronService } from '../services/electron.service'
+-
+-const UPDATES_URL = 'https://api.github.com/repos/eugeny/tabby/releases/latest'
+-
++/** No independently authorized update feed or signing policy exists yet. */
+ @Injectable()
+ export class ElectronUpdaterService extends UpdaterService {
+-    private logger: Logger
+-    private downloaded: Promise<boolean>
+-    private electronUpdaterAvailable = true
+-    private updateURL: string
+-
+-    constructor (
+-        log: LogService,
+-        config: ConfigService,
+-        private translate: TranslateService,
+-        private platform: PlatformService,
+-        private electron: ElectronService,
+-    ) {
+-        super()
+-        this.logger = log.create('updater')
+-
+-        if (process.platform === 'linux' || process.env.PORTABLE_EXECUTABLE_FILE) {
+-            this.electronUpdaterAvailable = false
+-            return
+-        }
+-
+-        this.electron.ipcRenderer.on('updater:update-available', () => {
+-            this.logger.info('Update available')
+-        })
+-
+-        this.electron.ipcRenderer.on('updater:update-not-available', () => {
+-            this.logger.info('No updates')
+-        })
+-
+-        this.electron.ipcRenderer.on('updater:error', err => {
+-            this.logger.error(err)
+-            this.electronUpdaterAvailable = false
+-        })
+-
+-        this.downloaded = new Promise<boolean>(resolve => {
+-            this.electron.ipcRenderer.once('updater:update-downloaded', () => resolve(true))
+-        })
+-
+-        config.ready$.toPromise().then(() => {
+-            if (config.store.enableAutomaticUpdates && this.electronUpdaterAvailable && !process.env.TABBY_DEV) {
+-                this.logger.debug('Checking for updates')
+-                try {
+-                    this.electron.ipcRenderer.send('updater:check-for-updates')
+-                } catch (e) {
+-                    this.electronUpdaterAvailable = false
+-                    this.logger.info('Electron updater unavailable, falling back', e)
+-                }
+-            }
+-        })
+-    }
++    readonly available = false
+ 
+     async check (): Promise<boolean> {
+-        if (this.electronUpdaterAvailable) {
+-            return new Promise((resolve, reject) => {
+-                // eslint-disable-next-line @typescript-eslint/init-declarations, prefer-const
+-                let cancel
+-                const onNoUpdate = () => {
+-                    cancel()
+-                    resolve(false)
+-                }
+-                const onUpdate = () => {
+-                    cancel()
+-                    resolve(this.downloaded)
+-                }
+-                const onError = (err) => {
+-                    cancel()
+-                    reject(err)
+-                }
+-                cancel = () => {
+-                    this.electron.ipcRenderer.off('updater:error', onError)
+-                    this.electron.ipcRenderer.off('updater:update-not-available', onNoUpdate)
+-                    this.electron.ipcRenderer.off('updater:update-available', onUpdate)
+-                }
+-                this.electron.ipcRenderer.on('updater:error', onError)
+-                this.electron.ipcRenderer.on('updater:update-not-available', onNoUpdate)
+-                this.electron.ipcRenderer.on('updater:update-available', onUpdate)
+-                try {
+-                    this.electron.ipcRenderer.send('updater:check-for-updates')
+-                } catch (e) {
+-                    this.electronUpdaterAvailable = false
+-                    this.logger.info('Electron updater unavailable, falling back', e)
+-                }
+-            })
+-
+-            this.electron.ipcRenderer.on('updater:update-available', () => {
+-                this.logger.info('Update available')
+-            })
+-
+-            this.electron.ipcRenderer.once('updater:update-not-available', () => {
+-                this.logger.info('No updates')
+-            })
+-
+-        } else {
+-            this.logger.debug('Checking for updates through fallback method.')
+-            const response = await fetch(UPDATES_URL)
+-            const data = await response.json()
+-            const version = data.tag_name.substring(1)
+-            if (this.electron.app.getVersion() !== version) {
+-                this.logger.info('Update available')
+-                this.updateURL = data.html_url
+-                return true
+-            }
+-            this.logger.info('No updates')
+-            return false
+-        }
+-        return this.downloaded
++        return false
+     }
+ 
+-    async update (): Promise<void> {
+-        if (!this.electronUpdaterAvailable) {
+-            await this.electron.shell.openExternal(this.updateURL)
+-        } else {
+-            if ((await this.platform.showMessageBox(
+-                {
+-                    type: 'warning',
+-                    message: this.translate.instant('Installing the update will close all tabs and restart Tabby.'),
+-                    buttons: [
+-                        this.translate.instant('Update'),
+-                        this.translate.instant('Cancel'),
+-                    ],
+-                    defaultId: 0,
+-                    cancelId: 1,
+-                },
+-            )).response === 0) {
+-                await this.downloaded
+-                this.electron.ipcRenderer.send('updater:quit-and-install')
+-            }
+-        }
+-    }
++    // eslint-disable-next-line @typescript-eslint/no-empty-function
++    async update (): Promise<void> { }
+ }
+diff --git a/tabby-settings/src/components/settingsTab.component.pug b/tabby-settings/src/components/settingsTab.component.pug
+index b9ff5b901ceddfc9cdad27515380bb56abcb5017..049755b349c7297bd1d31acc2dc5a745cc92f671 100644
+--- a/tabby-settings/src/components/settingsTab.component.pug
++++ b/tabby-settings/src/components/settingsTab.component.pug
+@@ -16,7 +16,7 @@
+                                 .text-muted {{homeBase.appVersion}}
+ 
+                                 button.btn.btn-secondary.mt-3.mb-2(
+-                                    *ngIf='!updateAvailable && hostApp.platform !== Platform.Web',
++                                    *ngIf='updater.available && !updateAvailable && hostApp.platform !== Platform.Web',
+                                     (click)='checkForUpdates()',
+                                     [disabled]='checkingForUpdate'
+                                 )
+@@ -26,12 +26,14 @@
+                                     span(translate) Check for updates
+ 
+                                 button.btn.btn-info.mt-3.mb-2(
+-                                    *ngIf='updateAvailable',
++                                    *ngIf='updater.available && updateAvailable',
+                                     (click)='updater.update()',
+                                 )
+                                     i.fas.fa-sync
+                                     span(translate) Update
+ 
++                                .text-muted.small.mt-2(*ngIf='!updater.available && hostApp.platform !== Platform.Web') Updates unavailable in this experimental build.
++
+                         .col-12.col-md-6
+                             .list-group.list-group-light.mb-5
+                                 button.list-group-item.list-group-item-action.link-card((click)='homeBase.reportBug()')
+@@ -82,8 +84,10 @@
+                     .form-line(*ngIf='hostApp.platform !== Platform.Web')
+                         .header
+                             .title(translate) Enable analytics
+-                            .description(translate) We're only tracking your Tabby and OS versions.
++                            .description(*ngIf='homeBase.analyticsAvailable') Optional project install and launch analytics.
++                            .description(*ngIf='!homeBase.analyticsAvailable') Analytics unavailable: no project collector is configured.
+                         toggle(
++                            *ngIf='homeBase.analyticsAvailable',
+                             [(ngModel)]='config.store.enableAnalytics',
+                             (ngModelChange)='saveConfiguration(true)',
+                         )
+@@ -91,8 +95,9 @@
+                     .form-line(*ngIf='hostApp.platform !== Platform.Web')
+                         .header
+                             .title(translate) Automatic Updates
+-                            .description(translate) Enable automatic installation of updates when they become available.
+-                        toggle([(ngModel)]='config.store.enableAutomaticUpdates', (ngModelChange)='saveConfiguration()')
++                            .description(*ngIf='updater.available', translate) Enable automatic installation of updates when they become available.
++                            .description(*ngIf='!updater.available') No independent update feed is configured.
++                        toggle(*ngIf='updater.available', [(ngModel)]='config.store.enableAutomaticUpdates', (ngModelChange)='saveConfiguration()')
+ 
+                     .form-line(*ngIf='hostApp.platform !== Platform.Web')
+                         .header
