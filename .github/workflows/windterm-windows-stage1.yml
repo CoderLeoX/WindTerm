@@ -1,0 +1,105 @@
+name: WindTerm Windows — stage 1 native dependencies
+on:
+  push:
+    branches: [tabby-windows-v0.1-build]
+    paths:
+      - '.github/workflows/windterm-windows-stage1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windterm-windows-stage1-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  native-deps:
+    if: github.ref == 'refs/heads/tabby-windows-v0.1-build'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Node x64
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.24.0'
+          architecture: x64
+          package-manager-cache: false
+      - name: Isolated locked-version native module ABI experiment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Native([string]$program,[string[]]$arguments) {
+              & $program @arguments
+              if ($LASTEXITCODE -ne 0) { throw "$program exit $LASTEXITCODE" }
+          }
+          $scratch = Join-Path $env:RUNNER_TEMP 'windterm-stage1'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          Set-Location $scratch
+          $env:ARCH = 'x64'
+          $env:RUST_TARGET_TRIPLE = 'x86_64-pc-windows-msvc'
+          $env:npm_config_msvs_version = '2022'
+          @'
+          {
+            "name":"windterm-native-abi-fixture",
+            "version":"0.0.1",
+            "private":true,
+            "dependencies":{
+              "electron":"43.7.0",
+              "@electron/rebuild":"4.2.0",
+              "serialport":"11.0.1",
+              "@serialport/bindings-cpp":"11.0.3",
+              "@serialport/binding-mock":"10.2.2",
+              "@serialport/stream":"11.0.1",
+              "node-gyp":"13.0.2",
+              "russh":"0.1.38",
+              "rxjs":"7.8.2"
+            }
+          }
+          '@ | Set-Content -LiteralPath package.json -Encoding ASCII
+          Native npm.cmd @('install','--no-audit','--no-fund')
+          # Lock resolved independently for future reproducibility. This is the
+          # stock-package ABI fixture, not the patched production source lock.
+          Native npm.cmd @('ls','--depth=0')
+          @'
+          import assert from 'node:assert/strict'
+          import { rebuild } from '@electron/rebuild'
+          await rebuild({buildPath:process.cwd(),electronVersion:'43.7.0',
+            arch:'x64',force:true,onlyModules:['@serialport/bindings-cpp']})
+          console.log('Electron serial binding rebuild PASS')
+          '@ | Set-Content -LiteralPath rebuild.mjs -Encoding ASCII
+          Native node.exe @('rebuild.mjs')
+          @'
+          const assert = require('node:assert/strict');
+          const { SerialPort } = require('serialport');
+          const { SerialPortStream } = require('@serialport/stream');
+          const { MockBinding } = require('@serialport/binding-mock');
+          const russh = require('russh');
+          (async()=>{
+            assert.equal(process.arch,'x64');
+            assert.equal(process.versions.electron,'43.7.0');
+            assert.equal(typeof russh.SshTransport.newSocket,'function');
+            assert.equal(typeof russh.SSHClient.connect,'function');
+            assert.ok(Array.isArray(await SerialPort.list())); // enumeration only
+            const name = 'fixture-not-a-real-port';
+            MockBinding.createPort(name,{echo:true,record:true});
+            const mock = new SerialPortStream({binding:MockBinding,path:name,baudRate:115200,autoOpen:false});
+            await new Promise((resolve,reject)=>mock.open(e=>e?reject(e):resolve()));
+            try {
+              const got = new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('fixture timeout')),5000);mock.once('data',b=>{clearTimeout(timer);resolve(b)});});
+              await new Promise((resolve,reject)=>mock.write(Buffer.from([0,255,13]),e=>e?reject(e):resolve()));
+              assert.deepEqual(await got,Buffer.from([0,255,13]));
+            } finally { await new Promise((resolve,reject)=>mock.close(e=>e?reject(e):resolve())); }
+            console.log('Electron native SerialPort enumeration, MockBinding binary echo and russh native import PASS');
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          '@ | Set-Content -LiteralPath abi.cjs -Encoding ASCII
+          $env:ELECTRON_RUN_AS_NODE = '1'
+          Native (Join-Path $scratch 'node_modules\electron\dist\electron.exe') @('abi.cjs')
+          'Stage 1 PASS: stock native packages rebuilt/loaded in Electron x64. No Tabby source patches, actual COM open, SSH network or installer tested.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+      - name: Preserve independent dependency resolution
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windterm-stage1-dependency-resolution
+          path: |
+            ${{ runner.temp }}/windterm-stage1/package.json
+            ${{ runner.temp }}/windterm-stage1/package-lock.json
+          if-no-files-found: warn
+          retention-days: 7
