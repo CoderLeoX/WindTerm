@@ -1,0 +1,192 @@
+#requires -Version 5.1
+param([Parameter(Mandatory=$true)][ValidateSet('Baseline','Candidate')][string]$Mode)
+$ErrorActionPreference = 'Stop'
+$initial = Get-Location
+$work = Join-Path $env:GITHUB_WORKSPACE 'source'
+$checkpoints = Join-Path $env:GITHUB_WORKSPACE 'checkpoint'
+$logs = Join-Path $env:RUNNER_TEMP 'windterm-build-evidence'
+New-Item -ItemType Directory -Path $logs | Out-Null
+function Tool([string]$Name, [string]$Program, [string[]]$Arguments) {
+    Write-Host "START $Name"
+    # Native tools often write ordinary progress to stderr on Windows.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = -1
+    try {
+        & $Program @Arguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath "$logs\$Name.log"
+        $exit = $global:LASTEXITCODE
+    } finally { $ErrorActionPreference = $prev }
+    if ($exit -ne 0) { throw "$Name exit $exit" }
+    Write-Host "PASS $Name"
+}
+function Pin([string]$File,[string]$Hash) {
+    if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Hash) { throw "SHA256 mismatch: $File" }
+}
+try {
+    Set-Location $checkpoints
+    Tool checkpoint-ancestor git.exe @('merge-base','--is-ancestor','f627691107254d4bcd03cc433d1302083bc35cb1','HEAD')
+    $patches=[ordered]@{
+      '00-existing-tabby-serial.patch'='d106e4954be11e922432f0ff0e50616ef3506f08d576d1218d35e6a2e74c1010'
+      '10-windows-ui.patch'='d3f2ecd9e227071aed26ffd02ab53e58abca183987b317094a2638eaccb6d419'
+      '11-windows-ui-tests.patch'='e48c7e51cd287d2d730e474e81abca3cea214b6e41841192e9f1fc40dee65e3f'
+      '20-serial-lifecycle.patch'='e223a6f5b661e939dd9339de075dce9c2c55127900d9814195898a18bbbac261'
+      '30-xmodem-recording-integration.patch'='778b528332f4cdd9df19fbae486165e20314ab31bb251e09617592330d466c8f'
+    }
+    Set-Location $work
+    $base = (git.exe rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $base -ne '4f0654da4b95ed5b68a34abd09e15d268535c82d') { throw 'Wrong Tabby base' }
+    if ((git.exe write-tree).Trim() -ne '6cc2002569a05bbf7855532ee6b005f9c908292d') { throw 'Wrong upstream tree' }
+    if (git.exe status --porcelain) { throw 'Source checkout is not clean' }
+    $tag = (git.exe describe --tags --abbrev=40).Trim()
+    if ($LASTEXITCODE -ne 0 -or $tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9]+-g[0-9a-f]{40})?$') { throw 'Missing valid upstream version tag ancestry' }
+    Write-Host "SOURCE=$base DESCRIBE=$tag"
+    foreach ($file in $patches.Keys) {
+        $patch = Join-Path "$checkpoints\patches" $file
+        Pin $patch $patches[$file]
+        Tool "check-$file" git.exe @('apply','--check','--index',$patch)
+        Tool "apply-$file" git.exe @('apply','--index',$patch)
+        if ($Mode -eq 'Baseline') { break }
+    }
+    $expected = if($Mode -eq 'Baseline') {'af834fd8d6e7e9274c7652be888b24960f677c1c'} else {'810d7f7926851be066b16218e69adf90122c6739'}
+    $tree=(git.exe write-tree).Trim()
+    if ($LASTEXITCODE -ne 0 -or $tree -ne $expected) { throw "Wrong reconstructed $Mode tree $tree" }
+    Tool source-diff-check git.exe @('diff','--cached','--check')
+    "MODE=$Mode TREE=$tree DESCRIBE=$tag UPSTREAM=$base" | Set-Content -LiteralPath "$logs\source.txt" -Encoding UTF8
+    # Only build-process adaptation to ensure nested Yarn installs are frozen.
+    # Product code and all dependency locks are left unchanged.
+    $nested='scripts/install-deps.mjs'
+    $before=Get-Content -LiteralPath $nested -Raw
+    $needle='yarn install --force --network-timeout 1000000'
+    if ([regex]::Matches($before,[regex]::Escape($needle)).Count -ne 3) { throw 'Nested install script drift' }
+    [IO.File]::WriteAllText((Join-Path $work $nested),$before.Replace($needle,'yarn install --force --frozen-lockfile --network-timeout 1000000'),[Text.UTF8Encoding]::new($false))
+    (git.exe diff -- $nested) | Set-Content -LiteralPath "$logs\build-only-frozen-install.diff" -Encoding UTF8
+    $env:RUST_TARGET_TRIPLE='x86_64-pc-windows-msvc'
+    $env:ARCH='x64'
+    $env:REV='1'
+    $env:npm_config_msvs_version='2022'
+    $env:CSC_IDENTITY_AUTO_DISCOVERY='false'
+    foreach($name in 'SM_KEYPAIR_ALIAS','SM_CODE_SIGNING_CERT_SHA1_HASH','KEYGEN_TOKEN','CSC_LINK','WIN_CSC_LINK','CSC_NAME','WIN_CSC_NAME','GH_TOKEN','GITHUB_TOKEN','SENTRY_AUTH_TOKEN'){
+      [Environment]::SetEnvironmentVariable($name,$null,'Process')
+    }
+    Tool node-version node.exe @('--version')
+    Tool rust-version rustc.exe @('-vV')
+    $tools=Join-Path $env:RUNNER_TEMP 'windterm-ci-tools'
+    Tool tools npm.cmd @('install','--prefix',$tools,'--no-audit','--no-fund','yarn@1.22.22','node-gyp@10.2.0')
+    $env:Path="$tools\node_modules\.bin;$env:Path"
+    $env:npm_config_node_gyp="$tools\node_modules\node-gyp\bin\node-gyp.js"
+    $yarn="$tools\node_modules\.bin\yarn.cmd"
+    Tool yarn-version $yarn @('--version')
+    Tool dependencies $yarn @('--frozen-lockfile','--network-timeout','1000000')
+    # Electron 43 defers downloading the executable; stage1 exposed that
+    # npm/yarn success alone is not evidence of a usable Electron binary.
+    $electronInstaller=Join-Path $work 'node_modules\.bin\install-electron.cmd'
+    if (!(Test-Path -LiteralPath $electronInstaller -PathType Leaf)) { throw 'Electron package installer missing' }
+    Tool electron-install $electronInstaller @()
+    # Verify the upstream C++ patch is present in the installed source and
+    # explicitly rebuild it from source (stock N-API prebuild is insufficient).
+    Tool serial-patch-check git.exe @('apply','--reverse','--check','--directory=app','app/patches/@serialport+bindings-cpp+11.0.3.patch')
+    $rebuildProbe=Join-Path $work '.mark42-rebuild.mjs'
+    $abiProbe=Join-Path $work '.mark42-electron-check.cjs'
+    $launchProbe=Join-Path $work '.mark42-electron-launch.cjs'
+    @'
+import path from 'node:path'
+import { rebuild } from '@electron/rebuild'
+let found=false,done=false
+const task=rebuild({buildPath:path.resolve('app'),electronVersion:'43.7.0',arch:'x64',force:true,onlyModules:['@serialport/bindings-cpp'],buildFromSource:true})
+task.lifecycle.on('module-found',name=>{ console.log('module-found',name); if(name==='@serialport/bindings-cpp')found=true })
+task.lifecycle.on('module-done',name=>{ console.log('module-done',name); if(name==='@serialport/bindings-cpp')done=true })
+await task
+if(!found||!done)throw Error('Patched serial binding was not rebuilt')
+'@ | Set-Content -LiteralPath $rebuildProbe -Encoding ASCII
+    @'
+const assert=require('node:assert/strict');
+const {createRequire}=require('node:module');
+const path=require('node:path');
+const req=createRequire(path.resolve('app/package.json'));
+const {SerialPort}=req('serialport');
+const russh=req('russh');
+(async()=>{
+  assert.equal(process.arch,'x64');
+  assert.equal(process.versions.electron,'43.7.0');
+  assert.equal(typeof russh.SSHClient.connect,'function');
+  assert.ok(Array.isArray(await SerialPort.list()));
+  const natives=Object.keys(require.cache).filter(p=>p.endsWith('.node'));
+  assert.ok(natives.some(p=>p.endsWith('russh.win32-x64-msvc.node')));
+  assert.ok(natives.some(p=>p.includes('bindings-cpp')&&/build[\\/]Release/i.test(p)), 'rebuilt serial source binding not loaded');
+  console.log('Electron patched serial and russh runtime PASS');
+})().catch(e=>{console.error(e);process.exitCode=1});
+'@ | Set-Content -LiteralPath $abiProbe -Encoding ASCII
+    @'
+const {spawnSync}=require('node:child_process');
+const env={...process.env,ELECTRON_RUN_AS_NODE:'1'};
+delete env.RUST_TARGET_TRIPLE;
+const p=spawnSync(require('electron'),['.mark42-electron-check.cjs'],{env,encoding:'utf8',windowsHide:true,timeout:30000});
+process.stdout.write(p.stdout||'');
+process.stderr.write(p.stderr||'');
+if(p.error)throw p.error;
+if(p.status!==0||!(p.stdout||'').split(/\r?\n/).includes('Electron patched serial and russh runtime PASS'))throw Error('Electron runtime gate exit='+p.status);
+'@ | Set-Content -LiteralPath $launchProbe -Encoding ASCII
+    try {
+      Tool serial-rebuild node.exe @($rebuildProbe)
+      Tool electron-runtime node.exe @($launchProbe)
+    } finally { Remove-Item -LiteralPath $rebuildProbe,$abiProbe,$launchProbe -Force }
+    $lockChanges=@(git.exe diff --name-only | Where-Object {$_ -match '(?:^|/)yarn\.lock$'})
+    if ($lockChanges.Count) { throw 'Dependency installation unexpectedly changed tracked lockfiles' }
+    $env:NODE_PATH="$work\app\node_modules"
+    Tool payload-test node.exe @('--experimental-strip-types','tabby-serial/test/serialPayload.test.ts')
+    Tool ssh-unit $yarn @('run','test:ssh-term')
+    if($Mode -eq 'Candidate'){
+      Tool candidate-tests node.exe @('--experimental-strip-types','--import','./scripts/test-register.mjs','--test','tabby-core/test/closePreparation.test.ts','tabby-core/test/profileTreeWorkbench.test.mjs','tabby-serial/test/dailySessionLog.test.ts','tabby-serial/tests/serialLifecycle.test.cjs','tabby-serial/tests/xmodemRecovery.test.mjs','tabby-serial/tests/xmodemSerialIntegration.test.cjs')
+      # Independent Python xmodem interoperability was already cloud-tested;
+      # the harness hardcodes python3, so do not report it as Windows pass.
+    }
+    Tool webpack $yarn @('run','build')
+    'Native dependencies, tests and the Angular/Electron webpack source build passed. No installer, GUI or physical-device acceptance.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+    if($Mode -eq 'Baseline'){return}
+    # Only later candidate packaging phase reaches this point.
+    $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs=& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+    if(!$vs){throw 'Missing VS2022 v143'}
+    $msbuild="$vs\MSBuild\Current\Bin\MSBuild.exe"
+    $kits=(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10.TrimEnd('\')
+    $sdk=Get-ChildItem "$kits\Include" -Directory -Filter '10.*' | Where-Object {(Test-Path "$($_.FullName)\um\Windows.h") -and (Test-Path "$kits\Lib\$($_.Name)\um\x64\kernel32.lib") -and (Test-Path "$kits\Lib\$($_.Name)\ucrt\x64\ucrt.lib")} | Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
+    if(!$sdk){throw 'Missing Windows SDK'}
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile 'build\vc_redist.exe' -TimeoutSec 300
+    $sig=Get-AuthenticodeSignature 'build\vc_redist.exe'
+    if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(,|$)'){throw 'Invalid Microsoft redist signature'}
+    Get-FileHash 'build\vc_redist.exe' | Out-File "$logs\redist-hash.txt"
+    Tool uac $msbuild @('tabby-uac\UAC.sln','/p:Configuration=Release','/p:Platform=x64','/p:PlatformToolset=v143',"/p:WindowsTargetPlatformVersion=$($sdk.Name)",'/verbosity:minimal')
+    $helper=Get-ChildItem tabby-uac -Recurse -File -Filter UAC.exe | Where-Object FullName -Match '\\Release\\' | Select-Object -First 1
+    if(!$helper){throw 'UAC.exe missing'}
+    Copy-Item $helper.FullName extras\UAC.exe -Force
+    $prepackage='scripts/prepackage-plugins.mjs'
+    $source=Get-Content -LiteralPath $prepackage -Raw
+    $needle='yarn install --force --production'
+    if([regex]::Matches($source,[regex]::Escape($needle)).Count -ne 1){throw 'Prepackage script drift'}
+    [IO.File]::WriteAllText((Join-Path $work $prepackage),$source.Replace($needle,'yarn install --force --frozen-lockfile --production'),[Text.UTF8Encoding]::new($false))
+    (git.exe diff -- $prepackage) | Set-Content -LiteralPath "$logs\build-only-prepackage.diff" -Encoding UTF8
+    Tool prepackage node.exe @('scripts/prepackage-plugins.mjs')
+    Tool package node.exe @('scripts/build-windows.mjs')
+    $out=Join-Path $env:RUNNER_TEMP 'windterm-unsigned-packages'
+    New-Item -ItemType Directory -Path $out | Out-Null
+    $setup=@(Get-ChildItem dist -File -Filter 'tabby-*-setup-x64.exe' | Where-Object Length -GT 0)
+    $portable=@(Get-ChildItem dist -File -Filter 'tabby-*-portable-x64.zip' | Where-Object Length -GT 0)
+    if($setup.Count -ne 1 -or $portable.Count -ne 1){throw 'Expected exactly one installer and portable ZIP'}
+    Copy-Item $setup[0].FullName $out
+    $target=Join-Path $out ($portable[0].BaseName+'-with-crt.zip')
+    Copy-Item $portable[0].FullName $target
+    $crt=Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory | Sort-Object {[version]$_.Parent.Parent.Name} -Descending | Select-Object -First 1
+    if(!$crt){throw 'Missing VS2022 x64 CRT'}
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip=[IO.Compression.ZipFile]::Open($target,[IO.Compression.ZipArchiveMode]::Update)
+    try{
+      if(!$zip.GetEntry('Tabby.exe')){throw 'Missing Tabby.exe'}
+      foreach($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll'){
+        foreach($entry in @($zip.Entries | Where-Object FullName -eq $dll)){$entry.Delete()}
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path $crt.FullName $dll),$dll) | Out-Null
+      }
+    }finally{$zip.Dispose()}
+    Get-ChildItem $out -File | ForEach-Object { $hash=Get-FileHash $_.FullName -Algorithm SHA256; "$($hash.Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content "$out\SHA256SUMS" -Encoding ASCII
+    'Unsigned installer and portable archive staged as Actions artifacts only. Existing app identity is Tabby; do not install over another Tabby instance. No release or GUI/physical acceptance.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+} finally { Set-Location $initial }
