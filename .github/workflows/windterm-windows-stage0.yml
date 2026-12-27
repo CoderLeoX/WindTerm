@@ -1,0 +1,78 @@
+name: WindTerm Windows — stage 0 toolchain
+on:
+  push:
+    branches: [tabby-windows-v0.1-build]
+    paths:
+      - '.github/workflows/windterm-windows-stage0.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windterm-windows-stage0-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  toolchain:
+    if: github.ref == 'refs/heads/tabby-windows-v0.1-build'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Node x64
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.24.0'
+          architecture: x64
+          package-manager-cache: false
+      - name: Minimum compiler and bridge smoke
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Native([string]$program,[string[]]$arguments) {
+              & $program @arguments
+              if ($LASTEXITCODE -ne 0) { throw "$program exit $LASTEXITCODE" }
+          }
+          $scratch = Join-Path $env:RUNNER_TEMP 'windterm-stage0'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          Set-Location $scratch
+          'if(process.version!=="v22.24.0" || process.arch!=="x64" || typeof require("node:module").registerHooks!=="function")process.exit(1); console.log(process.version,process.arch)' | Set-Content -LiteralPath check-node.cjs -Encoding ASCII
+          Native node.exe @('check-node.cjs')
+          Native npm.cmd @('--version')
+          Native python.exe @('--version')
+          Native rustc.exe @('-vV')
+          Native rustup.exe @('target','list','--installed')
+          if (!(rustup.exe target list --installed | Select-String '^x86_64-pc-windows-msvc$')) { throw 'Missing native Rust target' }
+          'fn main(){println!("rust-native-ok");}' | Set-Content -LiteralPath hello.rs -Encoding ASCII
+          Native rustc.exe @('--target','x86_64-pc-windows-msvc','hello.rs','-o','hello.exe')
+          Native .\hello.exe @()
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'Missing VS2022 v143' }
+          $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10.TrimEnd('\')
+          $sdk = Get-ChildItem "$kits\Include" -Directory -Filter '10.*' | Where-Object { (Test-Path "$($_.FullName)\um\Windows.h") -and (Test-Path "$kits\Lib\$($_.Name)\um\x64\kernel32.lib") -and (Test-Path "$kits\Lib\$($_.Name)\ucrt\x64\ucrt.lib") } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Missing Windows SDK' }
+          Write-Host "VS2022=$vs SDK=$($sdk.Name)"
+          Native npm.cmd @('install','--prefix',"$scratch\tools",'--no-audit','--no-fund','yarn@1.22.22','node-gyp@10.2.0')
+          Native "$scratch\tools\node_modules\.bin\yarn.cmd" @('--version')
+          @'
+          {"targets":[{"target_name":"smoke","sources":["smoke.cc"]}]}
+          '@ | Set-Content -LiteralPath binding.gyp -Encoding ASCII
+          @'
+          #include <node_api.h>
+          #include <windows.h>
+          napi_value smoke(napi_env env, napi_callback_info info) {
+              napi_value result;
+              napi_create_uint32(env, GetCurrentProcessId() ? 42 : 0, &result);
+              return result;
+          }
+          napi_value init(napi_env env, napi_value exports) {
+              napi_value fn;
+              napi_create_function(env, "smoke", NAPI_AUTO_LENGTH, smoke, nullptr, &fn);
+              napi_set_named_property(env, exports, "smoke", fn);
+              return exports;
+          }
+          NAPI_MODULE(NODE_GYP_MODULE_NAME, init)
+          '@ | Set-Content -LiteralPath smoke.cc -Encoding ASCII
+          $env:npm_config_msvs_version = '2022'
+          Native node.exe @("$scratch\tools\node_modules\node-gyp\bin\node-gyp.js",'rebuild','--arch=x64','--msvs_version=2022')
+          'if(require("./build/Release/smoke.node").smoke()!==42)process.exit(1);console.log("node-napi-cpp-ok")' | Set-Content -LiteralPath check-addon.cjs -Encoding ASCII
+          Native node.exe @('check-addon.cjs')
+          'Stage 0 PASS: Node 22 x64; Yarn 1.22.22; Rust MSVC executable; VS2022 SDK; native Node N-API addon. No Tabby build and no package yet.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
