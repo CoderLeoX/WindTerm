@@ -1,0 +1,2567 @@
+diff --git a/tabby-core/src/closePreparation.ts b/tabby-core/src/closePreparation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce388978bf241b48ea16bad982e8e60ecb4dffb7
+--- /dev/null
++++ b/tabby-core/src/closePreparation.ts
+@@ -0,0 +1,67 @@
++/** Owner tokens prevent one asynchronous close transaction from rolling back another. */
++export type ClosePreparationOwner=object
++export class ClosePreparationOwnership {
++    private owner?:ClosePreparationOwner
++    claim(owner:ClosePreparationOwner):boolean {
++        if(this.owner&&this.owner!==owner)return false
++        this.owner=owner;return true
++    }
++    owns(owner:ClosePreparationOwner):boolean {return this.owner===owner}
++    release(owner:ClosePreparationOwner):boolean {
++        if(this.owner!==owner)return false
++        this.owner=undefined;return true
++    }
++    get pending():boolean{return !!this.owner}
++}
++export interface ClosePreparationTab {
++    parent?:unknown
++    canClose():Promise<boolean>
++    getClosePreparationChildren():ReadonlyArray<ClosePreparationTab>|null
++    prepareForClose(owner:ClosePreparationOwner):Promise<boolean>
++    cancelPreparedClose(owner:ClosePreparationOwner):void
++}
++interface NodeSnapshot { tab:ClosePreparationTab,parent:unknown,children:NodeSnapshot[]|null }
++function snapshot(tabs:ReadonlyArray<ClosePreparationTab>):NodeSnapshot[] {
++    return tabs.map(tab=>({tab,parent:tab.parent,children:tab.getClosePreparationChildren()?.map(child=>snapshot([child])[0])??null}))
++}
++function equal(a:NodeSnapshot[],b:NodeSnapshot[]):boolean {
++    return a.length===b.length&&a.every((node,i)=>{
++        const other=b[i]
++        return node.tab===other.tab&&node.parent===other.parent&&
++            (node.children===null?other.children===null:other.children!==null&&equal(node.children,other.children))
++    })
++}
++function leaves(nodes:NodeSnapshot[]):ClosePreparationTab[] {
++    return nodes.flatMap(node=>node.children===null?[node.tab]:leaves(node.children))
++}
++/** Checks every leaf before mutating any. Commit must begin synchronous destruction
++ * before its first await; snapshots reject leaf additions/moves after asynchronous preflight.
++ * A competing transaction may veto, but cannot cancel another owner. */
++export async function runPreparedClose(
++    currentRoots:()=>ReadonlyArray<ClosePreparationTab>,
++    commit:(owner:ClosePreparationOwner)=>void,
++    checkCanClose=true,
++):Promise<boolean>{
++    const owner:ClosePreparationOwner={}
++    const original=snapshot(currentRoots())
++    const tabs=leaves(original)
++    const attempted:ClosePreparationTab[]=[]
++    const intact=()=>equal(original,snapshot(currentRoots()))
++    let committed=false
++    try{
++        if(checkCanClose)for(const tab of tabs){
++            if(!intact()||!await tab.canClose()||!intact())return false
++        }
++        for(const tab of tabs){
++            if(!intact())return false
++            attempted.push(tab)
++            if(!await tab.prepareForClose(owner)||!intact())return false
++        }
++        if(!intact())return false
++        commit(owner)
++        committed=true
++        return true
++    }finally{
++        if(!committed)for(const tab of attempted)tab.cancelPreparedClose(owner)
++    }
++}
+diff --git a/tabby-core/src/commands.ts b/tabby-core/src/commands.ts
+index 29b3b935b64c4ab4f50f405974ea1465af669b8f..2f355a82cb396d292bb0184391dbf411173fd75b 100644
+--- a/tabby-core/src/commands.ts
++++ b/tabby-core/src/commands.ts
+@@ -43,14 +43,7 @@ export class CoreCommandProvider extends CommandProvider {
+             return
+         }
+ 
+-        if (!await tab.canClose()) {
+-            return
+-        }
+-
+-        const newTab = this.tabsService.create(params)
+-        ;(tab.parent as SplitTabComponent).replaceTab(tab, newTab)
+-
+-        tab.destroy()
++        await this.app.replaceTabAfterClose(tab, () => this.tabsService.create(params))
+     }
+ 
+     async showProfileSelector () {
+@@ -112,11 +105,7 @@ export class CoreCommandProvider extends CommandProvider {
+                     group: 'core:close',
+                     hotkey: 'close-tab',
+                     run: tab.effectivelyPinned ? undefined : async () => {
+-                        if (this.app.tabs.includes(tab)) {
+-                            this.app.closeTab(tab, true)
+-                        } else {
+-                            tab.destroy()
+-                        }
++                        await this.app.closeTab(tab, true)
+                     },
+                 })
+             }
+@@ -128,7 +117,7 @@ export class CoreCommandProvider extends CommandProvider {
+                 weight: 99,
+                 group: 'core:close',
+                 run: tab.effectivelyPinned ? undefined : async () => {
+-                    tab.destroy()
++                    await this.app.closeTab(tab, true)
+                 },
+             })
+ 
+@@ -141,7 +130,7 @@ export class CoreCommandProvider extends CommandProvider {
+                     group: 'core:close',
+                     run: async () => {
+                         for (const t of this.app.tabs.filter(x => x !== tab)) {
+-                            this.app.closeTab(t, true)
++                            await this.app.closeTab(t, true)
+                         }
+                     },
+                 },
+@@ -153,7 +142,7 @@ export class CoreCommandProvider extends CommandProvider {
+                     group: 'core:close',
+                     run: async () => {
+                         for (const t of this.app.tabs.slice(this.app.tabs.indexOf(tab) + 1)) {
+-                            this.app.closeTab(t, true)
++                            await this.app.closeTab(t, true)
+                         }
+                     },
+                 },
+@@ -165,7 +154,7 @@ export class CoreCommandProvider extends CommandProvider {
+                     group: 'core:close',
+                     run: async () => {
+                         for (const t of this.app.tabs.slice(0, this.app.tabs.indexOf(tab))) {
+-                            this.app.closeTab(t, true)
++                            await this.app.closeTab(t, true)
+                         }
+                     },
+                 }])
+@@ -320,7 +309,7 @@ export class CoreCommandProvider extends CommandProvider {
+                     label: this.translate.instant('Close focused pane'),
+                     locations: [],
+                     hotkey: 'close-pane',
+-                    run: tab.effectivelyPinned ? undefined : async () => tab.destroy(),
++                    run: tab.effectivelyPinned ? undefined : async () => this.app.closeTab(tab, true),
+                 })
+                 if (split.getAllTabs().length > 1) {
+                     const paneActions: [string, string, () => void][] = [
+diff --git a/tabby-core/src/components/baseTab.component.ts b/tabby-core/src/components/baseTab.component.ts
+index 967d83dff2567bc79ce643435fbfb185e5b5d5b3..e10d0c3a45853d992d51975eb57095f1cca10366 100644
+--- a/tabby-core/src/components/baseTab.component.ts
++++ b/tabby-core/src/components/baseTab.component.ts
+@@ -1,3 +1,4 @@
++import type { ClosePreparationOwner } from '../closePreparation'
+ import { Observable, Subject, BehaviorSubject, distinctUntilChanged, filter, debounce, timer } from 'rxjs'
+ import { EmbeddedViewRef, Injector, ViewContainerRef, ViewRef } from '@angular/core'
+ import { RecoveryToken } from '../api/tabRecovery'
+@@ -230,6 +231,13 @@ export abstract class BaseTabComponent extends BaseComponent {
+         return true
+     }
+ 
++    /** Log-owning tabs may asynchronously drain before the close commits. */
++    getClosePreparationChildren (): ReadonlyArray<BaseTabComponent>|null { return null }
++
++    async prepareForClose (_owner: ClosePreparationOwner): Promise<boolean> { return true }
++
++    cancelPreparedClose (_owner: ClosePreparationOwner): void {}
++
+     emitFocused (): void {
+         this.focused.next()
+     }
+@@ -272,7 +280,7 @@ export abstract class BaseTabComponent extends BaseComponent {
+     /**
+      * Called before the tab is closed
+      */
+-    destroy (skipDestroyedEvent = false): void {
++    destroy (skipDestroyedEvent = false, _owner?: ClosePreparationOwner): void {
+         if (this._destroyCalled) {
+             return
+         }
+diff --git a/tabby-core/src/components/splitTab.component.ts b/tabby-core/src/components/splitTab.component.ts
+index 79ffdc7830c7880a63d33443bf1bc18ff63a1a05..99e2406ce9aee69ef125cfa8ab3603b9d07bb71a 100644
+--- a/tabby-core/src/components/splitTab.component.ts
++++ b/tabby-core/src/components/splitTab.component.ts
+@@ -1,3 +1,4 @@
++import { runPreparedClose, type ClosePreparationOwner } from '../closePreparation'
+ import { Observable, Subject, takeWhile } from 'rxjs'
+ import { Component, Injectable, ViewChild, ViewContainerRef, EmbeddedViewRef, AfterViewInit, OnDestroy, Injector } from '@angular/core'
+ import { BaseTabComponent, BaseTabProcess, GetRecoveryTokenOptions } from './baseTab.component'
+@@ -722,11 +723,19 @@ export class SplitTabComponent extends BaseTabComponent implements AfterViewInit
+         this.tabAdopted.next(tab)
+     }
+ 
+-    destroy (): void {
++    getClosePreparationChildren (): ReadonlyArray<BaseTabComponent> { return this.getAllTabs() }
++
++    destroy (skipDestroyedEvent = false, owner?: ClosePreparationOwner): void {
++        // Structural moves already empty this group. A direct group close with
++        // real children must never bypass the owner's per-leaf log preparation.
++        if (!owner && this.getAllTabs().length) {
++            void runPreparedClose(() => [this], token => this.destroy(skipDestroyedEvent, token))
++            return
++        }
+         for (const x of this.getAllTabs()) {
+-            x.destroy()
++            x.destroy(false, owner)
+         }
+-        super.destroy()
++        super.destroy(skipDestroyedEvent)
+     }
+ 
+     layout (): void {
+diff --git a/tabby-core/src/index.ts b/tabby-core/src/index.ts
+index 1e49214df7da3a72eee9ab2a5e07b271b95b50c4..3b44238c4dc09e0f3c65783ad50bfce199c5d6eb 100644
+--- a/tabby-core/src/index.ts
++++ b/tabby-core/src/index.ts
+@@ -268,3 +268,6 @@ export { AppHotkeyProvider }
+ // Deprecations
+ export { ToolbarButton as IToolbarButton } from './api'
+ export { HotkeyDescription as IHotkeyDescription } from './api'
++
++export { ClosePreparationOwnership } from './closePreparation'
++export type { ClosePreparationOwner } from './closePreparation'
+diff --git a/tabby-core/src/services/app.service.ts b/tabby-core/src/services/app.service.ts
+index 9a7204eabeb381fa5b044a3e9d3669a37fe47245..128d6bb33c664d9c04e0001adc6cac20d7c62a80 100644
+--- a/tabby-core/src/services/app.service.ts
++++ b/tabby-core/src/services/app.service.ts
+@@ -1,3 +1,4 @@
++import { runPreparedClose } from '../closePreparation'
+ import { Injectable, Inject } from '@angular/core'
+ import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
+ import { Observable, Subject, BehaviorSubject, AsyncSubject, takeUntil, debounceTime } from 'rxjs'
+@@ -492,22 +493,32 @@ export class AppService {
+         this.tabsChanged.next()
+     }
+ 
+-    async closeTab (tab: BaseTabComponent, checkCanClose?: boolean, ignorePinned = false): Promise<void> {
+-        if (!this.tabs.includes(tab)) {
+-            return
++    private closeRoots (tab: BaseTabComponent): BaseTabComponent[] {
++        const root = tab.topmostParent ?? tab
++        if (!this.tabs.includes(root)) {
++            return []
+         }
+-        if (tab.effectivelyPinned && !ignorePinned) {
+-            return
++        if (root !== tab && (!(root instanceof SplitTabComponent) || !root.getAllTabs().includes(tab))) {
++            return []
+         }
+-        if (checkCanClose && !await tab.canClose()) {
++        return [tab]
++    }
++
++    async closeTab (tab: BaseTabComponent, checkCanClose?: boolean, ignorePinned = false): Promise<void> {
++        if (!this.closeRoots(tab).length || (tab.effectivelyPinned && !ignorePinned)) {
+             return
+         }
+         const token = await this.tabRecovery.getFullRecoveryToken(tab, { includeState: true })
+-        if (token) {
+-            this.closedTabsStack.push(token)
+-            this.closedTabsStack = this.closedTabsStack.slice(-5)
++        if (!this.closeRoots(tab).length) {
++            return
+         }
+-        tab.destroy()
++        await runPreparedClose(() => this.closeRoots(tab), owner => {
++            if (token && this.tabs.includes(tab)) {
++                this.closedTabsStack.push(token)
++                this.closedTabsStack = this.closedTabsStack.slice(-5)
++            }
++            tab.destroy(false, owner)
++        }, !!checkCanClose)
+     }
+ 
+     async duplicateTab (tab: BaseTabComponent): Promise<BaseTabComponent|null> {
+@@ -533,35 +544,62 @@ export class AppService {
+             return null
+         }
+ 
+-        const reopened = this.tabsService.create(recoveredTab)
+-        this.addTabRaw(reopened, this.tabs.indexOf(tab) + 1)
+-        await this.closeTab(tab, false, true)
+-
++        let reopened: BaseTabComponent|null = null
++        if (!this.closeRoots(tab).length) {
++            return null
++        }
++        await runPreparedClose(() => this.closeRoots(tab), owner => {
++            reopened = this.tabsService.create(recoveredTab)
++            this.addTabRaw(reopened, this.tabs.indexOf(tab) + 1)
++            tab.destroy(false, owner)
++        }, false)
+         return reopened
+     }
+ 
+-    /**
+-     * Attempts to close all tabs, returns false if one of the tabs blocked closure
+-     */
++    /** Use the same transaction for profile switches in a split pane. */
++    async replaceTabAfterClose (tab: BaseTabComponent, replacement: () => BaseTabComponent): Promise<void> {
++        const parent = tab.parent
++        if (!(parent instanceof SplitTabComponent) || !this.closeRoots(tab).length) {
++            return
++        }
++        await runPreparedClose(() => this.closeRoots(tab), owner => {
++            parent.replaceTab(tab, replacement())
++            tab.destroy(false, owner)
++        })
++    }
++
++    /** Attempts to close all tabs, returns false if any close was vetoed. */
+     async closeAllTabs (): Promise<boolean> {
+-        for (const tab of this.tabs) {
+-            if (!await tab.canClose()) {
+-                return false
++        return runPreparedClose(() => this.tabs, owner => {
++            for (const tab of [...this.tabs]) {
++                tab.destroy(true, owner)
+             }
+-        }
+-        for (const tab of this.tabs) {
+-            tab.destroy(true)
+-        }
+-        return true
++        })
+     }
+ 
++    private windowCloseInProgress = false
+     async closeWindow (): Promise<void> {
+-        await this.tabRecovery.saveTabs(this.tabs)
+-        this.tabRecovery.enabled = false
+-        if (await this.closeAllTabs()) {
+-            this.hostWindow.close()
+-        } else {
++        if (this.windowCloseInProgress) {
++            return
++        }
++        this.windowCloseInProgress = true
++        try {
++            await this.tabRecovery.saveTabs(this.tabs)
++            this.tabRecovery.enabled = false
++            const closed = await runPreparedClose(() => this.tabs, owner => {
++                for (const tab of [...this.tabs]) {
++                    tab.destroy(true, owner)
++                }
++                this.hostWindow.close()
++            })
++            if (!closed) {
++                this.tabRecovery.enabled = true
++            }
++        } catch (error) {
+             this.tabRecovery.enabled = true
++            throw error
++        } finally {
++            this.windowCloseInProgress = false
+         }
+     }
+ 
+diff --git a/tabby-core/test/closePreparation.test.ts b/tabby-core/test/closePreparation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..83a0ed2c743312405432eefda978f0d30189710e
+--- /dev/null
++++ b/tabby-core/test/closePreparation.test.ts
+@@ -0,0 +1,56 @@
++import {test} from 'node:test'
++import assert from 'node:assert/strict'
++import {ClosePreparationOwnership,runPreparedClose,type ClosePreparationOwner,type ClosePreparationTab} from '../src/closePreparation'
++const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>{resolve=r});return {resolve,promise}}
++class Leaf implements ClosePreparationTab {
++    parent?:unknown
++    owner=new ClosePreparationOwnership()
++    frozen=false
++    checked=0
++    prepareGate?:Promise<void>
++    veto=false
++    getClosePreparationChildren():ReadonlyArray<ClosePreparationTab>|null{return null}
++    async canClose(){this.checked++;return !this.veto}
++    async prepareForClose(owner:ClosePreparationOwner){
++        if(!this.owner.claim(owner))return false
++        this.frozen=true;await this.prepareGate;return true
++    }
++    cancelPreparedClose(owner:ClosePreparationOwner){
++        if(this.owner.release(owner))this.frozen=false
++    }
++}
++class Split extends Leaf {
++    constructor(public children:Leaf[]){super();for(const child of children)child.parent=this}
++    getClosePreparationChildren(){return this.children}
++}
++test('concurrent close B cannot borrow or cancel A frozen recording',async()=>{
++    const first=new Leaf(),slow=new Leaf(),gate=deferred()
++    slow.prepareGate=gate.promise
++    const split=new Split([first,slow])
++    let committed=false
++    const a=runPreparedClose(()=>[split],owner=>{assert.equal(first.owner.owns(owner),true);assert.equal(first.frozen,true);committed=true})
++    while(!slow.frozen)await Promise.resolve()
++    const b=await runPreparedClose(()=>[first],()=>assert.fail('B must not commit'))
++    assert.equal(b,false);assert.equal(first.frozen,true)
++    gate.resolve();assert.equal(await a,true);assert.equal(committed,true)
++})
++test('owner rollback cannot release a different owner',()=>{
++    const ownership=new ClosePreparationOwnership(),a={},b={}
++    assert.equal(ownership.claim(a),true);assert.equal(ownership.claim(b),false)
++    assert.equal(ownership.release(b),false);assert.equal(ownership.owns(a),true)
++    assert.equal(ownership.release(a),true);assert.equal(ownership.claim(b),true)
++})
++test('adding leaf after earlier split prepared vetoes and unfreezes original',async()=>{
++    const early=new Leaf(),late=new Leaf(),gate=deferred(),split=new Split([early])
++    late.prepareGate=gate.promise
++    const operation=runPreparedClose(()=>[split,late],()=>assert.fail('structure changed'))
++    while(!late.frozen)await Promise.resolve()
++    const added=new Leaf();added.parent=split;split.children.push(added)
++    gate.resolve();assert.equal(await operation,false);assert.equal(early.frozen,false);assert.equal(late.frozen,false)
++    assert.equal(added.checked,0)
++})
++test('canClose checks all leaves before any prepare',async()=>{
++    const a=new Leaf(),b=new Leaf();b.veto=true
++    assert.equal(await runPreparedClose(()=>[new Split([a,b])],()=>assert.fail()),false)
++    assert.equal(a.frozen,false)
++})
+diff --git a/tabby-serial/src/api.ts b/tabby-serial/src/api.ts
+index 8690e5a45b961ae09fb71780f1c352e9df566eca..443f2b2dab958dfb60a8e839b1bca6a61d552bb4 100644
+--- a/tabby-serial/src/api.ts
++++ b/tabby-serial/src/api.ts
+@@ -5,6 +5,9 @@ import { Subject, Observable } from 'rxjs'
+ import { Injector, NgZone } from '@angular/core'
+ import { BaseSession, ConnectableTerminalProfile, InputProcessingOptions, InputProcessor, LoginScriptsOptions, SessionMiddleware, StreamProcessingOptions, TerminalStreamProcessor, UTF8SplitterMiddleware } from 'tabby-terminal'
+ import { SerialService } from './services/serial.service'
++import type { SerialRecordingController, SerialRecordingSettings } from './serialRecording'
++import { SerialXModemController } from './xmodemSession'
++import type { XModemResult } from './xmodemSender'
+ import { pendingWindowsClose } from './services/windowsBinding'
+ import { dispatchSerialReceiveChunk, SerialPayloadQueueGate, SerialQueueResult } from './serialPayload'
+ 
+@@ -24,6 +27,7 @@ export interface SerialProfileOptions extends StreamProcessingOptions, LoginScri
+     xany: boolean
+     slowSend: boolean
+     input: InputProcessingOptions,
++    recording?: SerialRecordingSettings
+ }
+ 
+ export const BAUD_RATES = [
+@@ -50,6 +54,8 @@ export class SerialSession extends BaseSession {
+     private destruction?: Promise<void>
+     private baudOperation?: Promise<void>
+     private closingRequested = false
++    private recording?: SerialRecordingController
++    private protocolOwnedAtClose = false
+ 
+     get serviceMessage$ (): Observable<string> { return this.serviceMessage }
+     get receiveBytes$ (): Observable<Buffer> { return this.receiveBytes }
+@@ -61,6 +67,9 @@ export class SerialSession extends BaseSession {
+     private serialService: SerialService
+     private rxHexDumpEnabled = false
+     private payloadQueueGate = new SerialPayloadQueueGate()
++    private xmodem = new SerialXModemController()
++    get isTransferActive (): boolean { return this.xmodem.active }
++
+ 
+     constructor (injector: Injector, public profile: SerialProfile) {
+         super(injector.get(LogService).create(`serial-${profile.options.port}`))
+@@ -82,6 +91,33 @@ export class SerialSession extends BaseSession {
+         this.setLoginScriptsOptions(profile.options)
+     }
+ 
++    setRecordingController (recording: SerialRecordingController): void {
++        this.recording = recording
++    }
++
++    private handleReceivedBytes (data: Buffer, receivedAt: Date): void {
++        if (this.closingRequested) {
++            this.recording?.append(data, this.protocolOwnedAtClose, receivedAt)
++            return
++        }
++        const { protocol, ordinary } = this.xmodem.splitReceive(data)
++        if (protocol.length) {
++            this.recording?.append(protocol, true, receivedAt)
++        }
++        if (ordinary.length) {
++            this.recording?.append(ordinary, false, receivedAt)
++        }
++        if (this.closingRequested || !ordinary.length) {
++            return
++        }
++        dispatchSerialReceiveChunk(
++            ordinary,
++            this.rxHexDumpEnabled,
++            copy => this.zone.run(() => this.receiveBytes.next(copy)),
++            original => this.emitOutput(original),
++        )
++    }
++
+     start (): Promise<void> {
+         if (this.closingRequested) {
+             return Promise.reject(new Error('Serial connection cancelled'))
+@@ -101,6 +137,8 @@ export class SerialSession extends BaseSession {
+             this.profile.options.port = ports[0].name
+         }
+ 
++        // Recording admission is synchronous; do not insert a native-open scheduling gap.
++        void this.recording?.prepareConnection(this.profile.options.recording, this.profile.name, this.profile.options.port).catch(error => this.notifications.error(String(error)))
+         const serial = this.serial = new SerialPortStream({
+             binding: this.serialService.detectBinding(),
+             path: this.profile.options.port,
+@@ -144,16 +182,10 @@ export class SerialSession extends BaseSession {
+ 
+         serial.on('readable', () => {
+             const data = serial.read() as Buffer|null
+-            if (this.closingRequested || !data) {
+-                return
++            if (data?.length) {
++                // One receive timestamp for protocol and ordinary portions, before terminal middleware.
++                this.handleReceivedBytes(data, new Date())
+             }
+-            // The optional hex panel observes a copy. Preserve the original RX path exactly.
+-            dispatchSerialReceiveChunk(
+-                data,
+-                this.rxHexDumpEnabled,
+-                copy => this.zone.run(() => this.receiveBytes.next(copy)),
+-                original => this.emitOutput(original),
+-            )
+         })
+ 
+         serial.on('end', () => {
+@@ -166,8 +198,14 @@ export class SerialSession extends BaseSession {
+         this.loginScriptProcessor?.executeUnconditionalScripts()
+     }
+ 
++    feedFromTerminal (data: Buffer): void {
++        if (!this.xmodem.blocksOrdinaryInput && !this.closingRequested) {
++            super.feedFromTerminal(data)
++        }
++    }
++
+     write (data: Buffer): void {
+-        if (this.open && !this.closingRequested && this.serial?.isOpen) {
++        if (!this.xmodem.blocksOrdinaryInput && this.open && !this.closingRequested && this.serial?.isOpen) {
+             this.serial.write(data)
+         }
+     }
+@@ -175,7 +213,48 @@ export class SerialSession extends BaseSession {
+     /** Queue bytes in the active serial stream. A successful return means accepted by the local stream only. */
+     queuePayload (payload: Buffer): SerialQueueResult {
+         const serial = this.serial
+-        return this.payloadQueueGate.queue(this.open && !this.closingRequested && !!serial?.isOpen, payload, data => serial!.write(data))
++        return this.payloadQueueGate.queue(!this.xmodem.blocksOrdinaryInput && this.open && !this.closingRequested && !!serial?.isOpen, payload, data => serial!.write(data))
++    }
++
++    /** Transfer frames bypass terminal encodings and share the port exclusively. */
++    async sendXmodem (data: Uint8Array, onProgress: (ack: number, total: number) => void): Promise<XModemResult> {
++        const serial = this.serial
++        const options = this.profile.options
++        if (!this.open || this.closingRequested || !serial?.isOpen || this.baudRateChanging || this.xmodem.blocksOrdinaryInput) {
++            throw new Error('The serial port is not available for transfer.')
++        }
++        if (options.databits !== 8 || options.xon || options.xoff || options.xany || options.inputMode?.startsWith('readline') || options.scripts?.length) {
++            throw new Error('XMODEM requires 8 data bits, software flow control off, and no readline mode or login scripts.')
++        }
++        const raw = (bytes: Uint8Array) => new Promise<void>((resolve, reject) => {
++            if (this.closingRequested || this.serial !== serial || !serial.isOpen) {
++                reject(new Error('Serial port closed during transfer'))
++                return
++            }
++            serial.write(Buffer.from(bytes), error => {
++                if (error) {
++                    reject(error)
++                } else if (this.closingRequested || !serial.isOpen) {
++                    reject(new Error('Serial port closed during transfer'))
++                } else {
++                    serial.drain(error => error ? reject(error) : resolve())
++                }
++            })
++        })
++        const result = await this.xmodem.start(data, {
++            // Empty write callback is ordered behind previously queued normal writes.
++            beforeFirstFrame: () => raw(new Uint8Array(0)),
++            write: raw,
++            onProgress: (ack, total) => this.zone.run(() => onProgress(ack, total)),
++        })
++        if (result.requiresClose) {
++            void this.destroy().catch(() => undefined)
++        }
++        return result
++    }
++
++    cancelXmodem (): void {
++        this.xmodem.cancel()
+     }
+ 
+     setReceiveHexDump (enabled: boolean): void {
+@@ -187,7 +266,7 @@ export class SerialSession extends BaseSession {
+     /** Track native baud changes so close/reopen cannot overtake SetCommState. */
+     updateBaudRate (rate: number): Promise<void> {
+         const serial = this.serial
+-        if (!this.open || this.closingRequested || !serial?.isOpen || this.baudOperation) {
++        if (!this.open || this.closingRequested || !serial?.isOpen || this.baudOperation || this.xmodem.blocksOrdinaryInput) {
+             return Promise.reject(new Error('Serial port is closed or changing baud rate.'))
+         }
+         const operation = new Promise<void>((resolve, reject) => {
+@@ -204,7 +283,11 @@ export class SerialSession extends BaseSession {
+     }
+ 
+     destroy (): Promise<void> {
++        if (!this.closingRequested) {
++            this.protocolOwnedAtClose = this.xmodem.blocksOrdinaryInput
++        }
+         this.closingRequested = true
++        this.xmodem.disconnected()
+         this.payloadQueueGate.onClose()
+         return this.destruction ??= this.finishDestroy()
+     }
+@@ -243,6 +326,22 @@ export class SerialSession extends BaseSession {
+             closeError = error
+             this.notifications.error(`Serial close failed: ${error.message}`)
+         }
++        // Drain already-buffered Node bytes only; do not request a native read after close.
++        const serial = this.serial
++        if (!closeError && serial?.readableLength) {
++            try {
++                const data = serial.read(serial.readableLength) as Buffer|null
++                if (data?.length) {
++                    this.handleReceivedBytes(data, new Date())
++                }
++            } catch (error) {
++                this.notifications.error('Serial buffered RX close failed: ' + String(error))
++                closeError = error
++            }
++        }
++        // A reconnect must not be held hostage by a slow log disk. Tab/window close
++        // explicitly waits for flush+close before allowing window destruction.
++        void this.recording?.flush()
+         this.serviceMessage.complete()
+         this.receiveBytes.complete()
+         await super.destroy()
+diff --git a/tabby-serial/src/components/serialLogSettings.component.pug b/tabby-serial/src/components/serialLogSettings.component.pug
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d9fe5f7961d9574b5ee842f95032ca206a5e1fe
+--- /dev/null
++++ b/tabby-serial/src/components/serialLogSettings.component.pug
+@@ -0,0 +1,26 @@
++.form-line
++    .header
++        .title Log directory
++        .description Raw RX may include sensitive device echoes. Recording is opt-in.
++    .d-flex.gap-2
++        input.form-control.form-control-sm(type='text', [ngModel]='config.directory', (ngModelChange)='update("directory", $event)', [disabled]='disabled', aria-label='Log directory')
++        button.btn.btn-sm.btn-secondary(type='button', (click)='chooseDirectory()', [disabled]='disabled') Browse
++.form-line
++    .header
++        .title Log file name pattern
++        .description Use {profile}, {port}, {date} and {session}. Date is mandatory; files never overwrite existing logs.
++    input.form-control.form-control-sm([ngModel]='config.filenamePattern', (ngModelChange)='update("filenamePattern", $event)', [disabled]='disabled', aria-label='Log file name pattern')
++.form-line(*ngIf='showAutoStart')
++    .header
++        .title Auto-start recording
++    input.form-check-input(type='checkbox', [ngModel]='config.autoStart', (ngModelChange)='update("autoStart", $event)', [disabled]='disabled')
++.form-line
++    .header
++        .title Timestamped text alongside raw
++        .description Raw files preserve bytes; text may contain UTF-8 replacement characters, including at midnight.
++    input.form-check-input(type='checkbox', [ngModel]='config.timestampText', (ngModelChange)='update("timestampText", $event)', [disabled]='disabled')
++.form-line
++    .header
++        .title Include XMODEM RX in raw log
++        .description Text never contains XMODEM protocol bytes. Excluding them from raw is intentional.
++    input.form-check-input(type='checkbox', [ngModel]='config.recordProtocolRx', (ngModelChange)='update("recordProtocolRx", $event)', [disabled]='disabled')
+diff --git a/tabby-serial/src/components/serialLogSettings.component.ts b/tabby-serial/src/components/serialLogSettings.component.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..441ccda945b48195cdee83b95973e64a0bc4f288
+--- /dev/null
++++ b/tabby-serial/src/components/serialLogSettings.component.ts
+@@ -0,0 +1,27 @@
++import { Component, EventEmitter, Input, Output } from '@angular/core'
++import { PlatformService } from 'tabby-core'
++import { normalizeSerialRecordingSettings, type SerialRecordingSettings } from '../serialRecording'
++
++@Component({
++    selector: 'serial-log-settings',
++    templateUrl: './serialLogSettings.component.pug',
++})
++export class SerialLogSettingsComponent {
++    @Input() settings?: Partial<SerialRecordingSettings>|null
++    @Input() disabled = false
++    @Input() showAutoStart = true
++    @Output() settingsChange = new EventEmitter<SerialRecordingSettings>()
++    get config (): SerialRecordingSettings { return normalizeSerialRecordingSettings(this.settings) }
++    constructor (private platform: PlatformService) {}
++    update<K extends keyof SerialRecordingSettings> (key: K, value: SerialRecordingSettings[K]): void {
++        if (!this.disabled) {
++            this.settingsChange.emit({ ...this.config, [key]:value })
++        }
++    }
++    async chooseDirectory (): Promise<void> {
++        const path = await this.platform.pickDirectory()
++        if (path && !this.disabled) {
++            this.update('directory', path)
++        }
++    }
++}
+diff --git a/tabby-serial/src/components/serialProfileSettings.component.pug b/tabby-serial/src/components/serialProfileSettings.component.pug
+index fbf422e986fdf012974315f9bb406d9dadf7bd9f..2241fbd3893ee9c9597c9442060414dc56817fda 100644
+--- a/tabby-serial/src/components/serialProfileSettings.component.pug
++++ b/tabby-serial/src/components/serialProfileSettings.component.pug
+@@ -103,4 +103,9 @@ ul.nav-tabs(ngbNav, #nav='ngbNav')
+         ng-template(ngbNavContent)
+             input-processing-settings([options]='profile.options.input')
+ 
++    li(ngbNavItem, *ngIf='hostApp.platform !== Platform.Web')
++        a(ngbNavLink) Logging
++        ng-template(ngbNavContent)
++            serial-log-settings([settings]='profile.options.recording', (settingsChange)='profile.options.recording = $event')
++
+ div([ngbNavOutlet]='nav')
+diff --git a/tabby-serial/src/components/serialRecordingPanel.component.pug b/tabby-serial/src/components/serialRecordingPanel.component.pug
+new file mode 100644
+index 0000000000000000000000000000000000000000..602d664fd53b7e3f41da1543feb53103d0a91e8e
+--- /dev/null
++++ b/tabby-serial/src/components/serialRecordingPanel.component.pug
+@@ -0,0 +1,11 @@
++serial-log-settings([settings]='settings', (settingsChange)='settingsChange.emit($event)', [disabled]='recording.needsClose || closingTab', [showAutoStart]='false')
++.d-flex.flex-wrap.gap-2
++    button.btn.btn-sm.btn-primary(type='button', *ngIf='!recording.needsClose', (click)='start()', [disabled]='!connected || !recording.canStart || closingTab') Start recording
++    button.btn.btn-sm.btn-secondary(type='button', *ngIf='recording.needsClose', (click)='stop()', [disabled]='recording.status.state === "closing" || closingTab') Stop recording and flush
++    button.btn.btn-sm.btn-link(type='button', (click)='openDirectory()', [disabled]='!recording.actualDirectory') Open log directory
++    span(role='status', [class.text-danger]='recording.status.state === "failed"') {{recording.status.state}}
++.log-path.small(*ngIf='recording.status.rawPath') Raw: {{recording.status.rawPath}}
++.log-path.small(*ngIf='recording.status.textPath') Text: {{recording.status.textPath}}
++.small.text-muted Raw written {{recording.status.writtenRawBytes}} bytes; pending raw {{recording.status.rawPendingBytes}} bytes; memory budget {{recording.status.pendingBytes}} bytes.
++.small.text-warning(*ngIf='recording.protocolExcludedBytes') Protocol RX excluded: {{recording.protocolExcludedBytes}} bytes.
++.small.text-danger(role='alert', *ngIf='recording.status.error') {{recording.status.error}} (Rejected {{recording.status.rejectedBytes}}, uncertain {{recording.status.uncertainRawBytes}} bytes.)
+diff --git a/tabby-serial/src/components/serialRecordingPanel.component.ts b/tabby-serial/src/components/serialRecordingPanel.component.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3e748f719572945c2fc5527dfac19cd626323bf
+--- /dev/null
++++ b/tabby-serial/src/components/serialRecordingPanel.component.ts
+@@ -0,0 +1,27 @@
++import { Component, EventEmitter, Input, Output } from '@angular/core'
++import { PlatformService } from 'tabby-core'
++import { SerialRecordingController, type SerialRecordingSettings } from '../serialRecording'
++
++@Component({
++    selector:'serial-recording-panel',
++    templateUrl:'./serialRecordingPanel.component.pug',
++    styles:[':host { display:block; padding: 10px; } .log-path { overflow-wrap:anywhere; }'],
++})
++export class SerialRecordingPanelComponent {
++    @Input() recording!: SerialRecordingController
++    @Input() settings?: Partial<SerialRecordingSettings>|null
++    @Input() profileName = ''
++    @Input() port = ''
++    @Input() connected = false
++    @Input() closingTab = false
++    @Output() settingsChange = new EventEmitter<SerialRecordingSettings>()
++    constructor (private platform: PlatformService) {}
++    start (): void {
++        if(this.connected&&!this.closingTab&&this.recording.canStart)this.recording.start(this.settings,this.profileName,this.port)
++    }
++    async stop (): Promise<void> { await this.recording.stop() }
++    openDirectory (): void {
++        const path = this.recording.actualDirectory
++        if(path)this.platform.openPath(path)
++    }
++}
+diff --git a/tabby-serial/src/components/serialTab.component.pug b/tabby-serial/src/components/serialTab.component.pug
+index 296ee489a3d08bb8b8c04443557cf5e40442085a..657ef6d5da723e63add62a04d791d1ae37f448a3 100644
+--- a/tabby-serial/src/components/serialTab.component.pug
++++ b/tabby-serial/src/components/serialTab.component.pug
+@@ -5,7 +5,7 @@ terminal-toolbar([tab]='this')
+ 
+     .me-auto
+ 
+-    button.btn.btn-sm.btn-link.me-3((click)='changeBaudRate()', *ngIf='session && session.open && hostApp.platform !== Platform.Web')
++    button.btn.btn-sm.btn-link.me-3((click)='changeBaudRate()', *ngIf='session && session.open && hostApp.platform !== Platform.Web', [disabled]='xmodemBusy')
+         span(translate) Change baud rate
+ 
+     button.btn.btn-sm.btn-link.me-2((click)='disconnect()', *ngIf='session && session.open')
+@@ -24,13 +24,22 @@ terminal-toolbar([tab]='this')
+         i.fas.fa-paper-plane.me-1
+         span(translate) Send bytes
+ 
++    button.btn.btn-sm.btn-link.me-2((click)='xmodemPanelOpen = !xmodemPanelOpen')
++        span XMODEM
++
+     button.btn.btn-sm.btn-link((click)='setReceiveHexDump(!receiveHexDump)', [class.active]='receiveHexDump')
+         span(translate) RX hex
+ 
++    button.btn.btn-sm.btn-link.me-2(*ngIf='hostApp.platform !== Platform.Web', (click)='recordingPanelOpen = !recordingPanelOpen', [class.text-danger]='recording.status.state === "failed"', [class.text-success]='recording.status.state === "recording"')
++        i.fas.fa-file-alt.me-1
++        | Logs ({{recording.status.state}})
++
++serial-recording-panel(*ngIf='hostApp.platform !== Platform.Web && recordingPanelOpen', [recording]='recording', [(settings)]='recordingSettings', [profileName]='profile.name', [port]='profile.options.port', [connected]='!!session?.open', [closingTab]='recordingClosingTab')
++
+ button.btn.btn-sm.btn-warning(*ngIf='retryBaud && !session?.open', (click)='recoverCH340()')
+     | CH340: temporarily switch to {{retryBaud}} baud, then reconnect at {{profile.options.baudrate}}
+ 
+-.serial-workbench-panel(*ngIf='payloadPanelOpen || receiveHexDump')
++.serial-workbench-panel(*ngIf='payloadPanelOpen || receiveHexDump || xmodemPanelOpen || xmodemBusy')
+     .serial-payload-panel(*ngIf='payloadPanelOpen')
+         .serial-payload-controls
+             select.form-select.form-select-sm([(ngModel)]='payloadMode', aria-label='Payload format')
+@@ -55,10 +64,21 @@ button.btn.btn-sm.btn-warning(*ngIf='retryBaud && !session?.open', (click)='reco
+                 option(value='cr') CR
+                 option(value='lf') LF
+                 option(value='crlf') CRLF
+-            button.btn.btn-sm.btn-primary((click)='sendSerialPayload()', [disabled]='!session || !session.open', translate) Send
++            button.btn.btn-sm.btn-primary((click)='sendSerialPayload()', [disabled]='!session || !session.open || xmodemBusy', translate) Send
+         .serial-payload-feedback(role='status')
+             .text-danger(*ngIf='payloadError') {{payloadError}}
+             .text-muted(*ngIf='payloadStatus') {{payloadStatus}}
+     .serial-rx-hex-panel(*ngIf='receiveHexDump')
+         strong(translate) Received bytes (hex view)
+         pre {{rxHexCapture.text || 'Waiting for serial data…'}}
++
++    .serial-payload-panel(*ngIf='xmodemPanelOpen || xmodemBusy')
++        strong XMODEM-128
++        .text-muted Select a file first, then manually start the receiver (for example U-Boot loadx) in the terminal. Click Start only when the receiver is ready. No boot command is sent by this tool.
++        .serial-payload-controls
++            input.form-control.form-control-sm(type='file', (change)='chooseXmodemFile($event)', [disabled]='xmodemBusy', aria-label='XMODEM file')
++            button.btn.btn-sm.btn-primary((click)='startXmodem()', [disabled]='!session?.open || !xmodemFile || xmodemBusy') Start
++            button.btn.btn-sm.btn-outline-danger((click)='cancelXmodem()', [disabled]='!xmodemBusy') Cancel
++        .text-muted(*ngIf='xmodemFile') {{xmodemFile.name}} ({{xmodemFile.size}} bytes; last block padded with 0x1A)
++        progress.w-100(*ngIf='xmodemTotal', [value]='xmodemSent', [max]='xmodemTotal')
++        .serial-payload-feedback(role='status') {{xmodemStatus}} {{xmodemSent}} / {{xmodemTotal}}
+diff --git a/tabby-serial/src/components/serialTab.component.ts b/tabby-serial/src/components/serialTab.component.ts
+index 60139abeaa5f4514add47563c0c8112dce4a7a8b..7d34776415d67b74252f482bcd5576fabd12d5a2 100644
+--- a/tabby-serial/src/components/serialTab.component.ts
++++ b/tabby-serial/src/components/serialTab.component.ts
+@@ -2,12 +2,13 @@
+ import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
+ import colors from 'ansi-colors'
+ import { Component, Injector } from '@angular/core'
+-import { Platform, ProfilesService, SelectorService } from 'tabby-core'
++import { Platform, ProfilesService, SelectorService, type ClosePreparationOwner } from 'tabby-core'
+ import { BaseTerminalTabComponent, ConnectableTerminalTabComponent } from 'tabby-terminal'
+ import { SerialService } from '../services/serial.service'
+ import { recoverCH340 as recoverCH340Port } from '../services/ch340Recovery'
+ import { waitForSerialOperation } from '../services/serialDeadline'
+ import { SerialSession, BAUD_RATES, SerialProfile } from '../api'
++import { normalizeSerialRecordingSettings, SerialRecordingController, SerialRecordingClosePreparation } from '../serialRecording'
+ import { encodeTextPayload, parseHexPayload, SerialLineEnding, SerialRxHexCapture } from '../serialPayload'
+ 
+ /** @hidden */
+@@ -26,8 +27,60 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     private sessionGeneration = 0
+     private pendingClose?: Promise<void>
+     private tabClosing = false
++    recordingPanelOpen = false
++    recordingSettings = normalizeSerialRecordingSettings()
++    private lastRecordingError: string|null = null
++    readonly recording = new SerialRecordingController(status => this.zone.run(() => {
++        if (status.state === 'failed' && status.error !== this.lastRecordingError) {
++            this.lastRecordingError = status.error
++            this.recordingPanelOpen = true
++            this.notifications.error(status.error ?? 'Serial recording failed.')
++        } else if (status.state === 'recording') {
++            this.lastRecordingError = null
++        }
++    }))
++    private recordingClose = new SerialRecordingClosePreparation(this.recording, {
++        closeNative: async () => {
++            this.tabClosing = true
++            ++this.sessionGeneration
++            this.isDisconnectedByHand = true
++            this.stopSpinner()
++            await this.awaitOperation(this.closeCurrentSession(), 'Serial close')
++            if (this.recoveryOperation) {
++                await this.awaitOperation(this.recoveryOperation, 'CH340 recovery')
++            }
++        },
++        confirmIncomplete: async warning => {
++            this.recordingPanelOpen = true
++            const response = await this.platform.showMessageBox({
++                type:'warning',
++                message:'Serial recording is not fully verified.',
++                detail:warning + '\nKeeping the tab open allows the writer to settle. Closing anyway may leave an incomplete log.',
++                buttons:['Keep tab open','Close anyway (log may be incomplete)'],
++                defaultId:0,cancelId:0,
++            })
++            return response.response === 1
++        },
++        cancelNotice: status => {
++            this.recordingPanelOpen = true
++            this.notifications.notice(status.state === 'recording'
++                ? 'Close cancelled; recording retained. Reconnect only after native serial closure settles.'
++                : 'Close cancelled; logging has stopped or is draining. Reconnect as needed and start recording manually. The interval cannot be backfilled.')
++        },
++        error: error => this.notifications.error(String(error)),
++    })
++    private finalDestroy?:Promise<void>
++    get recordingClosingTab (): boolean { return this.tabClosing || this.recordingClose.pending }
+     private operationTimeoutMs = 10000
+     private changingBaud = false
++    xmodemPanelOpen = false
++    xmodemFile: File | null = null
++    xmodemStatus = ''
++    xmodemSent = 0
++    xmodemTotal = 0
++    private xmodemGeneration = 0
++    private xmodemSession: SerialSession | null = null
++    get xmodemBusy (): boolean { return !!this.xmodemSession }
+     payloadPanelOpen = false
+     payloadMode: 'text'|'hex' = 'text'
+     textPayload = ''
+@@ -48,6 +101,7 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     }
+ 
+     ngOnInit () {
++        this.recordingSettings = normalizeSerialRecordingSettings(this.profile.options.recording)
+         this.subscribeUntilDestroyed(this.hotkeys.hotkey$, hotkey => {
+             if (!this.hasFocus) {
+                 return
+@@ -121,6 +175,9 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+         this.payloadError = null
+         this.rxHexCapture.reset()
+         const session = new SerialSession(this.injector, this.profile)
++        if (this.hostApp.platform !== Platform.Web) {
++            session.setRecordingController(this.recording)
++        }
+         this.setSession(session)
+         session.setReceiveHexDump(this.receiveHexDump)
+         this.startSpinner(this.translate.instant(_('Connecting')))
+@@ -190,18 +247,44 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+         }
+     }
+ 
+-    async destroy (): Promise<void> {
+-        if (this.tabClosing) {
++    prepareForClose (owner: ClosePreparationOwner): Promise<boolean> {
++        return this.recordingClose.prepare(owner)
++    }
++
++    cancelPreparedClose (owner: ClosePreparationOwner): void {
++        if (this.recordingClose.cancel(owner)) {
++            this.tabClosing = false
++        }
++    }
++
++    async destroy (_skipDestroyedEvent = false, owner?: ClosePreparationOwner): Promise<void> {
++        if (this.finalDestroy) {
++            return this.finalDestroy
++        }
++        const token = owner ?? {}
++        // A raw/direct destroy cannot hijack a prepared leaf owned by a
++        // different close transaction. Only that transaction may commit.
++        if (this.recordingClose.pending && !this.recordingClose.owns(token)) {
+             return
+         }
+         this.tabClosing = true
+         ++this.sessionGeneration
+         this.isDisconnectedByHand = true
+-        // UI teardown must not hang on a stuck driver. The asynchronously retained
+-        // close still owns the port until the real native callback settles.
+-        const closing = this.closeCurrentSession()
+-        void this.awaitOperation(closing, 'Serial close').catch(error => this.notifications.error(error.message))
+-        await super.destroy()
++        this.finalDestroy = Promise.resolve().then(async () => {
++            if (!await this.prepareForClose(token)) {
++                this.cancelPreparedClose(token)
++                this.finalDestroy = undefined
++                return
++            }
++            const closing = this.closeCurrentSession()
++            void this.awaitOperation(closing, 'Serial close').catch(error => this.notifications.error(error.message))
++            const logClose = this.recording.dispose()
++            if (!this.recordingClose.forceClose) {
++                await logClose
++            }
++            await super.destroy()
++        })
++        return this.finalDestroy
+     }
+ 
+     // Explicit recovery only. Do not transmit or run login scripts at the temporary rate.
+@@ -267,7 +350,7 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     }
+ 
+     async changeBaudRate () {
+-        if (this.changingBaud) {
++        if (this.changingBaud || this.xmodemBusy || this.session?.isTransferActive) {
+             return
+         }
+         this.changingBaud = true
+@@ -280,7 +363,7 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+                     name: x.toString(), result: x, weight: x,
+                 })),
+             )
+-            if (!this.tabClosing && generation === this.sessionGeneration && this.session === session && session?.open && session.serial?.isOpen) {
++            if (!this.tabClosing && generation === this.sessionGeneration && this.session === session && session?.open && session.serial?.isOpen && !session.isTransferActive) {
+                 const update = session.updateBaudRate(rate)
+                 try {
+                     await this.awaitOperation(update, 'Serial baud rate change')
+@@ -305,6 +388,60 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+         }
+     }
+ 
++    chooseXmodemFile (event: Event): void {
++        const input = event.target as HTMLInputElement
++        if (this.xmodemBusy) return
++        const file = input.files?.[0] ?? null
++        this.xmodemFile = file && file.size > 0 && file.size <= 64 * 1024 * 1024 ? file : null
++        this.xmodemStatus = file && !this.xmodemFile ? 'Choose a non-empty file up to 64 MiB.' : ''
++    }
++
++    async startXmodem (): Promise<void> {
++        const session = this.session
++        const file = this.xmodemFile
++        const generation = this.sessionGeneration
++        if (!session?.open || !file || this.xmodemBusy || this.changingBaud || this.tabClosing) return
++        this.xmodemSession = session
++        const transferGeneration = ++this.xmodemGeneration
++        this.xmodemSent = 0
++        this.xmodemTotal = file.size
++        this.xmodemStatus = 'Reading file…'
++        const current = () => !this.tabClosing && generation === this.sessionGeneration && this.session === session && this.xmodemSession === session && this.xmodemGeneration === transferGeneration
++        try {
++            const bytes = new Uint8Array(await file.arrayBuffer())
++            if (!current() || !session.open) return
++            if (bytes.length !== file.size) throw new Error('File size changed while reading.')
++            this.xmodemStatus = 'Waiting for receiver (C or NAK)…'
++            const result = await session.sendXmodem(bytes, ack => {
++                if (current()) {
++                    this.xmodemSent = ack
++                    this.xmodemStatus = 'Sending (only acknowledged data counted)…'
++                }
++            })
++            if (current()) {
++                this.xmodemStatus = result.status === 'success' ? 'Transfer acknowledged by receiver.'
++                    : result.status + ': ' + (result.error ?? '')
++            }
++        } catch (error) {
++            if (current()) this.xmodemStatus = String(error.message ?? error)
++        } finally {
++            if (this.xmodemSession === session && this.xmodemGeneration === transferGeneration) this.xmodemSession = null
++        }
++    }
++
++    cancelXmodem (): void {
++        const session = this.xmodemSession
++        if (!session) return
++        if (session.isTransferActive) {
++            session.cancelXmodem()
++            this.xmodemStatus = 'Cancelling…'
++        } else {
++            ++this.xmodemGeneration
++            this.xmodemSession = null
++            this.xmodemStatus = 'Cancelled before transfer.'
++        }
++    }
++
+     sendSerialPayload (): void {
+         this.payloadError = null
+         this.payloadStatus = null
+diff --git a/tabby-serial/src/dailySessionLog.ts b/tabby-serial/src/dailySessionLog.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..35c735e1e9412ba19a57c0deb1733bd6c6f3dde0
+--- /dev/null
++++ b/tabby-serial/src/dailySessionLog.ts
+@@ -0,0 +1,252 @@
++import { mkdir, open } from 'node:fs/promises'
++import { join } from 'node:path'
++import { randomBytes } from 'node:crypto'
++import { StringDecoder } from 'node:string_decoder'
++
++export type DailyLogState = 'idle' | 'recording' | 'closing' | 'closed' | 'failed'
++export interface DailyLogStatus {
++    state: DailyLogState
++    rawPath: string|null
++    textPath: string|null
++    acceptedBytes: number
++    pendingBytes: number
++    rawPendingBytes: number
++    writtenRawBytes: number
++    uncertainRawBytes: number
++    rejectedBytes: number
++    error: string|null
++}
++export interface DailyLogOptions {
++    directory: string
++    profile: string
++    port: string
++    filenamePattern?: string
++    timestampText?: boolean
++    maxPendingBytes?: number
++}
++interface LogFile {
++    write(data: Buffer, offset: number, length: number, position: null): Promise<{bytesWritten:number}>
++    sync(): Promise<void>
++    close(): Promise<void>
++}
++export interface LogStorage {
++    mkdir(directory:string):Promise<void>
++    openExclusive(path:string):Promise<LogFile>
++}
++export interface DailyLogDependencies {
++    now?:()=>Date
++    storage?:LogStorage
++    sessionId?:string
++}
++const nativeStorage: LogStorage = {
++    mkdir: async path => { await mkdir(path, {recursive:true}) },
++    openExclusive: async path => open(path, 'ax', 0o600),
++}
++const pad=(n:number,w=2)=>String(n).padStart(w,'0')
++export function localLogDate(d:Date):string {
++    return pad(d.getFullYear(),4)+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())
++}
++function timestamp(d:Date):string {
++    const offset=d.getTimezoneOffset()
++    return localLogDate(d)+' '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds())+'.'+pad(d.getMilliseconds(),3)+' '+(offset>0?'-':'+')+pad(Math.floor(Math.abs(offset)/60))+':'+pad(Math.abs(offset)%60)
++}
++const sanitize=(s:string)=>s.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/^[ .]+|[ .]+$/g,'').slice(0,48)||'session'
++export function idleLogStatus(): DailyLogStatus {
++    return {state:'idle',rawPath:null,textPath:null,acceptedBytes:0,pendingBytes:0,rawPendingBytes:0,writtenRawBytes:0,uncertainRawBytes:0,rejectedBytes:0,error:null}
++}
++type DataItem={type:'data',data:Buffer,day:string,at:Date,text:boolean,breakTextBefore:boolean,cost:number}
++type Barrier={type:'barrier'|'close',seq:number,promise:Promise<DailyLogStatus>,resolve:(result:DailyLogStatus)=>void}
++type Item=DataItem|Barrier
++export class DailySessionLog {
++    private status=idleLogStatus()
++    private storage:LogStorage
++    private now:()=>Date
++    private id:string
++    private limit:number
++    private pattern:string
++    private raw?:LogFile
++    private text?:LogFile
++    private day=''
++    private segment=0
++    private decoder=new StringDecoder('utf8')
++    private textBoundary=false
++    private freshLine=true
++    private queue:Item[]=[]
++    private draining=false
++    private fatalIO=false
++    private acceptedSeq=0
++    private activeBarrier?:Barrier
++    private pendingBarrier?:Barrier
++    private closeBarrier?:Barrier
++    constructor(private options:DailyLogOptions,private onStatus?:(status:DailyLogStatus)=>void,deps:DailyLogDependencies={}) {
++        this.storage=deps.storage??nativeStorage
++        this.now=deps.now??(()=>new Date())
++        this.id=deps.sessionId??randomBytes(8).toString('hex')
++        this.limit=options.maxPendingBytes??16*1024*1024
++        this.pattern=options.filenamePattern??'{profile}-{port}-{date}-{session}'
++        if (!this.pattern.includes('{date}') || /[<>:"/\\|?*\x00-\x1f]/.test(this.pattern) ||
++            /[{}]/.test(this.pattern.replace(/\{(?:date|session|profile|port)\}/g,'')) ||
++            !Number.isSafeInteger(this.limit)||this.limit<=0) throw Error('Invalid log filename or memory limit')
++        this.status.state='recording'
++        this.publish()
++    }
++    snapshot():DailyLogStatus {return {...this.status}}
++    private publish():void {try{this.onStatus?.(this.snapshot())}catch{/* observer cannot break disk writer */}}
++    /** An excluded protocol interval breaks ordinary text continuity. Record
++     * the boundary on the next queued byte chunk rather than growing a queue
++     * for arbitrarily many excluded chunks. */
++    breakTextDecoder():void {
++        if(this.status.state==='recording'&&this.options.timestampText)this.textBoundary=true
++    }
++    append(data:Buffer,includeText=true,receivedAt?:Date):boolean {
++        if (!data.length)return true
++        if (this.status.state!=='recording') {this.status.rejectedBytes+=data.length;return false}
++        // Bound both retained RX and worst-case timestamp expansion. Conservative
++        // per-byte overhead allows text with one newline per byte.
++        const cost=data.length*(includeText&&this.options.timestampText?48:1)+128
++        if (!Number.isSafeInteger(cost)||this.status.pendingBytes+cost>this.limit) {
++            this.status.rejectedBytes+=data.length
++            this.fail(Error('Serial log memory limit reached; recording stopped.'))
++            this.schedule();return false
++        }
++        const at=new Date((receivedAt??this.now()).getTime())
++        this.queue.push({type:'data',data:Buffer.from(data),day:localLogDate(at),at,text:includeText,breakTextBefore:this.textBoundary,cost})
++        this.textBoundary=false
++        this.status.acceptedBytes+=data.length
++        this.status.pendingBytes+=cost
++        this.status.rawPendingBytes+=data.length
++        this.acceptedSeq++
++        this.schedule()
++        return true
++    }
++    private fail(error:unknown):void {
++        this.status.state='failed';this.status.error??=error instanceof Error?error.message:String(error);this.publish()
++    }
++    private barrier(type:'barrier'|'close'):Barrier {
++        let resolve!:(s:DailyLogStatus)=>void
++        const promise=new Promise<DailyLogStatus>(r=>{resolve=r})
++        return {type,seq:this.acceptedSeq,promise,resolve}
++    }
++    flush():Promise<DailyLogStatus> {
++        if(this.closeBarrier)return this.closeBarrier.promise
++        if(this.status.state==='closed')return Promise.resolve(this.snapshot())
++        // One active barrier and at most one newer queued barrier. Advancing the
++        // queued barrier behind later data preserves each caller's lower bound.
++        if(this.activeBarrier?.seq===this.acceptedSeq)return this.activeBarrier.promise
++        if(this.pendingBarrier) {
++            const b=this.pendingBarrier
++            if(b.seq!==this.acceptedSeq) {
++                const idx=this.queue.indexOf(b)
++                if(idx>=0){this.queue.splice(idx,1);b.seq=this.acceptedSeq;this.queue.push(b)}
++            }
++            return b.promise
++        }
++        const b=this.pendingBarrier=this.barrier('barrier')
++        this.queue.push(b);this.schedule();return b.promise
++    }
++    close():Promise<DailyLogStatus> {
++        if(this.closeBarrier)return this.closeBarrier.promise
++        if(this.status.state==='closed')return Promise.resolve(this.snapshot())
++        if(this.status.state!=='failed'){this.status.state='closing';this.publish()}
++        const b=this.closeBarrier=this.barrier('close')
++        this.queue.push(b);this.schedule();return b.promise
++    }
++    private schedule():void {
++        if(this.draining)return
++        this.draining=true
++        void this.drain()
++    }
++    private async writeAll(file:LogFile,data:Buffer,raw=false):Promise<void> {
++        for(let offset=0;offset<data.length;){
++            const result=await file.write(data,offset,data.length-offset,null)
++            if(!Number.isInteger(result.bytesWritten)||result.bytesWritten<=0||result.bytesWritten>data.length-offset)throw Error('Invalid/zero-progress log write')
++            offset+=result.bytesWritten
++            if(raw){this.status.writtenRawBytes+=result.bytesWritten;this.status.rawPendingBytes-=result.bytesWritten}
++        }
++    }
++    private async writeText(text:string,at:Date):Promise<void> {
++        if(!this.text||!text)return
++        // Keep a single rendered chunk, bounded by admission estimate.
++        let out=''
++        for(const piece of text.split(/(?<=\n)/)) {
++            if(!piece.length)continue
++            if(this.freshLine)out+='['+timestamp(at)+'] '
++            out+=piece
++            this.freshLine=piece.endsWith('\n')
++        }
++        await this.writeAll(this.text,Buffer.from(out))
++    }
++    private async finishFiles():Promise<void> {
++        let failure:unknown
++        const raw=this.raw,text=this.text
++        if(text){try{await this.writeText(this.decoder.end(),this.now())}catch(e){failure=e}}
++        this.raw=undefined;this.text=undefined
++        for(const file of [raw,text])if(file){
++            try{await file.sync()}catch(e){failure??=e}
++            try{await file.close()}catch(e){failure??=e}
++        }
++        this.decoder=new StringDecoder('utf8');this.freshLine=true
++        if(failure)throw failure
++    }
++    private async ensureSegment(day:string):Promise<void> {
++        if(this.raw&&this.day===day)return
++        await this.finishFiles()
++        await this.storage.mkdir(this.options.directory)
++        this.day=day
++        const vals:Record<string,string>={date:day,session:this.id,profile:sanitize(this.options.profile??''),port:sanitize(this.options.port??'')}
++        let stem=this.pattern.replace(/\{(date|session|profile|port)\}/g,(_,key)=>vals[key])
++        if(!this.pattern.includes('{session}'))stem+='-'+this.id
++        stem+='-'+pad(++this.segment,4)
++        if(/^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)/i.test(stem)||stem.length>200)throw Error('Unsafe log file name')
++        const rawPath=join(this.options.directory,stem+'.raw')
++        this.raw=await this.storage.openExclusive(rawPath)
++        this.status.rawPath=rawPath
++        this.status.textPath=null
++        if(this.options.timestampText){
++            const textPath=join(this.options.directory,stem+'.log')
++            this.text=await this.storage.openExclusive(textPath);this.status.textPath=textPath
++        }
++        this.publish()
++    }
++    private async drain():Promise<void> {
++        try{
++            while(this.queue.length){
++                const item=this.queue.shift()!
++                if(item.type==='data'){
++                    if(this.fatalIO){
++                        this.status.rawPendingBytes-=item.data.length;this.status.uncertainRawBytes+=item.data.length
++                        this.status.pendingBytes-=item.cost;continue
++                    }
++                    const before=this.status.writtenRawBytes
++                    try{
++                        await this.ensureSegment(item.day)
++                        await this.writeAll(this.raw!,item.data,true)
++                        if(this.text){
++                            if(item.breakTextBefore||!item.text){
++                                // Never join an incomplete ordinary UTF-8 prefix
++                                // to bytes across a hidden XMODEM protocol gap.
++                                await this.writeText(this.decoder.end(),item.at)
++                                this.decoder=new StringDecoder('utf8')
++                            }
++                            if(item.text)await this.writeText(this.decoder.write(item.data),item.at)
++                        }
++                    }catch(e){
++                        const left=item.data.length-(this.status.writtenRawBytes-before)
++                        this.status.rawPendingBytes-=left;this.status.uncertainRawBytes+=left
++                        this.fatalIO=true;this.fail(e)
++                    }finally{this.status.pendingBytes-=item.cost}
++                    continue
++                }
++                this.activeBarrier=item
++                if(this.pendingBarrier===item)this.pendingBarrier=undefined
++                try{
++                    if(item.type==='close'||this.fatalIO)await this.finishFiles()
++                    else{await this.raw?.sync();await this.text?.sync()}
++                }catch(e){this.fatalIO=true;this.fail(e)}
++                if(item.type==='close'&&this.status.state!=='failed')this.status.state='closed'
++                this.publish();item.resolve(this.snapshot());this.activeBarrier=undefined
++            }
++            if(this.status.state==='failed')try{await this.finishFiles()}catch(e){this.fail(e)}
++        }finally{this.draining=false;if(this.queue.length)this.schedule()}
++    }
++}
+diff --git a/tabby-serial/src/index.ts b/tabby-serial/src/index.ts
+index 81390ed22d4e7d8e9eaa6e1d74b1ce729c318955..164d757b7d4f2d024c1aeb0312da5c44634a3e64 100644
+--- a/tabby-serial/src/index.ts
++++ b/tabby-serial/src/index.ts
+@@ -8,6 +8,8 @@ import TabbyTerminalModule from 'tabby-terminal'
+ 
+ import { SerialProfileSettingsComponent } from './components/serialProfileSettings.component'
+ import { SerialTabComponent } from './components/serialTab.component'
++import { SerialLogSettingsComponent } from './components/serialLogSettings.component'
++import { SerialRecordingPanelComponent } from './components/serialRecordingPanel.component'
+ 
+ import { SerialConfigProvider } from './config'
+ import { RecoveryProvider } from './recoveryProvider'
+@@ -35,6 +37,8 @@ import { SerialProfilesService } from './profiles'
+     declarations: [
+         SerialProfileSettingsComponent,
+         SerialTabComponent,
++        SerialLogSettingsComponent,
++        SerialRecordingPanelComponent,
+     ],
+ })
+ export default class SerialModule { } // eslint-disable-line @typescript-eslint/no-extraneous-class
+diff --git a/tabby-serial/src/profiles.ts b/tabby-serial/src/profiles.ts
+index bece43d2358a8915591d3b2853c30114c65d8337..d358a79fc24a7eff077a3e00419ff73bca4b22a0 100644
+--- a/tabby-serial/src/profiles.ts
++++ b/tabby-serial/src/profiles.ts
+@@ -7,6 +7,7 @@ import { SerialProfileSettingsComponent } from './components/serialProfileSettin
+ import { SerialTabComponent } from './components/serialTab.component'
+ import { SerialService } from './services/serial.service'
+ import { BAUD_RATES, SerialProfile } from './api'
++import { normalizeSerialRecordingSettings } from './serialRecording'
+ 
+ @Injectable({ providedIn: 'root' })
+ export class SerialProfilesService extends QuickConnectProfileProvider<SerialProfile> {
+@@ -31,6 +32,7 @@ export class SerialProfilesService extends QuickConnectProfileProvider<SerialPro
+             scripts: [],
+             slowSend: false,
+             input: { backspace: 'backspace' },
++            recording: normalizeSerialRecordingSettings(),
+         },
+         clearServiceMessagesOnConnect: false,
+     }
+diff --git a/tabby-serial/src/serialRecording.ts b/tabby-serial/src/serialRecording.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9be003e7f7ef0b58854d1281e9731d516d553632
+--- /dev/null
++++ b/tabby-serial/src/serialRecording.ts
+@@ -0,0 +1,139 @@
++import { isAbsolute, dirname } from 'node:path'
++import { DailySessionLog, idleLogStatus, type DailyLogOptions, type DailyLogStatus } from './dailySessionLog'
++export interface SerialRecordingSettings {
++    autoStart:boolean
++    directory:string
++    filenamePattern:string
++    timestampText:boolean
++    recordProtocolRx:boolean
++}
++export type SerialRecordingStatus=DailyLogStatus
++export function normalizeSerialRecordingSettings(value?:unknown):SerialRecordingSettings {
++    // Imported profiles are runtime data, not guaranteed by the TypeScript type.
++    // Only an actual boolean true opts into recording or timestamped text.
++    const config = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
++    return {
++        autoStart: config.autoStart === true,
++        directory: typeof config.directory === 'string' ? config.directory : '',
++        filenamePattern: typeof config.filenamePattern === 'string' ? config.filenamePattern : '{profile}-{port}-{date}-{session}',
++        timestampText: config.timestampText === true,
++        // Preserve the documented default for omitted settings, but do not
++        // interpret malformed values as consent to retain protocol RX.
++        recordProtocolRx: config.recordProtocolRx === undefined || config.recordProtocolRx === true,
++    }
++}
++type Factory=(options:DailyLogOptions,notify:(status:DailyLogStatus)=>void)=>DailySessionLog
++export class SerialRecordingController {
++    private writer?:DailySessionLog
++    private closing?:Promise<DailyLogStatus>
++    private currentStatus=idleLogStatus()
++    private started=false
++    private frozen=false
++    private disposed=false
++    private activePort=''
++    private recordProtocolRx=true
++    protocolExcludedBytes=0
++    constructor(private notify?:(state:DailyLogStatus)=>void,private factory:Factory=(opt,notify)=>new DailySessionLog(opt,notify)){}
++    get status():DailyLogStatus {return this.writer?.snapshot()??{...this.currentStatus}}
++    get canStart():boolean{return !this.disposed&&!this.frozen&&!this.writer&&!this.closing}
++    get needsClose():boolean{return !!this.writer||!!this.closing}
++    get actualDirectory():string|null {const path=this.status.rawPath;return path?dirname(path):null}
++    freezeStart():void {this.frozen=true}
++    resumeStart():void {if(!this.disposed)this.frozen=false}
++    async prepareConnection(settings:Partial<SerialRecordingSettings>|null|undefined,profile:string,port:string):Promise<void>{
++        if(this.writer&&this.activePort!==port)void this.stop()
++        if(!this.started&&!this.frozen&&!this.disposed){
++            this.started=true
++            const config=normalizeSerialRecordingSettings(settings)
++            if(config.autoStart)this.start(config,profile,port)
++        }
++    }
++    start(settings:Partial<SerialRecordingSettings>|null|undefined,profile:string,port:string):boolean{
++        if(!this.canStart)return false
++        this.started=true
++        this.currentStatus=idleLogStatus()
++        this.protocolExcludedBytes=0
++        try{
++            const cfg=normalizeSerialRecordingSettings(settings)
++            if(!isAbsolute(cfg.directory.trim())||!port?.trim())throw Error('Choose an absolute log directory and serial port.')
++            this.activePort=port;this.recordProtocolRx=cfg.recordProtocolRx
++            this.writer=this.factory({directory:cfg.directory.trim(),profile,port,filenamePattern:cfg.filenamePattern,timestampText:cfg.timestampText},s=>{this.currentStatus=s;this.notify?.(s)})
++            return true
++        }catch(e){this.currentStatus={...this.currentStatus,state:'failed',error:String(e)};this.notify?.(this.currentStatus);return false}
++    }
++    append(data:Buffer,protocolOwned=false,receivedAt?:Date):boolean{
++        if(!this.writer||this.closing)return false
++        if(protocolOwned&&!this.recordProtocolRx){
++            if(data.length)this.writer.breakTextDecoder()
++            this.protocolExcludedBytes+=data.length
++            return true
++        }
++        return this.writer.append(data,!protocolOwned,receivedAt)
++    }
++    flush():Promise<DailyLogStatus>{return this.writer?.flush()??Promise.resolve(this.status)}
++    stop():Promise<DailyLogStatus>{
++        if(this.closing)return this.closing
++        if(!this.writer)return Promise.resolve(this.status)
++        const writer=this.writer
++        this.closing=writer.close().then(s=>{
++            this.currentStatus=s;this.writer=undefined;this.closing=undefined;return s
++        })
++        return this.closing
++    }
++    dispose():Promise<DailyLogStatus>{this.disposed=true;this.frozen=true;return this.stop()}
++}
++export async function waitForSerialRecordingClose(recorder:SerialRecordingController,timeoutMs=10000):Promise<{result:'closed'|'failed'|'timeout',status:DailyLogStatus}>{
++    let timer:ReturnType<typeof setTimeout>|undefined
++    try{return await Promise.race([
++        recorder.stop().then(status=>({result:status.state==='failed'?'failed' as const:'closed' as const,status})),
++        new Promise<{result:'timeout',status:DailyLogStatus}>(resolve=>{timer=setTimeout(()=>resolve({result:'timeout',status:recorder.status}),timeoutMs)}),
++    ])}finally{if(timer)clearTimeout(timer)}
++}
++
++/** Close transactions are independent even when they share a serial leaf.
++ * Foreign preparations cannot borrow a completed state and foreign rollbacks
++ * cannot unfreeze the recording. A successful commit owns the freeze until
++ * the controller is disposed; a cancelled native close is never silently undone. */
++export class SerialRecordingClosePreparation {
++    private owner?:object
++    private task?:Promise<boolean>
++    private prepared=false
++    private hadWriter=false
++    private forced=false
++    constructor(private readonly recorder:SerialRecordingController,private readonly callbacks:{
++        closeNative:()=>Promise<void>,
++        confirmIncomplete:(warning:string)=>Promise<boolean>,
++        cancelNotice:(status:DailyLogStatus)=>void,
++        error:(error:unknown)=>void,
++    }){}
++    get pending():boolean{return !!this.owner}
++    get forceClose():boolean{return this.forced}
++    owns(owner:object):boolean{return this.owner===owner}
++    isPrepared(owner:object):boolean{return this.owns(owner)&&this.prepared}
++    prepare(owner:object):Promise<boolean>{
++        if(this.owner&&this.owner!==owner)return Promise.resolve(false)
++        if(this.task)return this.task
++        this.owner=owner;this.recorder.freezeStart();this.hadWriter=this.recorder.needsClose
++        if(!this.hadWriter){this.prepared=true;return this.task=Promise.resolve(true)}
++        this.task=Promise.resolve().then(async()=>{
++            let warning:string|undefined
++            try{await this.callbacks.closeNative()}catch(e){warning='Native serial close not confirmed: '+String(e)}
++            if(!warning){
++                const close=await waitForSerialRecordingClose(this.recorder)
++                if(close.result==='closed'){this.prepared=true;return true}
++                warning=close.result==='timeout'?'Log writer is still draining; '+close.status.rawPendingBytes+' raw bytes pending.':'Log close failed: '+close.status.error
++            }
++            if(!await this.callbacks.confirmIncomplete(warning))return false
++            this.forced=true;this.prepared=true;void this.recorder.stop();return true
++        }).catch(e=>{this.callbacks.error(e);return false})
++        return this.task
++    }
++    cancel(owner:object):boolean{
++        if(!this.owns(owner))return false
++        this.owner=undefined;this.task=undefined;this.prepared=false;this.forced=false
++        this.recorder.resumeStart()
++        if(this.hadWriter)this.callbacks.cancelNotice(this.recorder.status)
++        this.hadWriter=false
++        return true
++    }
++}
+diff --git a/tabby-serial/src/xmodemSender.ts b/tabby-serial/src/xmodemSender.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5169935969f38f1168cc6dca218b50838f7b6ce
+--- /dev/null
++++ b/tabby-serial/src/xmodemSender.ts
+@@ -0,0 +1,239 @@
++/** XMODEM-128 sender. Binary transport only; no terminal escapes or text conversion. */
++export const SOH = 0x01
++export const EOT = 0x04
++export const ACK = 0x06
++export const NAK = 0x15
++export const CAN = 0x18
++export const CRC_REQUEST = 0x43
++export const SUB = 0x1a
++export type XModemMode = 'crc' | 'checksum'
++export type XModemResult = { status: 'success' | 'cancelled' | 'remote-cancelled' | 'failed', bytesAcknowledged: number, error?: string, requiresClose?: boolean }
++export interface XModemOptions {
++    write: (bytes: Uint8Array) => Promise<void>
++    beforeFirstFrame?: () => Promise<void>
++    onProgress?: (bytesAcknowledged: number, total: number) => void
++    handshakeTimeoutMs?: number
++    responseTimeoutMs?: number
++    transportTimeoutMs?: number
++    maxRetries?: number
++    quietMs?: number
++}
++export function crc16 (bytes: Uint8Array): number {
++    let crc = 0
++    for (const value of bytes) {
++        crc ^= value << 8
++        for (let i = 0; i < 8; i++) {
++            crc = ((crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1)) & 0xffff
++        }
++    }
++    return crc
++}
++export function makeFrame (sequence: number, bytes: Uint8Array, mode: XModemMode): Uint8Array {
++    if (bytes.length > 128) throw new Error('XMODEM frame exceeds 128 bytes')
++    const packet = new Uint8Array(mode === 'crc' ? 133 : 132)
++    packet[0] = SOH
++    packet[1] = sequence & 0xff
++    packet[2] = 0xff ^ packet[1]
++    packet.fill(SUB, 3, 131)
++    packet.set(bytes, 3)
++    if (mode === 'crc') {
++        const crc = crc16(packet.subarray(3, 131))
++        packet[131] = crc >> 8
++        packet[132] = crc & 0xff
++    } else {
++        packet[131] = packet.subarray(3, 131).reduce((sum, b) => (sum + b) & 0xff, 0)
++    }
++    return packet
++}
++type Waiter = { kind: 'handshake' | 'block' | 'eot', resolve: (value: number) => void }
++const STOP = -1
++class StopError extends Error {}
++class TransportError extends Error {}
++export class XModemSender {
++    private state: 'idle' | 'protocol' | 'cleanup' | 'terminal' = 'idle'
++    private stop?: 'cancelled' | 'remote-cancelled' | 'disconnected'
++    private waiter?: Waiter
++    private consecutiveCan = 0
++    private acknowledged = 0
++    private started = false
++    private handshakeEstablished = false
++    private canWrite = true
++    private localCancelCommitted = false
++    private readonly opts: XModemOptions
++    constructor (options: XModemOptions) { this.opts = options }
++    get ownsReceive (): boolean { return this.state === 'protocol' || this.state === 'cleanup' }
++    /** Returns number of initial bytes consumed by protocol. Remainder is ordinary terminal output. */
++    receive (data: Uint8Array): number {
++        if (!this.ownsReceive) return 0
++        for (let i = 0; i < data.length; i++) {
++            const b = data[i]
++            if (this.state === 'cleanup') {
++                // A competing remote cancellation may end the protocol before our
++                // local CAN is committed (for example while prior TX drain is pending).
++                if (b === CAN) {
++                    if (++this.consecutiveCan >= 2 && !this.localCancelCommitted) {
++                        this.setStop('remote-cancelled')
++                        this.state = 'terminal'
++                        return i + 1
++                    }
++                    continue
++                }
++                this.consecutiveCan = 0
++                if (b === ACK || b === NAK || b === EOT) continue
++                this.state = 'terminal'
++                return i
++            }
++            if (b === CAN) {
++                if (++this.consecutiveCan >= 2) {
++                    this.setStop('remote-cancelled')
++                    this.state = 'terminal'
++                    return i + 1
++                }
++                continue
++            }
++            this.consecutiveCan = 0
++            const waiter = this.waiter
++            if (!waiter) continue
++            const accepted = waiter.kind === 'handshake' ? b === CRC_REQUEST || b === NAK : b === ACK || b === NAK
++            if (!accepted) continue
++            this.waiter = undefined
++            if (waiter.kind === 'handshake') this.handshakeEstablished = true
++            waiter.resolve(b)
++            if (waiter.kind === 'eot' && b === ACK) {
++                this.state = 'terminal'
++                return i + 1
++            }
++        }
++        return data.length
++    }
++    cancel (): void {
++        // Final EOT ACK already ends the protocol, even if native drain is pending.
++        if (this.state === 'terminal') return
++        this.setStop('cancelled')
++        if (this.state === 'protocol') this.state = this.handshakeEstablished ? 'cleanup' : 'terminal'
++    }
++    disconnected (): void { this.canWrite = false; this.setStop('disconnected'); this.state = 'terminal' }
++    private setStop (reason: 'cancelled' | 'remote-cancelled' | 'disconnected'): void {
++        if (!this.stop || reason === 'disconnected' ||
++            (reason === 'remote-cancelled' && this.stop === 'cancelled' && !this.localCancelCommitted)) this.stop = reason
++        const w = this.waiter
++        this.waiter = undefined
++        w?.resolve(STOP)
++    }
++    private throwIfStopped (): void { if (this.stop) throw new StopError(this.stop) }
++    private transportDeadline (action: () => Promise<void>): Promise<void> {
++        return new Promise((resolve, reject) => {
++            const timer = setTimeout(() => reject(new TransportError('serial write/drain timed out')), this.opts.transportTimeoutMs ?? 15000)
++            Promise.resolve().then(action).then(() => { clearTimeout(timer); resolve() }, err => {
++                clearTimeout(timer)
++                reject(err instanceof StopError ? err : new TransportError(String(err)))
++            })
++        })
++    }
++    private response (kind: Waiter['kind'], timeoutMs: number): { value: Promise<number>, begin: () => void, abandon: () => void } {
++        let timer: ReturnType<typeof setTimeout> | undefined
++        let w: Waiter
++        let finish: (value: number) => void
++        const stopTimer = () => {
++            if (timer !== undefined) clearTimeout(timer)
++        }
++        const value = new Promise<number>(resolve => {
++            finish = resolve
++            w = { kind, resolve: b => { stopTimer(); resolve(b) } }
++            this.waiter = w
++        })
++        return {
++            value,
++            begin: () => {
++                // A very early synchronous response may already have completed the waiter.
++                if (this.waiter !== w || timer !== undefined) return
++                timer = setTimeout(() => {
++                    if (this.waiter === w) this.waiter = undefined
++                    finish(0)
++                }, timeoutMs)
++            },
++            abandon: () => {
++                stopTimer()
++                if (this.waiter === w) this.waiter = undefined
++                finish(0)
++            },
++        }
++    }
++    private quiet (): Promise<void> {
++        return new Promise<void>(resolve => setTimeout(resolve, this.opts.quietMs ?? 50))
++    }
++    private async exchange (packet: Uint8Array, kind: 'block' | 'eot'): Promise<void> {
++        let lastResult = 0
++        const attempts = 1 + (this.opts.maxRetries ?? 10)
++        for (let attempt = 0; attempt < attempts; attempt++) {
++            this.throwIfStopped()
++            // XMODEM ACKs do not include a sequence. Discard responses between attempts.
++            const response = this.response(kind, this.opts.responseTimeoutMs ?? 10000)
++            try {
++                await this.transportDeadline(() => { this.throwIfStopped(); return this.opts.write(packet) })
++                this.throwIfStopped()
++                // Arm before native TX, but only measure response time after write/drain.
++                response.begin()
++                lastResult = await response.value
++                this.throwIfStopped()
++                if (lastResult === ACK) {
++                    // After a retransmitted frame succeeds, absorb trailing duplicate ACKs
++                    // before arming the subsequent frame. Unnumbered ACK ambiguity remains.
++                    if (attempt > 0 && kind === 'block') await this.quiet()
++                    this.throwIfStopped()
++                    return
++                }
++            } finally { response.abandon() }
++            if (attempt + 1 < attempts) {
++                await this.quiet()
++            }
++        }
++        throw new Error(kind + ' retries exhausted (' + (lastResult === NAK ? 'NAK' : 'timeout') + ')')
++    }
++    async send (bytes: Uint8Array): Promise<XModemResult> {
++        if (this.started) throw new Error('XMODEM sender is single-use')
++        this.started = true
++        this.state = 'protocol'
++        // Caller retains ownership of its buffer; each transfer uses an immutable snapshot.
++        bytes = Uint8Array.from(bytes)
++        let requiresClose = false
++        try {
++            this.throwIfStopped()
++            const handshakeResponse = this.response('handshake', this.opts.handshakeTimeoutMs ?? 60000)
++            handshakeResponse.begin()
++            const handshake = await handshakeResponse.value
++            this.throwIfStopped()
++            if (!handshake) throw new Error('receiver handshake timed out')
++            // Drain earlier terminal traffic *before* arming a block/EOT response waiter.
++            if (this.opts.beforeFirstFrame) await this.transportDeadline(this.opts.beforeFirstFrame)
++            this.throwIfStopped()
++            const mode = handshake === CRC_REQUEST ? 'crc' : 'checksum'
++            for (let offset = 0, sequence = 1; offset < bytes.length; offset += 128, sequence++) {
++                await this.exchange(makeFrame(sequence, bytes.subarray(offset, offset + 128), mode), 'block')
++                this.acknowledged = Math.min(offset + 128, bytes.length)
++                this.opts.onProgress?.(this.acknowledged, bytes.length)
++            }
++            await this.exchange(Uint8Array.of(EOT), 'eot')
++            return { status: 'success', bytesAcknowledged: this.acknowledged }
++        } catch (err) {
++            requiresClose = err instanceof TransportError
++            if (this.handshakeEstablished && !requiresClose && this.canWrite && this.stop !== 'remote-cancelled' && this.stop !== 'disconnected') {
++                if (this.ownsReceive) this.state = 'cleanup'
++                try {
++                    await this.transportDeadline(() => {
++                        // Recheck immediately before native TX, not just before scheduling it.
++                        if (!this.canWrite || this.stop === 'remote-cancelled' || this.stop === 'disconnected') return Promise.resolve()
++                        this.localCancelCommitted = true
++                        return this.opts.write(Uint8Array.of(CAN, CAN))
++                    })
++                } catch { requiresClose = true }
++            }
++            return {
++                status: this.stop === 'remote-cancelled' ? 'remote-cancelled' : this.stop === 'cancelled' ? 'cancelled' : 'failed',
++                bytesAcknowledged: this.acknowledged,
++                error: err instanceof Error ? err.message : String(err),
++                requiresClose,
++            }
++        } finally { this.waiter = undefined; this.state = 'terminal' }
++    }
++}
+diff --git a/tabby-serial/src/xmodemSession.ts b/tabby-serial/src/xmodemSession.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d5e8e46a3ba4310b3f5dd5b593d98536db46e93
+--- /dev/null
++++ b/tabby-serial/src/xmodemSession.ts
+@@ -0,0 +1,29 @@
++import type { XModemOptions, XModemResult } from './xmodemSender'
++import { XModemSender } from './xmodemSender'
++
++/** Per-session transfer owner. A poisoned or disconnected native stream stays blocked. */
++export class SerialXModemController {
++    private current: XModemSender | undefined
++    private quarantined = false
++    get active (): boolean { return !!this.current }
++    get blocksOrdinaryInput (): boolean { return this.active || this.quarantined }
++    splitReceive<T extends Uint8Array> (data: T): { protocol: T, ordinary: T } {
++        const count = this.current?.receive(data) ?? (this.quarantined ? data.length : 0)
++        return { protocol: data.subarray(0, count) as T, ordinary: data.subarray(count) as T }
++    }
++    async start (bytes: Uint8Array, options: XModemOptions): Promise<XModemResult> {
++        if (this.blocksOrdinaryInput) throw new Error('Serial transfer already active or closed')
++        const sender = new XModemSender(options)
++        this.current = sender
++        try {
++            const result = await sender.send(bytes)
++            if (result.requiresClose) this.quarantined = true
++            return result
++        } finally { this.current = undefined }
++    }
++    cancel (): void { this.current?.cancel() }
++    disconnected (): void {
++        this.quarantined = true
++        this.current?.disconnected()
++    }
++}
+diff --git a/tabby-serial/test/dailySessionLog.test.ts b/tabby-serial/test/dailySessionLog.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cab8cdc0d15772e23a43a91cf1247854d983176e
+--- /dev/null
++++ b/tabby-serial/test/dailySessionLog.test.ts
+@@ -0,0 +1,228 @@
++import {test} from 'node:test'
++import assert from 'node:assert/strict'
++import {mkdtemp,readdir,readFile,rm} from 'node:fs/promises'
++import {tmpdir} from 'node:os'
++import {join} from 'node:path'
++import {DailySessionLog, type LogStorage} from '../src/dailySessionLog'
++import {SerialRecordingController,waitForSerialRecordingClose} from '../src/serialRecording'
++const day=(d:number,h:number,m:number)=>new Date(2026,11,d,h,m)
++const opts=(directory:string)=>({directory,profile:'IPC',port:'COM6'})
++const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>{resolve=r});return {resolve,promise}}
++const tmp=async(fn:(dir:string)=>Promise<void>)=>{const dir=await mkdtemp(join(tmpdir(),'m2-recovery-'));try{await fn(dir)}finally{await rm(dir,{recursive:true,force:true})}}
++test('raw binary preserved across local midnight during delayed writer',()=>tmp(async dir=>{
++    const log=new DailySessionLog(opts(dir))
++    log.append(Buffer.from([0,255,1]),true,day(27,23,59))
++    log.append(Buffer.from([2,128]),true,day(28,0,0))
++    const state=await log.close()
++    assert.equal(state.state,'closed');assert.equal(state.acceptedBytes,5)
++    const files=(await readdir(dir)).sort()
++    assert.equal(files.length,2)
++    assert.match(files[0],/2026-12-27/);assert.match(files[1],/2026-12-28/)
++    assert.deepEqual(await readFile(join(dir,files[0])),Buffer.from([0,255,1]))
++    assert.deepEqual(await readFile(join(dir,files[1])),Buffer.from([2,128]))
++}))
++test('repeated local date after clock rollback never overwrites',()=>tmp(async dir=>{
++    const log=new DailySessionLog(opts(dir))
++    for(const [i,d] of [27,28,27].entries())log.append(Buffer.from([i]),true,day(d,0,0))
++    await log.close()
++    const names=await readdir(dir);assert.equal(names.length,3)
++    assert.equal(new Set(names).size,3)
++    const bytes=await Promise.all(names.map(n=>readFile(join(dir,n))))
++    assert.deepEqual(bytes.map(x=>x[0]).sort(),[0,1,2])
++}))
++test('concurrent sessions same profile/port do not overwrite',()=>tmp(async dir=>{
++    const a=new DailySessionLog(opts(dir)), b=new DailySessionLog(opts(dir))
++    a.append(Buffer.from('a'));b.append(Buffer.from('b'))
++    await Promise.all([a.close(),b.close()])
++    const names=await readdir(dir);assert.equal(names.length,2)
++    assert.deepEqual((await Promise.all(names.map(n=>readFile(join(dir,n),'utf8')))).sort(),['a','b'])
++}))
++test('timestamps are optional and protocol bytes only in raw',()=>tmp(async dir=>{
++    const log=new DailySessionLog({...opts(dir),timestampText:true})
++    log.append(Buffer.from('abc'),true,day(27,23,59))
++    log.append(Buffer.from([6,21]),false,day(27,23,59))
++    log.append(Buffer.from('\n> '),true,day(27,23,59))
++    const state=await log.close()
++    assert.deepEqual(await readFile(state.rawPath!),Buffer.concat([Buffer.from('abc'),Buffer.from([6,21]),Buffer.from('\n> ')]))
++    assert.equal((await readFile(state.textPath!,'utf8')).replace(/\[[^\]]+\] /g,''),'abc\n> ')
++}))
++test('bounded queue rejection is visible but already accepted bytes drain',async()=>{
++    const gate=deferred(),entered=deferred(),writes:Buffer[]=[]
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({write:async(data,offset,length)=>{entered.resolve();await gate.promise;writes.push(Buffer.from(data.subarray(offset,offset+length)));return {bytesWritten:length}},sync:async()=>{},close:async()=>{}})}
++    const log=new DailySessionLog({...opts(tmpdir()),maxPendingBytes:300},undefined,{storage})
++    assert.equal(log.append(Buffer.alloc(10,1)),true)
++    await entered.promise
++    assert.equal(log.append(Buffer.alloc(10,2)),true)
++    assert.equal(log.append(Buffer.alloc(10,3)),false)
++    assert.equal(log.snapshot().state,'failed')
++    gate.resolve();const state=await log.close()
++    assert.equal(state.writtenRawBytes,20);assert.equal(state.rejectedBytes,10)
++    assert.equal(state.rawPendingBytes,0);assert.equal(state.pendingBytes,0)
++    assert.deepEqual(Buffer.concat(writes),Buffer.concat([Buffer.alloc(10,1),Buffer.alloc(10,2)]))
++})
++test('partial write then error accounts exact known/uncertain bytes',async()=>{
++    let n=0
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({write:async()=>{if(!n++)return {bytesWritten:2};throw Error('EIO')},sync:async()=>{},close:async()=>{}})}
++    const log=new DailySessionLog(opts(tmpdir()),undefined,{storage})
++    log.append(Buffer.alloc(5));const s=await log.close()
++    assert.equal(s.state,'failed');assert.equal(s.writtenRawBytes,2);assert.equal(s.uncertainRawBytes,3)
++    assert.equal(s.acceptedBytes,s.writtenRawBytes+s.rawPendingBytes+s.uncertainRawBytes)
++})
++test('sync failure visible; close resolves idempotently',async()=>{
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({write:async(_d,_o,n)=>({bytesWritten:n}),sync:async()=>{throw Error('sync EIO')},close:async()=>{}})}
++    const log=new DailySessionLog(opts(tmpdir()),undefined,{storage})
++    log.append(Buffer.from('abc'));const p=log.close();assert.equal(log.close(),p)
++    const s=await p;assert.equal(s.state,'failed');assert.match(s.error!,/sync EIO/)
++})
++test('high frequency flush requests coalesce and newer barrier includes newer data',async()=>{
++    const gate=deferred(),entered=deferred(),writes:Buffer[]=[]
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({write:async(d,o,n)=>{entered.resolve();await gate.promise;writes.push(Buffer.from(d.subarray(o,o+n)));return {bytesWritten:n}},sync:async()=>{},close:async()=>{}})}
++    const log=new DailySessionLog(opts(tmpdir()),undefined,{storage})
++    log.append(Buffer.from('a'));await entered.promise
++    const p=log.flush()
++    for(let i=0;i<1000;i++)assert.equal(log.flush(),p)
++    log.append(Buffer.from('b'))
++    assert.equal(log.flush(),p)
++    gate.resolve()
++    const s=await p;assert.equal(s.writtenRawBytes,2);await log.close()
++})
++test('pending memory includes raw completed while text blocked',async()=>{
++    const gate=deferred(),entered=deferred()
++    let files=0
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>{const text=!!files++;return {write:async(_d,_o,n)=>{if(text){entered.resolve();await gate.promise}return {bytesWritten:n}},sync:async()=>{},close:async()=>{}}}}
++    const log=new DailySessionLog({...opts(tmpdir()),timestampText:true},undefined,{storage})
++    log.append(Buffer.from('hello'));await entered.promise
++    const s=log.snapshot();assert.equal(s.writtenRawBytes,5);assert.equal(s.rawPendingBytes,0);assert.ok(s.pendingBytes>0)
++    gate.resolve();await log.close()
++})
++test('controller auto opt-in, manual freeze and stop without silent reconnect restart',()=>tmp(async dir=>{
++    const c=new SerialRecordingController()
++    await c.prepareConnection({directory:dir},'fixture','COM6')
++    assert.equal(c.status.state,'idle')
++    c.freezeStart();assert.equal(c.start({directory:dir},'fixture','COM6'),false)
++    c.resumeStart();assert.equal(c.start({directory:dir},'fixture','COM6'),true)
++    c.append(Buffer.from('x'));await c.stop()
++    await c.prepareConnection({directory:dir,autoStart:true},'fixture','COM6');assert.equal(c.needsClose,false)
++}))
++test('protocol exclusion explicit, reconnect same port retains recorder',()=>tmp(async dir=>{
++    const c=new SerialRecordingController()
++    await c.prepareConnection({directory:dir,autoStart:true,recordProtocolRx:false},'fixture','COM6')
++    c.append(Buffer.from([6]),true);c.append(Buffer.from('a'));await c.flush()
++    await c.prepareConnection({directory:dir},'fixture','COM6');c.append(Buffer.from('b'))
++    const s=await c.stop();assert.equal(c.protocolExcludedBytes,1);assert.equal(await readFile(s.rawPath!,'utf8'),'ab')
++}))
++test('slow close timeout does not cancel writes or release logger start',async()=>{
++    const gate=deferred(),entered=deferred()
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({write:async(_d,_o,n)=>{entered.resolve();await gate.promise;return {bytesWritten:n}},sync:async()=>{},close:async()=>{}})}
++    const c=new SerialRecordingController(undefined,(opts,notify)=>new DailySessionLog(opts,notify,{storage}))
++    c.start({directory:tmpdir()},'fixture','COM6');c.append(Buffer.from('a'));await entered.promise
++    assert.equal((await waitForSerialRecordingClose(c,5)).result,'timeout');assert.equal(c.canStart,false)
++    gate.resolve();assert.equal((await waitForSerialRecordingClose(c)).result,'closed');assert.equal(c.canStart,true)
++})
++
++import {SerialRecordingClosePreparation} from '../src/serialRecording'
++import {runPreparedClose,type ClosePreparationOwner} from '../../tabby-core/src/closePreparation'
++test('actual recording close ownership keeps A freeze when independent B vetoes',()=>tmp(async dir=>{
++    const a=new SerialRecordingController(),b=new SerialRecordingController()
++    const gate=deferred(),entered=deferred()
++    const callbacks={closeNative:async()=>{},confirmIncomplete:async()=>false,cancelNotice:()=>{},error:()=>{}}
++    const prepA=new SerialRecordingClosePreparation(a,callbacks)
++    b.start({directory:dir},'fixture','COM7');b.append(Buffer.from('b'))
++    const prepB=new SerialRecordingClosePreparation(b,{...callbacks,closeNative:async()=>{entered.resolve();await gate.promise}})
++    const wrap=(p:SerialRecordingClosePreparation)=>({
++        canClose:async()=>true,
++        getClosePreparationChildren:()=>null,
++        prepareForClose:(owner:ClosePreparationOwner)=>p.prepare(owner),
++        cancelPreparedClose:(owner:ClosePreparationOwner)=>{p.cancel(owner)},
++    })
++    const leaf=wrap(prepA), slow=wrap(prepB)
++    let committed=false
++    const transaction=runPreparedClose(()=>[leaf,slow],owner=>{
++        assert.equal(prepA.isPrepared(owner),true)
++        assert.equal(a.canStart,false)
++        committed=true
++    })
++    await entered.promise
++    assert.equal(await runPreparedClose(()=>[leaf],()=>assert.fail('foreign close committed')),false)
++    assert.equal(a.start({directory:dir},'fixture','COM6'),false)
++    gate.resolve();assert.equal(await transaction,true);assert.equal(committed,true)
++    await a.dispose();await b.dispose()
++}))
++
++import {normalizeSerialRecordingSettings} from '../src/serialRecording'
++test('malformed imported auto-start values never create a writer, open a path or record RX',()=>tmp(async dir=>{
++    // Regression: the YAML value "false" was truthy and silently recorded
++    // 12 synthetic bytes as though auto-record had been explicitly enabled.
++    for(const autoStart of ['false','true',1,0,null,{},[],undefined,false]){
++        let constructed=0
++        const controller=new SerialRecordingController(undefined,(options,notify)=>{
++            constructed++
++            return new DailySessionLog(options,notify)
++        })
++        await controller.prepareConnection({autoStart,directory:dir} as any,'fixture','COM6')
++        assert.equal(controller.append(Buffer.from('synthetic-rx')),false)
++        const status=await controller.stop()
++        assert.equal(constructed,0)
++        assert.equal(status.acceptedBytes,0)
++        assert.equal(status.writtenRawBytes,0)
++        assert.equal(status.rawPath,null)
++        assert.equal(controller.actualDirectory,null)
++        assert.equal(status.state,'idle')
++    }
++    assert.deepEqual(await readdir(dir),[])
++    const enabled=new SerialRecordingController()
++    await enabled.prepareConnection({autoStart:true,directory:dir},'fixture','COM6')
++    assert.equal(enabled.append(Buffer.from('synthetic-rx')),true)
++    const recorded=await enabled.stop()
++    assert.equal(recorded.writtenRawBytes,12)
++    assert.equal(await readFile(recorded.rawPath!,'utf8'),'synthetic-rx')
++    assert.equal(recorded.textPath,null)
++}))
++test('imported path, template and mode values are constrained; explicit boolean options stay intact',()=>{
++    const config=normalizeSerialRecordingSettings({autoStart:1,directory:{path:'/synthetic-logger'},filenamePattern:[],timestampText:'false',recordProtocolRx:'true'})
++    assert.deepEqual(config,{autoStart:false,directory:'',filenamePattern:'{profile}-{port}-{date}-{session}',timestampText:false,recordProtocolRx:false})
++    assert.equal(normalizeSerialRecordingSettings().recordProtocolRx,true)
++    assert.equal(normalizeSerialRecordingSettings({recordProtocolRx:false}).recordProtocolRx,false)
++    assert.equal(normalizeSerialRecordingSettings({recordProtocolRx:true}).recordProtocolRx,true)
++    assert.equal(normalizeSerialRecordingSettings({timestampText:true}).timestampText,true)
++    assert.equal(normalizeSerialRecordingSettings({timestampText:false}).timestampText,false)
++    assert.equal(normalizeSerialRecordingSettings({filenamePattern:'{date}-{port}',directory:'/valid'}).filenamePattern,'{date}-{port}')
++    assert.equal(normalizeSerialRecordingSettings('false').autoStart,false)
++})
++test('invalid imported directory cannot create a writer even with explicit auto-start true',async()=>{
++    let created=0
++    const controller=new SerialRecordingController(undefined,(options,notify)=>{created++;return new DailySessionLog(options,notify)})
++    await controller.prepareConnection({autoStart:true,directory:42} as any,'fixture','COM6')
++    assert.equal(created,0)
++    assert.equal(controller.status.state,'failed')
++    assert.equal(controller.status.rawPath,null)
++    assert.equal(controller.status.writtenRawBytes,0)
++})
++test('protocol gap breaks incomplete ordinary UTF-8 whether protocol RX is included or excluded from raw',()=>tmp(async dir=>{
++    for(const recordProtocolRx of [true,false]){
++        const controller=new SerialRecordingController()
++        await controller.prepareConnection({directory:dir,autoStart:true,timestampText:true,recordProtocolRx},'fixture','COM6')
++        // Without a reset, these ordinary fragments together form EURO SIGN.
++        // They are not contiguous; protocol RX sat between them.
++        const a=Buffer.from([0xE2,0x82]),protocol=Buffer.from([0x06,0x15]),b=Buffer.from([0xAC,0x0A])
++        controller.append(a)
++        controller.append(protocol,true)
++        controller.append(b)
++        const ended=await controller.stop()
++        assert.equal(ended.state,'closed')
++        const raw=await readFile(ended.rawPath!)
++        assert.deepEqual(raw,Buffer.concat(recordProtocolRx?[a,protocol,b]:[a,b]))
++        assert.equal(controller.protocolExcludedBytes,recordProtocolRx?0:2)
++        const text=(await readFile(ended.textPath!,'utf8')).replace(/\[[^\]]+\] /g,'')
++        assert.equal(text,'\uFFFD\uFFFD\n')
++        assert.ok(!text.includes('\u20AC'))
++    }
++}))
++test('ordinary fragmented UTF-8 still decodes normally without protocol gap',()=>tmp(async dir=>{
++    const controller=new SerialRecordingController()
++    await controller.prepareConnection({directory:dir,autoStart:true,timestampText:true},'fixture','COM6')
++    controller.append(Buffer.from([0xE2,0x82]))
++    controller.append(Buffer.from([0xAC,0x0A]))
++    const ended=await controller.stop()
++    assert.equal((await readFile(ended.textPath!,'utf8')).replace(/\[[^\]]+\] /g,''),'\u20AC\n')
++}))
+diff --git a/tabby-serial/tests/pythonXmodemPeer.py b/tabby-serial/tests/pythonXmodemPeer.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f2c6dcacc7642ac6aacb513f5e39118393b4fec
+--- /dev/null
++++ b/tabby-serial/tests/pythonXmodemPeer.py
+@@ -0,0 +1,33 @@
++"""Independent MIT xmodem 0.4.7 receiver: anonymous stdin/out pipes only."""
++import logging
++import os
++import select
++import sys
++import time
++from xmodem import XMODEM
++
++logging.disable(logging.CRITICAL)
++
++def getc(count, timeout=1):
++    buf = bytearray()
++    deadline = time.monotonic() + timeout
++    while len(buf) < count:
++        wait = max(0, deadline - time.monotonic())
++        if not select.select([0], [], [], wait)[0]:
++            return bytes(buf) if buf else None
++        chunk = os.read(0, count - len(buf))
++        if not chunk:
++            return bytes(buf) if buf else None
++        buf.extend(chunk)
++    return bytes(buf)
++
++def putc(data, timeout=1):
++    n = 0
++    while n < len(data):
++        n += os.write(1, data[n:])
++    return n
++
++with open(sys.argv[1], 'wb') as out:
++    received = XMODEM(getc, putc).recv(out, crc_mode=int(sys.argv[2]), timeout=2, retry=8, delay=0)
++if received is None:
++    sys.exit(1)
+diff --git a/tabby-serial/tests/pythonXmodemPeer.test.mjs b/tabby-serial/tests/pythonXmodemPeer.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fc6cae526196dc77e1df3d4fbb28ff47266efdd
+--- /dev/null
++++ b/tabby-serial/tests/pythonXmodemPeer.test.mjs
+@@ -0,0 +1,43 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { spawn } from 'node:child_process'
++import { mkdtemp, readFile, rm } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { XModemSender, SUB, SOH } from '../src/xmodemSender.ts'
++const peer = process.env.XMODEM_PEER_PATH
++for (const [mode,length,corrupt] of [[1,513,false],[0,384,false],[1,32905,false],[1,257,true]]) {
++    test('Python xmodem 0.4.7 interop mode=' + mode + ' bytes=' + length + ' corrupt=' + corrupt,{skip:!peer, timeout:12000},async()=>{
++        const dir=await mkdtemp(join(tmpdir(),'xmodem-peer-')), file=join(dir,'out.bin')
++        const child=spawn('python3',[fileURLToPath(new URL('./pythonXmodemPeer.py', import.meta.url)),file,String(mode)],{
++            stdio:['pipe','pipe','pipe'],env:{...process.env,PYTHONPATH:peer}
++        })
++        let stderr='',sent=0
++        child.stderr.on('data',b=>stderr+=b)
++        const exited=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve({code,signal}))})
++        const source=Buffer.from(Array.from({length},(_,i)=>(i*33+7)%256))
++        source[source.length-1]=SUB // do not strip a legitimate final 0x1A
++        const sender=new XModemSender({handshakeTimeoutMs:4000,responseTimeoutMs:2000,transportTimeoutMs:3000,maxRetries:3,
++            write: async packet=>{
++                const bytes=Buffer.from(packet)
++                if(corrupt&&sent===0&&bytes[0]===SOH)bytes[12]^=1
++                if(bytes[0]===SOH)sent++
++                await new Promise((resolve,reject)=>child.stdin.write(bytes,e=>e?reject(e):resolve()))
++            }
++        })
++        child.stdout.on('data',b=>sender.receive(b))
++        try {
++            const result=await sender.send(source)
++            assert.equal(result.status,'success',JSON.stringify(result))
++            child.stdin.end()
++            const exit=await exited
++            assert.equal(exit.code,0,stderr)
++            const received=await readFile(file)
++            assert.equal(received.length,Math.ceil(source.length/128)*128)
++            assert.deepEqual(received.subarray(0,source.length),source)
++            assert.ok(received.subarray(source.length).every(x=>x===SUB))
++            assert.equal(sent,Math.ceil(source.length/128)+(corrupt?1:0))
++        } finally {child.kill();await rm(dir,{recursive:true,force:true})}
++    })
++}
+diff --git a/tabby-serial/tests/serialLifecycle.test.cjs b/tabby-serial/tests/serialLifecycle.test.cjs
+index aeb9573ee57f0e8c6ac6bae387c276bb48beda34..69d687109d96fdb5f8998f31f402171f1870fa4e 100644
+--- a/tabby-serial/tests/serialLifecycle.test.cjs
++++ b/tabby-serial/tests/serialLifecycle.test.cjs
+@@ -13,7 +13,9 @@ const stubs={'strip-ansi':x=>x,'@angular/core':{Injector:Dummy,NgZone},rxjs:{Sub
+ function load(relative,custom={}){const file=resolve(__dirname,'../src',relative);const {outputText}=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}});const mod={exports:{}};const local=createRequire(file);new Function('require','module','exports',outputText)(n=>custom[n]??stubs[n]??local(n),mod,mod.exports);return mod.exports}
+ const windows=load('services/windowsBinding.ts'), payload=load('serialPayload.ts'), recovery=load('services/ch340Recovery.ts',{'./windowsBinding':windows}),deadline=load('services/serialDeadline.ts')
+ const {guardWindowsBinding,normalizeWindowsPort,pendingWindowsClose}=windows,{recoverCH340}=recovery
+-const {SerialSession}=load('api.ts',{'./services/windowsBinding':windows,'./serialPayload':payload})
++const sender=load('xmodemSender.ts'), controller=load('xmodemSession.ts',{'./xmodemSender':sender})
++const logCore=load('dailySessionLog.ts'), recordingCore=load('serialRecording.ts',{'./dailySessionLog':logCore})
++const {SerialSession}=load('api.ts',{'./services/windowsBinding':windows,'./serialPayload':payload,'./xmodemSession':controller})
+ function fake({close=()=>Promise.resolve(),open=()=>Promise.resolve(),vendor='1a86',product='7523',path='COM1',listGate}={}){const log=[];const binding=guardWindowsBinding({async list(){if(listGate)await listGate.promise;return [{path,vendorId:vendor,productId:product}]},async open(opts){log.push(['open',opts]);await open();return {isOpen:true,id:opts.path,async close(){log.push(['close']);this.isOpen=false;await close()},getId(){return this.id}}}});return {binding,log}}
+ test('normalizes Windows port aliases',()=>{assert.equal(normalizeWindowsPort('com1'),'COM1');assert.equal(normalizeWindowsPort('\\\\.\\com1'),'COM1')})
+ test('late native open blocks competing alias; rejected open releases',async()=>{const d=deferred(),a=fake({open:()=>d.promise}),b=fake();const p=a.binding.open({path:'COM2'});await assert.rejects(b.binding.open({path:'com2'}),/already open or closing/);d.reject(Error('SetCommState code 31'));await assert.rejects(p,/code 31/);const h=await b.binding.open({path:'COM2'});await h.close()})
+@@ -30,9 +32,9 @@ test('native closing callback delays destruction and successful next open',async
+ test('no port clearly reported without native I/O',async()=>{const f=fixture('COM103',{noPort:true}),s=f.session();await assert.rejects(s.start(),/No serial ports available/);await s.destroy();assert.deepEqual(f.events,[])})
+ test('native close failure propagates and quarantines binding',async()=>{const f=fixture('COM104',{closeError:Error('CloseHandle failure')}),s=f.session();await s.start();await assert.rejects(s.destroy(),/CloseHandle failure/);assert.ok(s.middlewareClosed);assert.ok(f.messages[0].includes('Serial close failed'));const next=f.session();await assert.rejects(next.start(),/Restart the application/);await next.destroy();assert.deepEqual(f.events,['native open start','native open done','native close start'])})
+ test('real stream binary echo, no writes after close',async()=>{const f=fixture('COM105'),s=f.session();await s.start();const bytes=Buffer.from([0,13,255]);s.write(bytes);for(let n=0;n<20&&!s.received.length;n++)await tick();assert.deepEqual(Buffer.concat(s.received),bytes);await s.destroy();s.write(Buffer.from('forbidden'));assert.deepEqual(s.serial.port.recording,bytes);assert.equal(s.serial.isOpen,false)})
+-class ConnectableComponent{static styles=[];constructor(injector){this.injector=injector;this.hostApp={platform:'Windows'};this.frontend={resetTerminalModes(){},clear(){}};this.translate={instant:x=>x};this.size={columns:80,rows:24};this.writes=[];this.notifications={error:m=>this.writes.push(m)}}async initializeSession(){this.isDisconnectedByHand=false;this.reconnectOffered=false}setSession(s){this.sub?.unsubscribe();this.session=s;this.sub=s?.destroyed$.subscribe(()=>this.onSessionDestroyed())}onSessionDestroyed(){this.setSession(null)}startSpinner(){this.spinning=true}stopSpinner(){this.spinning=false}offerReconnection(){this.reconnectOffered=true}write(m){this.writes.push(m)}async destroy(){this.frontend=undefined;await this.session?.destroy()}}
++class ConnectableComponent{static styles=[];constructor(injector){this.injector=injector;this.hostApp={platform:'Windows'};this.frontend={resetTerminalModes(){},clear(){}};this.translate={instant:x=>x};this.size={columns:80,rows:24};this.writes=[];this.notifications={error:m=>this.writes.push(m),notice:m=>this.writes.push(m)};this.zone={run:cb=>cb()};this.platform={showMessageBox:async()=>({response:0})}}async initializeSession(){this.isDisconnectedByHand=false;this.reconnectOffered=false}setSession(s){this.sub?.unsubscribe();this.session=s;this.sub=s?.destroyed$.subscribe(()=>this.onSessionDestroyed())}onSessionDestroyed(){this.setSession(null)}startSpinner(){this.spinning=true}stopSpinner(){this.spinning=false}offerReconnection(){this.reconnectOffered=true}write(m){this.writes.push(m)}async destroy(){this.frontend=undefined;await this.session?.destroy()}}
+ const identity=x=>x
+-const {SerialTabComponent}=load('components/serialTab.component.ts',{'@biesbjerg/ngx-translate-extract-marker':{marker:identity},'ansi-colors':{black:{bgRed:identity,bgWhite:identity},red:identity},'@angular/core':{Injector:Dummy,Component:()=>identity},'tabby-core':{Platform:{Windows:'Windows'},ProfilesService,SelectorService:Dummy},'tabby-terminal':{ConnectableTerminalTabComponent:ConnectableComponent,BaseTerminalTabComponent:ConnectableComponent},'../api':{SerialSession,BAUD_RATES:[9600,115200]},'../serialPayload':payload,'../services/serial.service':{SerialService},'../services/ch340Recovery':recovery,'../services/serialDeadline':deadline,'./serialTab.component.pug':''})
++const {SerialTabComponent}=load('components/serialTab.component.ts',{'@biesbjerg/ngx-translate-extract-marker':{marker:identity},'ansi-colors':{black:{bgRed:identity,bgWhite:identity},red:identity},'@angular/core':{Injector:Dummy,Component:()=>identity},'tabby-core':{Platform:{Windows:'Windows'},ProfilesService,SelectorService:Dummy},'tabby-terminal':{ConnectableTerminalTabComponent:ConnectableComponent,BaseTerminalTabComponent:ConnectableComponent},'../api':{SerialSession,BAUD_RATES:[9600,115200]},'../serialPayload':payload,'../serialRecording':recordingCore,'../services/serial.service':{SerialService},'../services/ch340Recovery':recovery,'../services/serialDeadline':deadline,'./serialTab.component.pug':''})
+ function tabFixture(name,config){const f=fixture(name,config);const injector={get:s=>s===ProfilesService?{refreshConfigProxyForProfile:x=>x}:f.injector.get(s)};const tab=new SerialTabComponent(injector,{show:async()=>9600});tab.profile=f.profile;return {...f,tab}}
+ test('overlapping reconnect waits close; stale destroyed event cannot remove replacement',async()=>{const d=deferred(),f=tabFixture('COM106',{closeGate:d}),t=f.tab;await t.initializeSession();const old=t.session,a=t.reconnect(),b=t.reconnect();await tick();assert.equal(f.events.filter(x=>x==='native open start').length,1);assert.equal(t.session,null);d.resolve();await Promise.all([a,b]);assert.equal(t.session.open,true);assert.notEqual(t.session,old);assert.equal(t.spinning,false);const fresh=t.session;old.destroyed.next();assert.equal(t.session,fresh);assert.deepEqual(f.events.slice(0,6),['native open start','native open done','native close start','native close done','native open start','native open done']);await t.destroy()})
+ test('disconnect during open cancels stale spinner/login',async()=>{const d=deferred(),f=tabFixture('COM107',{openGate:d}),t=f.tab,a=t.initializeSession();for(let n=0;n<20&&!t.session;n++)await tick();const s=t.session;assert.ok(s);const b=t.disconnect();d.resolve();await Promise.all([a,b]);assert.equal(t.session,null);assert.equal(t.spinning,false);assert.equal(s.loginCalls,0);assert.equal(t.reconnectOffered,true);assert.deepEqual(f.events,['native open start','native open done','native close start','native close done']);await t.destroy()})
+diff --git a/tabby-serial/tests/xmodemRecovery.test.mjs b/tabby-serial/tests/xmodemRecovery.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8343f23631bc1fc36346fbcf6ff76b7f85b4454b
+--- /dev/null
++++ b/tabby-serial/tests/xmodemRecovery.test.mjs
+@@ -0,0 +1,225 @@
++import { registerHooks } from 'node:module'
++registerHooks({resolve(specifier, context, nextResolve) {return nextResolve(specifier === './xmodemSender' ? './xmodemSender.ts' : specifier, context)}})
++import test from 'node:test'
++import assert from 'node:assert/strict'
++const { XModemSender, makeFrame, crc16, SOH, EOT, ACK, NAK, CAN, CRC_REQUEST, SUB } = await import('../src/xmodemSender.ts')
++const { SerialXModemController } = await import('../src/xmodemSession.ts')
++const tick = () => new Promise(r=>setImmediate(r))
++const opts = {handshakeTimeoutMs:50,responseTimeoutMs:30,transportTimeoutMs:100,maxRetries:2,quietMs:1}
++function fixture(handler, extra={}) {
++    const sent=[]
++    let sender
++    sender = new XModemSender({...opts,...extra,write: async packet=>{sent.push([...packet]); await handler?.(packet,sender)}})
++    return {sender,sent}
++}
++async function begin(f,data,mode=CRC_REQUEST) {
++    const result=f.sender.send(Uint8Array.from(data))
++    f.sender.receive(Uint8Array.of(mode))
++    return result
++}
++test('CRC16 known vector',()=>assert.equal(crc16(Buffer.from('123456789')),0x31c3))
++test('frame CRC exact padding, legitimate SUB',()=> {
++    const frame=makeFrame(257,Uint8Array.of(0,255,SUB),'crc')
++    assert.deepEqual([...frame.slice(0,6)],[SOH,1,254,0,255,SUB])
++    assert.equal(frame.length,133)
++    assert.ok(frame.slice(6,131).every(x=>x===SUB))
++    assert.equal(frame[131]*256+frame[132],crc16(frame.slice(3,131)))
++})
++test('checksum exact',()=> {
++    const frame=makeFrame(255,Uint8Array.of(0,255),'checksum')
++    assert.equal(frame.length,132); assert.equal(frame[2],0)
++    assert.equal(frame[131],(255+126*SUB)&255)
++})
++for(const mode of [CRC_REQUEST,NAK]) test('binary exact '+mode,async()=>{
++    const source=Buffer.from(Array.from({length:513},(_,i)=>i%256))
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(ACK)))
++    const r=await begin(f,source,mode)
++    assert.equal(r.status,'success')
++    assert.equal(r.bytesAcknowledged,513)
++    assert.deepEqual(Buffer.from(f.sent.slice(0,-1).flatMap(p=>p.slice(3,131))).subarray(0,513),source)
++    assert.deepEqual(f.sent.at(-1),[EOT])
++})
++test('zero-length file still needs EOT ACK',async()=>{
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(ACK)))
++    assert.equal((await begin(f,[])).status,'success');assert.deepEqual(f.sent,[[EOT]])
++})
++test('sequence wrap',async()=>{
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(ACK)))
++    assert.equal((await begin(f,Buffer.alloc(128*257))).status,'success')
++    assert.equal(f.sent[254][1],255);assert.equal(f.sent[255][1],0);assert.equal(f.sent[256][1],1)
++})
++test('NAK retries byte-identical',async()=>{
++    let n=0
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(n++===0?NAK:ACK)))
++    assert.equal((await begin(f,[1,2,3])).status,'success'); assert.deepEqual(f.sent[0],f.sent[1])
++})
++test('EOT NAK then EOT ACK',async()=>{
++    let count=0
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(p[0]===EOT&&++count===1?NAK:ACK)))
++    assert.equal((await begin(f,[1])).status,'success');assert.deepEqual(f.sent.slice(-2),[[EOT],[EOT]])
++})
++test('EOT exhaustion not success',async()=>{
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(p[0]===SOH?ACK:NAK)))
++    const r=await begin(f,[1])
++    assert.equal(r.status,'failed');assert.deepEqual(f.sent.slice(1),[[EOT],[EOT],[EOT],[CAN,CAN]])
++})
++test('block retry bound',async()=>{
++    const f=fixture((_,s)=>s.receive(Uint8Array.of(NAK)))
++    assert.equal((await begin(f,[1])).status,'failed')
++    assert.equal(f.sent.length,4);assert.deepEqual(f.sent.at(-1),[CAN,CAN])
++})
++test('noise does not extend handshake deadline',async()=>{
++    const f=fixture(()=>{}, {handshakeTimeoutMs:20})
++    const timer=setInterval(()=>f.sender.receive(Uint8Array.of(0x99)),1)
++    try { assert.equal((await f.sender.send(Uint8Array.of(1))).status,'failed') } finally { clearInterval(timer) }
++    assert.deepEqual(f.sent,[])
++})
++test('timeout and delayed ACK on retry',async()=>{
++    let count=0
++    const f=fixture((p,s)=>{if(++count===2||p[0]===EOT)setTimeout(()=>s.receive(Uint8Array.of(ACK)),5)})
++    assert.equal((await begin(f,[1])).status,'success')
++    assert.deepEqual(f.sent[0],f.sent[1])
++})
++test('remote cancel across chunks preserves prompt',async()=>{
++    const f=fixture((p,s)=>{if(p[0]===SOH){assert.equal(s.receive(Uint8Array.of(CAN)),1);assert.equal(s.receive(Uint8Array.of(CAN,0x3e,0x20)),1)}})
++    assert.equal((await begin(f,[1])).status,'remote-cancelled');assert.equal(f.sent.length,1)
++})
++for(const data of [[1],[]]) test('remote cancel before first frame '+data.length,async()=>{
++    let release
++    const f=fixture(()=>{}, {beforeFirstFrame:()=>new Promise(r=>release=r)})
++    const result=begin(f,data);await tick()
++    assert.equal(f.sender.receive(Uint8Array.of(CAN,CAN,0x3e,0x20)),2)
++    release();assert.equal((await result).status,'remote-cancelled');assert.equal(f.sent.length,0)
++})
++test('stale ACK before first frame ignored',async()=>{
++    let release
++    const f=fixture(()=>{}, {beforeFirstFrame:()=>new Promise(r=>release=r)})
++    const result=begin(f,[1]);await tick()
++    f.sender.receive(Uint8Array.of(ACK));release()
++    assert.equal((await result).status,'failed');assert.equal(f.sent.filter(p=>p[0]===SOH).length,3)
++})
++test('local cancel before first frame only sends CAN',async()=>{
++    let release
++    const f=fixture(()=>{}, {beforeFirstFrame:()=>new Promise(r=>release=r)})
++    const result=begin(f,[1]);await tick();f.sender.cancel();release()
++    assert.equal((await result).status,'cancelled');assert.deepEqual(f.sent,[[CAN,CAN]])
++})
++test('EOT ACK and normal prompt same chunk',async()=>{
++    const f=fixture((p,s)=>assert.equal(s.receive(p[0]===EOT?Uint8Array.of(ACK,0x3e,0x20):Uint8Array.of(ACK)),1))
++    assert.equal((await begin(f,[1])).status,'success')
++})
++test('local cancel prompt during cleanup',async()=>{
++    const f=fixture((p,s)=>{
++        if(p[0]===SOH)s.cancel()
++        else assert.equal(s.receive(Uint8Array.of(CAN,ACK,0x3e,0x20)),2)
++    })
++    assert.equal((await begin(f,[1])).status,'cancelled')
++})
++test('remote cancel during acknowledged SOH drain prevents EOT',async()=>{
++    const f=fixture((p,s)=>{s.receive(Uint8Array.of(ACK));s.receive(Uint8Array.of(CAN,CAN))})
++    assert.equal((await begin(f,[1])).status,'remote-cancelled');assert.equal(f.sent.length,1)
++})
++test('transport failure requires close and does not send new frames',async()=>{
++    const f=fixture(()=>{throw Error('io')})
++    const result=await begin(f,[1]);assert.equal(result.status,'failed');assert.equal(result.requiresClose,true);assert.equal(f.sent.length,1)
++})
++test('transport stuck requires close',async()=>{
++    const f=fixture(()=>new Promise(()=>{}),{transportTimeoutMs:5})
++    assert.equal((await begin(f,[1])).requiresClose,true);assert.equal(f.sent.length,1)
++})
++test('controller owns ordinary input and splits ACK prompt',async()=>{
++    const c=new SerialXModemController()
++    const result=c.start(Uint8Array.of(0),{...opts,write:async p=>{
++        const r=c.splitReceive(Buffer.from(p[0]===EOT?[ACK,62,32]:[ACK]))
++        assert.deepEqual([...r.protocol],[ACK]);assert.deepEqual([...r.ordinary],p[0]===EOT?[62,32]:[])
++    }})
++    assert.equal(c.blocksOrdinaryInput,true)
++    assert.deepEqual([...c.splitReceive(Buffer.from([CRC_REQUEST])).protocol],[CRC_REQUEST])
++    assert.equal((await result).status,'success');assert.equal(c.blocksOrdinaryInput,false)
++})
++test('controller quarantine after transport failure',async()=>{
++    const c=new SerialXModemController()
++    const promise=c.start(Uint8Array.of(0),{...opts,write:async()=>{throw Error('io')}})
++    c.splitReceive(Uint8Array.of(CRC_REQUEST));assert.equal((await promise).requiresClose,true)
++    assert.equal(c.blocksOrdinaryInput,true);await assert.rejects(c.start(Uint8Array.of(0),{write:async()=>{}}))
++})
++test('controller disconnected stays quarantine',()=>{const c=new SerialXModemController();c.disconnected();assert.equal(c.blocksOrdinaryInput,true)})
++
++test('local cancel after final ACK during drain never sends CAN into prompt', async()=>{
++    const f=fixture((packet,s)=> {
++        s.receive(Uint8Array.of(ACK))
++        if(packet[0]===EOT)s.cancel()
++    })
++    assert.equal((await begin(f,[1])).status,'success')
++    assert.deepEqual(f.sent.at(-1),[EOT])
++})
++
++test('cancel before receiver handshake sends zero bytes and preserves immediate prompt',async()=>{
++    const f=fixture(()=>{})
++    const p=f.sender.send(Uint8Array.of(1))
++    f.sender.cancel()
++    assert.equal(f.sender.receive(Uint8Array.of(62,32)),0)
++    assert.equal((await p).status,'cancelled');assert.deepEqual(f.sent,[])
++})
++test('cancel synchronously after handshake sends CAN only',async()=>{
++    const f=fixture(()=>{})
++    const p=f.sender.send(Uint8Array.of(1))
++    f.sender.receive(Uint8Array.of(CRC_REQUEST));f.sender.cancel()
++    assert.equal((await p).status,'cancelled');assert.deepEqual(f.sent,[[CAN,CAN]])
++})
++test('early ACK with write/drain longer than response timeout succeeds',async()=>{
++    const f=fixture(async (p,s)=>{
++        await new Promise(r=>setTimeout(r,35))
++        s.receive(Uint8Array.of(ACK))
++        await new Promise(r=>setTimeout(r,5))
++    },{responseTimeoutMs:10,transportTimeoutMs:100})
++    assert.equal((await begin(f,[1,2,3])).status,'success')
++    assert.equal(f.sent.length,2)
++})
++test('ACK after slow drain gets a full response deadline',async()=>{
++    const f=fixture(async (p,s)=>{
++        await new Promise(r=>setTimeout(r,40))
++        setTimeout(()=>s.receive(Uint8Array.of(ACK)),5)
++    },{responseTimeoutMs:15,transportTimeoutMs:100})
++    assert.equal((await begin(f,[1,2,3])).status,'success')
++    assert.equal(f.sent.length,2)
++})
++test('payload snapshotted before await',async()=>{
++    const f=fixture((p,s)=>s.receive(Uint8Array.of(ACK)))
++    const bytes=Uint8Array.of(1,2,3), result=f.sender.send(bytes)
++    bytes.fill(255);f.sender.receive(Uint8Array.of(CRC_REQUEST))
++    assert.equal((await result).status,'success')
++    assert.deepEqual(f.sent[0].slice(3,6),[1,2,3])
++})
++test('successful retransmission quiet drops late duplicate ACK before next frame',async()=>{
++    let count=0
++    const f=fixture((p,s)=>{
++        if(p[0]===SOH&&p[1]===1){
++            if(++count===1)s.receive(Uint8Array.of(NAK))
++            else {s.receive(Uint8Array.of(ACK));setTimeout(()=>s.receive(Uint8Array.of(ACK)),4)}
++        }
++        // Block 2 is deliberately unacknowledged.
++    },{responseTimeoutMs:15,quietMs:12,maxRetries:1})
++    assert.equal((await begin(f,Buffer.alloc(129))).status,'failed')
++    assert.equal(f.sent.filter(p=>p[0]===SOH&&p[1]===2).length,2)
++    assert.equal(f.sent.some(p=>p[0]===EOT),false)
++})
++
++test('local cancel overtaken by remote double CAN during prior drain sends zero bytes',async()=>{
++    let release
++    const f=fixture(()=>{}, {beforeFirstFrame:()=>new Promise(r=>release=r)})
++    const result=begin(f,[1]);await tick()
++    f.sender.cancel()
++    assert.equal(f.sender.receive(Uint8Array.of(CAN)),1)
++    assert.equal(f.sender.receive(Uint8Array.of(CAN,62,32)),1)
++    release()
++    assert.equal((await result).status,'remote-cancelled');assert.deepEqual(f.sent,[])
++})
++test('remote CAN echo after local CAN committed preserves local cancellation outcome',async()=>{
++    const f=fixture((p,s)=>{
++        if(p[0]===SOH)s.cancel()
++        else if(p[0]===CAN)assert.equal(s.receive(Uint8Array.of(CAN,CAN,62,32)),2)
++    })
++    assert.equal((await begin(f,[1])).status,'cancelled')
++    assert.deepEqual(f.sent.at(-1),[CAN,CAN])
++})
+diff --git a/tabby-serial/tests/xmodemSerialIntegration.test.cjs b/tabby-serial/tests/xmodemSerialIntegration.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..506f8d4fc75f6c1182a069704259cc1c9994429c
+--- /dev/null
++++ b/tabby-serial/tests/xmodemSerialIntegration.test.cjs
+@@ -0,0 +1,201 @@
++// Test actual production TS with upstream locked SerialPortStream + MockBinding;
++// Angular and BaseSession are lightweight test-only stubs. No hardware access.
++const {test}=require('node:test'), assert=require('node:assert/strict')
++const {readFileSync}=require('node:fs'), {resolve}=require('node:path'), {createRequire}=require('node:module')
++const ts=require('typescript'), {SerialPortStream}=require('@serialport/stream'), {MockBinding}=require('@serialport/binding-mock')
++const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}}
++const tick=()=>new Promise(r=>setImmediate(r)),sleep=ms=>new Promise(r=>setTimeout(r,ms))
++class Subject{constructor(){this.data=[];this.listeners=new Set;this.completed=false}next(v){if(!this.completed){this.data.push(v);for(const fn of [...this.listeners])fn(v)}}subscribe(fn){this.listeners.add(fn);return{unsubscribe:()=>this.listeners.delete(fn)}}complete(){this.completed=true;this.listeners.clear()}}
++class BaseSession{constructor(logger){this.logger=logger;this.middleware=[];this.loginCalls=0;this.loginScriptProcessor={executeUnconditionalScripts:()=>this.loginCalls++};this.received=[];this.closed=new Subject;this.destroyed=new Subject;this.destroyed$=this.destroyed}setLoginScriptsOptions(){}feedFromTerminal(data){this.write(data)}releaseInitialDataBuffer(){}emitOutput(data){this.received.push(data)}async destroy(){if(this.open){this.open=false;this.closed.next();this.destroyed.next();await this.gracefullyKillProcess()}this.middlewareClosed=true}}
++class Processor{start(){this.started=true}resize(){}}
++class Dummy{} class SerialService{} class NotificationsService{} class LogService{} class NgZone{} class ProfilesService{}
++const stubs={'strip-ansi':x=>x,'@angular/core':{Injector:Dummy,NgZone},rxjs:{Subject},'@serialport/stream':{SerialPortStream},'tabby-core':{NotificationsService,LogService},'tabby-terminal':{BaseSession,TerminalStreamProcessor:Processor,InputProcessor:Dummy,UTF8SplitterMiddleware:Dummy,SessionMiddleware:Dummy},'./services/serial.service':{SerialService}}
++function load(relative,custom={}){const file=resolve(__dirname,'../src',relative);const {outputText}=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}});const mod={exports:{}};const local=createRequire(file);new Function('require','module','exports',outputText)(n=>custom[n]??stubs[n]??local(n),mod,mod.exports);return mod.exports}
++const windows=load('services/windowsBinding.ts'), payload=load('serialPayload.ts'), recovery=load('services/ch340Recovery.ts',{'./windowsBinding':windows}),deadline=load('services/serialDeadline.ts')
++const {guardWindowsBinding,normalizeWindowsPort,pendingWindowsClose}=windows,{recoverCH340}=recovery
++const sender=load('xmodemSender.ts'), controller=load('xmodemSession.ts',{'./xmodemSender':sender})
++const {SerialSession}=load('api.ts',{'./services/windowsBinding':windows,'./serialPayload':payload,'./xmodemSession':controller})
++function fake({close=()=>Promise.resolve(),open=()=>Promise.resolve(),vendor='1a86',product='7523',path='COM1',listGate}={}){const log=[];const binding=guardWindowsBinding({async list(){if(listGate)await listGate.promise;return [{path,vendorId:vendor,productId:product}]},async open(opts){log.push(['open',opts]);await open();return {isOpen:true,id:opts.path,async close(){log.push(['close']);this.isOpen=false;await close()},getId(){return this.id}}}});return {binding,log}}
++function fixture(name,{openGate,closeGate,closeError,noPort,updateGate,updateError,drainGate,drainHook}={}){MockBinding.createPort(name,{echo:false,record:true,vendorId:'1a86',productId:'7523'});const events=[],messages=[];const raw={list:()=>MockBinding.list(),async open(options){events.push('native open start');if(openGate)await openGate.promise;const port=await MockBinding.open(options);events.push('native open done');const drain=port.drain.bind(port);port.drain=async()=>{if(drainGate)await drainGate.promise;if(drainHook)await drainHook();return drain()};const update=port.update.bind(port);port.update=async opts=>{if(updateGate)await updateGate.promise;if(updateError)throw updateError;return update(opts)};const original=port.close.bind(port);port.close=async()=>{events.push('native close start');if(closeGate)await closeGate.promise;if(closeError)throw closeError;await original();events.push('native close done')};return port}};const binding=guardWindowsBinding(raw),services=new Map([[LogService,{create:()=>({info(){}})}],[NgZone,{run:cb=>cb()}],[NotificationsService,{error:msg=>messages.push(msg)}],[SerialService,{detectBinding:()=>binding,listPorts:async()=>[]}]]);const profile={options:{port:noPort?'':name,baudrate:115200,databits:8,stopbits:1,parity:'none',rtscts:false,xon:false,xoff:false,xany:false,input:{}}};const injector={get:x=>services.get(x)};return {session:()=>new SerialSession(injector,{options:{...profile.options}}),events,messages,injector,profile}}
++class ConnectableComponent{static styles=[];constructor(injector){this.injector=injector;this.hostApp={platform:'Windows'};this.frontend={resetTerminalModes(){},clear(){}};this.translate={instant:x=>x};this.size={columns:80,rows:24};this.writes=[];this.notifications={error:m=>this.writes.push(m),notice:m=>this.writes.push(m)};this.zone={run:cb=>cb()};this.platform={showMessageBox:async()=>({response:0})}}getClosePreparationChildren(){return null}async canClose(){return true}get topmostParent(){return this.parent??null}async initializeSession(){this.isDisconnectedByHand=false;this.reconnectOffered=false}setSession(s){this.sub?.unsubscribe();this.session=s;this.sub=s?.destroyed$.subscribe(()=>this.onSessionDestroyed())}onSessionDestroyed(){this.setSession(null)}startSpinner(){this.spinning=true}stopSpinner(){this.spinning=false}offerReconnection(){this.reconnectOffered=true}write(m){this.writes.push(m)}async destroy(){this.frontend=undefined;await this.session?.destroy()}}
++const logCore=load('dailySessionLog.ts'), recordingCore=load('serialRecording.ts',{'./dailySessionLog':logCore})
++const identity=x=>x
++const {SerialTabComponent}=load('components/serialTab.component.ts',{'@biesbjerg/ngx-translate-extract-marker':{marker:identity},'ansi-colors':{black:{bgRed:identity,bgWhite:identity},red:identity},'@angular/core':{Injector:Dummy,Component:()=>identity},'tabby-core':{Platform:{Windows:'Windows'},ProfilesService,SelectorService:Dummy},'tabby-terminal':{ConnectableTerminalTabComponent:ConnectableComponent,BaseTerminalTabComponent:ConnectableComponent},'../api':{SerialSession,BAUD_RATES:[9600,115200]},'../serialPayload':payload,'../serialRecording':recordingCore,'../services/serial.service':{SerialService},'../services/ch340Recovery':recovery,'../services/serialDeadline':deadline,'./serialTab.component.pug':''})
++function tabFixture(name,config){const f=fixture(name,config);const injector={get:s=>s===ProfilesService?{refreshConfigProxyForProfile:x=>x}:f.injector.get(s)};const tab=new SerialTabComponent(injector,{show:async()=>9600});tab.profile=f.profile;return {...f,tab}}
++async function until(predicate){for(let n=0;n<100;n++){if(predicate())return;await sleep(2)}throw Error('condition not met')}
++const {SOH,EOT,ACK,NAK,CAN,CRC_REQUEST}=sender
++test('MockBinding serial session gates ordinary TX, splits EOT prompt and releases',async()=>{
++ const f=fixture('COM301'),s=f.session();await s.start();s.setReceiveHexDump(true)
++ const result=s.sendXmodem(Buffer.from([0,255,13]),()=>{})
++ assert.equal(s.isTransferActive,true)
++ s.feedFromTerminal(Buffer.from('normal'));s.write(Buffer.from('old'));assert.equal(s.queuePayload(Buffer.from('hex')).accepted,false)
++ await assert.rejects(s.updateBaudRate(9600))
++ s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await until(()=>s.serial.port.recording.length>=133)
++ assert.equal(s.serial.port.recording[0],SOH)
++ s.serial.port.emitData(Buffer.from([ACK]));await until(()=>s.serial.port.recording.length>=134)
++ assert.equal(s.serial.port.recording[133],EOT)
++ s.serial.port.emitData(Buffer.from([ACK,62,32]));assert.equal((await result).status,'success')
++ await until(()=>s.received.length>0);assert.deepEqual(Buffer.concat(s.received),Buffer.from('> '))
++ assert.deepEqual(Buffer.concat(s.receiveBytes.data),Buffer.from('> '))
++ assert.equal(s.isTransferActive,false);s.feedFromTerminal(Buffer.from('x'));await until(()=>s.serial.port.recording.length===135)
++ await s.destroy()
++})
++test('MockBinding pending drain remote cancel cannot transmit first packet',async()=>{
++ const d=deferred(),f=fixture('COM302',{drainGate:d}),s=f.session();await s.start()
++ const p=s.sendXmodem(Buffer.from([1]),()=>{})
++ s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await sleep(10)
++ s.serial.port.emitData(Buffer.from([CAN,CAN,62,32]));await until(()=>s.received.length)
++ d.resolve();assert.equal((await p).status,'remote-cancelled')
++ assert.equal(s.serial.port.recording.length,0);assert.deepEqual(Buffer.concat(s.received),Buffer.from('> '))
++ await s.destroy()
++})
++test('MockBinding pending baud blocks transfer',async()=>{
++ const d=deferred(),f=fixture('COM303',{updateGate:d}),s=f.session();await s.start()
++ const baud=s.updateBaudRate(9600);await assert.rejects(s.sendXmodem(Buffer.from([1]),()=>{}),/not available/)
++ d.resolve();await baud;await s.destroy()
++})
++test('MockBinding local cancel before handshake sends no bytes',async()=>{
++ const f=fixture('COM304'),s=f.session();await s.start()
++ const p=s.sendXmodem(Buffer.from([1]),()=>{});s.cancelXmodem()
++ assert.equal((await p).status,'cancelled');assert.deepEqual(s.serial.port.recording,Buffer.alloc(0))
++ await s.destroy()
++})
++test('MockBinding disconnected handshake exits without protocol bytes',async()=>{
++ const f=fixture('COM305'),s=f.session();await s.start()
++ const transfer=s.sendXmodem(Buffer.from([1]),()=>{});await s.destroy()
++ assert.equal((await transfer).status,'failed');assert.equal(s.serial.port.recording.length,0)
++})
++test('MockBinding nonbinary serial profile rejects transfer',async()=>{
++ const f=fixture('COM306'),s=f.session();await s.start();s.profile.options.xon=true
++ await assert.rejects(s.sendXmodem(Buffer.from([1]),()=>{}),/8 data bits/);await s.destroy()
++})
++test('UI cancelled pending file read cannot send to same session after new start',async()=>{
++ const f=tabFixture('COM307'),t=f.tab;await t.initializeSession()
++ const old=deferred(),next=deferred()
++ t.xmodemFile={name:'old.bin',size:1,arrayBuffer:()=>old.promise}
++ const a=t.startXmodem();t.cancelXmodem()
++ t.xmodemFile={name:'new.bin',size:1,arrayBuffer:()=>next.promise}
++ const b=t.startXmodem();old.resolve(Uint8Array.of(99).buffer);await a
++ assert.equal(t.session.isTransferActive,false);assert.equal(t.xmodemBusy,true)
++ t.cancelXmodem();next.resolve(Uint8Array.of(88).buffer);await b
++ assert.equal(t.session.isTransferActive,false);assert.equal(t.xmodemBusy,false)
++ await t.destroy()
++})
++
++test('MockBinding cancellation immediately after handshake sends only CAN',async()=>{
++ const d=deferred(),f=fixture('COM308',{drainGate:d}),s=f.session();await s.start()
++ const p=s.sendXmodem(Buffer.from([1]),()=>{})
++ s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await sleep(10)
++ s.cancelXmodem();d.resolve()
++ assert.equal((await p).status,'cancelled');assert.deepEqual(s.serial.port.recording,Buffer.from([CAN,CAN]))
++ await s.destroy()
++})
++
++test('actual MockBinding 110 baud delayed frame drain > response timeout does not retransmit',{timeout:18000},async()=>{
++ const d=deferred();let drains=0
++ const f=fixture('COM309',{drainHook:()=>++drains===2?d.promise:Promise.resolve()}),s=f.session()
++ s.profile.options.baudrate=110;await s.start()
++ try {
++   const p=s.sendXmodem(Buffer.from([1]),()=>{})
++   s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await until(()=>s.serial.port.recording.length===133)
++   // MockBinding's native drain is held beyond production's 10-second response timeout.
++   await sleep(10200);s.serial.port.emitData(Buffer.from([ACK]));await sleep(10);d.resolve()
++   await until(()=>s.serial.port.recording.length>=134)
++   assert.equal(s.serial.port.recording[133],EOT)
++   s.serial.port.emitData(Buffer.from([ACK]));assert.equal((await p).status,'success')
++   assert.equal(s.serial.port.recording.length,134)
++ } finally {d.resolve();await s.destroy()}
++})
++
++test('MockBinding local cancellation overtaken by remote CAN CAN during drain never writes to shell',async()=>{
++ const d=deferred(),f=fixture('COM310',{drainGate:d}),s=f.session();await s.start()
++ const p=s.sendXmodem(Buffer.from([1]),()=>{})
++ s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await sleep(10)
++ s.cancelXmodem()
++ s.serial.port.emitData(Buffer.from([CAN,CAN,62,32]));await until(()=>s.received.length)
++ d.resolve();const result=await p
++ assert.equal(result.status,'remote-cancelled');assert.equal(result.requiresClose,false)
++ assert.equal(s.serial.port.recording.length,0);assert.deepEqual(Buffer.concat(s.received),Buffer.from('> '))
++ s.write(Buffer.from('x'));await until(()=>s.serial.port.recording.length===1)
++ assert.deepEqual(s.serial.port.recording,Buffer.from('x'));await s.destroy()
++})
++
++const {mkdtemp,readFile,rm}=require('node:fs/promises')
++const {tmpdir}=require('node:os')
++const {join}=require('node:path')
++test('actual ingress logger preserves mixed XMODEM prefix and ordinary prompt',async()=>{
++ const dir=await mkdtemp(join(tmpdir(),'m2-rx-')), f=fixture('COM350'),s=f.session(),c=new recordingCore.SerialRecordingController()
++ s.profile.name='fixture';s.profile.options.recording={autoStart:true,directory:dir,timestampText:true,recordProtocolRx:true};s.setRecordingController(c)
++ try{
++  await s.start();s.serial.port.emitData(Buffer.from('before\n'));await until(()=>c.status.acceptedBytes===7)
++  const transfer=s.sendXmodem(Buffer.from([1]),()=>{})
++  s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await until(()=>s.serial.port.recording.length===133)
++  s.serial.port.emitData(Buffer.from([ACK]));await until(()=>s.serial.port.recording.length===134)
++  s.serial.port.emitData(Buffer.from([ACK,62,32]));assert.equal((await transfer).status,'success')
++  await until(()=>c.status.acceptedBytes===12);await s.destroy()
++  const ended=await c.stop()
++  assert.deepEqual(await readFile(ended.rawPath),Buffer.concat([Buffer.from('before\n'),Buffer.from([CRC_REQUEST,ACK,ACK,62,32])]))
++  assert.equal((await readFile(ended.textPath,'utf8')).replace(/\[[^\]]+\] /g,''),'before\n> ')
++  assert.equal(Buffer.concat(s.received).toString(),'before\n> ')
++ }finally{await s.destroy();await c.stop();await rm(dir,{recursive:true,force:true})}
++})
++test('late native close RX remains raw and never reaches display',async()=>{
++ const dir=await mkdtemp(join(tmpdir(),'m2-close-')),gate=deferred(),f=fixture('COM351',{closeGate:gate}),s=f.session(),c=new recordingCore.SerialRecordingController()
++ s.profile.name='fixture';s.profile.options.recording={autoStart:true,directory:dir,timestampText:true};s.setRecordingController(c)
++ try{
++  await s.start();s.serial.port.emitData(Buffer.from('first'));await until(()=>c.status.acceptedBytes===5)
++  const closed=s.destroy();await until(()=>f.events.includes('native close start'))
++  s.serial.push(Buffer.from('tail'));await until(()=>c.status.acceptedBytes===9)
++  assert.equal(Buffer.concat(s.received).toString(),'first')
++  gate.resolve();await closed
++  const status=await c.stop();assert.equal(await readFile(status.rawPath,'utf8'),'firsttail')
++ }finally{gate.resolve();await s.destroy();await c.stop();await rm(dir,{recursive:true,force:true})}
++})
++
++// Real AppService methods + actual SerialTabComponent + real recorder;
++// unrelated Angular DI, window shell and split rendering are stubs.
++const closeCore=load('../../tabby-core/src/closePreparation.ts')
++class SplitStub{
++ constructor(children){this.children=children;for(const c of children)c.parent=this}
++ getAllTabs(){return this.children}
++ getClosePreparationChildren(){return this.children}
++ get topmostParent(){return null}
++ async canClose(){return true}
++ destroy(_skip,owner){for(const c of this.children)c.destroy(false,owner)}
++}
++const {AppService}=load('../../tabby-core/src/services/app.service.ts',{
++ '../closePreparation':closeCore,
++ '@angular/core':{Injectable:()=>identity,Inject:()=>()=>{}},
++ '@ng-bootstrap/ng-bootstrap':{},
++ '../components/baseTab.component':{BaseTabComponent:ConnectableComponent},
++ '../components/splitTab.component':{SplitTabComponent:SplitStub},
++ '../components/renameTabModal.component':{},'../api/selector':{},'../api/tabRecovery':{},'../api/mainProcess':{},'../api/hostWindow':{},'../api/hostApp':{},
++ './config.service':{},'./tabRecovery.service':{},'./tabs.service':{},'./selector.service':{},
++})
++function appFixture(tabs){
++ const app=Object.create(AppService.prototype)
++ const events=[]
++ app.tabs=tabs;app.closedTabsStack=[];app.tabRecovery={enabled:true,saveTabs:async()=>{},getFullRecoveryToken:async()=>null}
++ app.hostWindow={close:()=>events.push('window closed')}
++ return {app,events}
++}
++test('real AppService window transaction A cannot be unfrozen by independent group close B',async()=>{
++ const dir=await mkdtemp(join(tmpdir(),'m2-owner-')),gate=deferred()
++ const a=tabFixture('COM352'),b=tabFixture('COM353',{closeGate:gate})
++ a.profile.name='A';b.profile.name='B';b.profile.options.recording={directory:dir,autoStart:true}
++ await a.tab.initializeSession();await b.tab.initializeSession()
++ b.tab.session.serial.port.emitData(Buffer.from('data'));await until(()=>b.tab.recording.status.acceptedBytes===4)
++ const group=new SplitStub([a.tab,b.tab]),{app,events}=appFixture([group])
++ try{
++  const close=app.closeWindow();await until(()=>b.events.includes('native close start'))
++  assert.equal(a.tab.recording.canStart,false)
++  await app.closeTab(group,true)
++  assert.equal(a.tab.recording.canStart,false)
++  assert.equal(a.tab.recording.start({directory:dir},'A','COM352'),false)
++  assert.deepEqual(events,[])
++  gate.resolve();await close
++  assert.deepEqual(events,['window closed'])
++  assert.equal(b.tab.recording.status.state,'closed')
++  await a.tab.finalDestroy;await b.tab.finalDestroy
++ }finally{gate.resolve();await rm(dir,{recursive:true,force:true})}
++})
