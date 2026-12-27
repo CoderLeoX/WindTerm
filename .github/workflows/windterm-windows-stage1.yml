@@ -95,6 +95,9 @@ jobs:
             assert.equal(process.versions.electron,'43.7.0');
             assert.equal(typeof russh.SshTransport.newSocket,'function');
             assert.equal(typeof russh.SSHClient.connect,'function');
+            const nativeFiles=Object.keys(require.cache).filter(p=>p.endsWith('.node'));
+            assert.ok(nativeFiles.some(p=>p.endsWith('russh.win32-x64-msvc.node')), 'expected locked russh Windows x64 N-API binary');
+            console.log('native Windows russh loaded:', nativeFiles.filter(p=>p.includes('russh')).join(','));
             assert.ok(Array.isArray(await SerialPort.list())); // enumeration only
             const name = 'fixture-not-a-real-port';
             MockBinding.createPort(name,{echo:true,record:true});
@@ -108,8 +111,23 @@ jobs:
             console.log('Electron native SerialPort enumeration, MockBinding binary echo and russh native import PASS');
           })().catch(e=>{console.error(e);process.exitCode=1});
           '@ | Set-Content -LiteralPath abi.cjs -Encoding ASCII
-          $env:ELECTRON_RUN_AS_NODE = '1'
-          Native $electron @('abi.cjs')
+          # Electron is a GUI subsystem executable on Windows: do not trust
+          # PowerShell's LASTEXITCODE. Spawn synchronously and demand a marker.
+          @'
+          const { spawnSync }=require('node:child_process');
+          const executable=require('electron');
+          const env={...process.env,ELECTRON_RUN_AS_NODE:'1'};
+          // russh's native loader treats this as a filename suffix, not a
+          // Rust compiler target. Runtime must use its platform map.
+          delete env.RUST_TARGET_TRIPLE;
+          const result=spawnSync(executable,['abi.cjs'],{env,encoding:'utf8',timeout:30000,windowsHide:true});
+          process.stdout.write(result.stdout||'');
+          process.stderr.write(result.stderr||'');
+          if(result.error)throw result.error;
+          const marker='Electron native SerialPort enumeration, MockBinding binary echo and russh native import PASS';
+          if(result.status!==0||!(result.stdout||'').split(/\r?\n/).includes(marker))throw Error('Electron ABI probe failed: exit='+result.status+' signal='+result.signal);
+          '@ | Set-Content -LiteralPath launch-abi.cjs -Encoding ASCII
+          Native node.exe @('launch-abi.cjs')
           'Stage 1 PASS: stock native packages rebuilt/loaded in Electron x64. No Tabby source patches, actual COM open, SSH network or installer tested.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
       - name: Preserve independent dependency resolution
         if: always()
