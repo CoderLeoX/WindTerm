@@ -38,3 +38,35 @@ The experimental build disables the original upstream analytics collector, third
 The final exact public candidate passed **139/139** cloud automated tests with no failures or skips: the previous 119, twelve serial-configuration integrity cases (including live TerminalStreamProcessor and Node readline behavior), and eight privacy cases. The original serial-configuration candidate failed eight of those twelve cases under the same test harness; the corrected candidate passed all twelve. Additional malformed baud vectors and a valid legacy numeric-string case are included within those twelve tests. Windows build, installation, real COM/CH340 behavior, physical logging and GUI acceptance remain separate gates. A package built from the previous source tree is not final acceptance for this source milestone.
 
 Source tree after all eight indexed patches: `f8e320d963517ab11e3f59cfe0de95b926c60266`. Previous tree: `c9cbb955bac96eb2ca9feaf973937296e00d96ac`. The same `sha256sum -c SHA256SUMS` and clean upstream `git apply --check --index`/`git apply --index` replay procedure applies. This remains a source-only milestone, not a product release.
+
+## Checkpoint 5 — normal bootstrap correctness
+
+Apply `patches/70-normal-bootstrap-template.patch` after the preceding eight
+patches. Stage6 RC3 is **not safe to install or use**: its smoke gate had a
+false positive. Despite a version-log marker, runner evidence confirmed an
+Angular JIT error in the serial logging settings template and fallback to
+safe mode. Do not download or install any Stage6 RC3 artifacts. A new package
+must pass a normal-mode bootstrap gate; fallback is not acceptance.
+
+The minimal fix uses a literal string interpolation for the four filename
+tokens, preserving the exact display text while avoiding ICU parsing. A
+unique normal-only marker is emitted only after successful awaited Angular
+bootstrap. No runtime serial, logging, update or XMODEM logic is changed.
+
+The actual Pug 3.0.4 and Angular compiler 15.2.10 template regression (both
+versions as locked upstream) demonstrates the original three ICU parser
+errors and zero errors after the fix; the displayed message remains identical.
+There are two new tests, including the normal-only bootstrap-marker placement
+check, and the independent full cloud suite passed **141/141** (139 existing
+plus these two, zero failures or skips). All eight changed Pug templates
+parsed with zero errors in the independent review. The prior 166 Windows
+automated checks were from old Stage6 RC3 and are not a result for this source
+tree. New strict Windows smoke, native installation, actual COM/SSH/XMODEM
+and continuous logging must still be accepted separately.
+
+After all nine indexed patches, the exact corrected Git tree is
+`ce2ff9b0880fa961433806ec5c46c7f37cf50dfc` (preceding tree
+`f8e320d963517ab11e3f59cfe0de95b926c60266`).
+Run the new regression after locked dependencies are installed:
+`node --test tabby-serial/test/serialLogSettings.template.test.mjs`.
+This checkpoint is source-only and not an installation or release claim.

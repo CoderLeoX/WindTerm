@@ -1,0 +1,71 @@
+diff --git a/app/src/entry.ts b/app/src/entry.ts
+index 108fe8e..9a24956 100644
+--- a/app/src/entry.ts
++++ b/app/src/entry.ts
+@@ -69,6 +69,7 @@ ipcRenderer.once('start', async (_$event, bootstrapData: BootstrapData) => {
+     console.log('Starting with plugins:', plugins)
+     try {
+         await bootstrap(bootstrapData, plugins)
++        console.info('TABBY_NORMAL_BOOTSTRAP_COMPLETE')
+     } catch (error) {
+         console.error('Angular bootstrapping error:', error)
+         console.warn('Trying safe mode')
+diff --git a/tabby-serial/src/components/serialLogSettings.component.pug b/tabby-serial/src/components/serialLogSettings.component.pug
+index 6d9fe5f..1eddfdc 100644
+--- a/tabby-serial/src/components/serialLogSettings.component.pug
++++ b/tabby-serial/src/components/serialLogSettings.component.pug
+@@ -8,7 +8,7 @@
+ .form-line
+     .header
+         .title Log file name pattern
+-        .description Use {profile}, {port}, {date} and {session}. Date is mandatory; files never overwrite existing logs.
++        .description {{ 'Use {profile}, {port}, {date} and {session}. Date is mandatory; files never overwrite existing logs.' }}
+     input.form-control.form-control-sm([ngModel]='config.filenamePattern', (ngModelChange)='update("filenamePattern", $event)', [disabled]='disabled', aria-label='Log file name pattern')
+ .form-line(*ngIf='showAutoStart')
+     .header
+diff --git a/tabby-serial/test/serialLogSettings.template.test.mjs b/tabby-serial/test/serialLogSettings.template.test.mjs
+new file mode 100644
+index 0000000..f2e7f0e
+--- /dev/null
++++ b/tabby-serial/test/serialLogSettings.template.test.mjs
+@@ -0,0 +1,40 @@
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { test } from 'node:test'
++import pug from 'pug'
++import { Interpolation, LiteralPrimitive, parseTemplate } from '@angular/compiler'
++
++const text = 'Use {profile}, {port}, {date} and {session}. Date is mandatory; files never overwrite existing logs.'
++
++test('real serial recording Pug template compiles and preserves filename tokens literally', () => {
++    const source = readFileSync(new URL('../src/components/serialLogSettings.component.pug', import.meta.url), 'utf8')
++    const html = pug.render(source, { pretty: true })
++    const result = parseTemplate(html, 'serialLogSettings.component.html')
++    assert.deepEqual(result.errors ?? [], [], result.errors?.map(error => error.msg).join('\n'))
++
++    const literals = []
++    const visit = nodes => {
++        for (const node of nodes) {
++            const ast = node.value?.ast
++            if (ast instanceof Interpolation) {
++                for (const expression of ast.expressions) {
++                    if (expression instanceof LiteralPrimitive) {
++                        literals.push(expression.value)
++                    }
++                }
++            }
++            if (node.children) {
++                visit(node.children)
++            }
++        }
++    }
++    visit(result.nodes)
++    assert.deepEqual(literals.filter(value => value === text), [text])
++})
++
++test('normal startup marker follows the normal bootstrap and never the fallback', () => {
++    const source = readFileSync(new URL('../../app/src/entry.ts', import.meta.url), 'utf8')
++    const marker = "console.info('TABBY_NORMAL_BOOTSTRAP_COMPLETE')"
++    assert.equal(source.split(marker).length - 1, 1)
++    assert.match(source, /await bootstrap\(bootstrapData, plugins\)\s+console\.info\('TABBY_NORMAL_BOOTSTRAP_COMPLETE'\)\s+\} catch /)
++})
