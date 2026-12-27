@@ -1,0 +1,129 @@
+diff --git a/tabby-serial/src/services/windowsBinding.ts b/tabby-serial/src/services/windowsBinding.ts
+index 2fc0453c7d1df55c5c4855df04f3790c43244a01..09bc0acf1b65c5b7bae75f50c37577a409806d01 100644
+--- a/tabby-serial/src/services/windowsBinding.ts
++++ b/tabby-serial/src/services/windowsBinding.ts
+@@ -36,8 +36,25 @@ export function guardWindowsBinding<T extends { open (options: any): Promise<any
+                     ports.delete(key)
+                     throw error
+                 }
++                let pendingUpdate: Promise<unknown> | undefined
+                 const proxy = new Proxy(port, {
+                     get (nativePort, member) {
++                        if (member === 'update') {
++                            return (options: unknown) => {
++                                if (ports.get(key) !== 'open' || closing.has(proxy) || pendingUpdate) {
++                                    return Promise.reject(new Error(`${key}: Serial port is closing or changing baud rate.`))
++                                }
++                                const operation = Promise.resolve().then(() => nativePort.update(options))
++                                pendingUpdate = operation
++                                const clear = () => {
++                                    if (pendingUpdate === operation) {
++                                        pendingUpdate = undefined
++                                    }
++                                }
++                                void operation.then(clear, clear)
++                                return operation
++                            }
++                        }
+                         if (member !== 'close') {
+                             const value = Reflect.get(nativePort, member, nativePort)
+                             return typeof value === 'function' ? value.bind(nativePort) : value
+@@ -50,7 +67,11 @@ export function guardWindowsBinding<T extends { open (options: any): Promise<any
+                             ports.set(key, 'closing')
+                             // Retain a rejected close promise: bindings-cpp clears fd before
+                             // asyncClose, so repeating close on this instance is not safe.
+-                            const promise = Promise.resolve().then(() => nativePort.close()).then(() => {
++                            // SerialPortStream can auto-close on a read/write disconnect while
++                            // SetCommState is still outstanding. Wait for that operation here,
++                            // not only in the higher-level SerialSession.destroy().
++                            const readyToClose = pendingUpdate ? pendingUpdate.catch(() => undefined) : Promise.resolve()
++                            const promise = readyToClose.then(() => nativePort.close()).then(() => {
+                                 ports.delete(key)
+                             }, error => {
+                                 ports.set(key, 'uncertain')
+diff --git a/tabby-serial/tests/serialIntegratedStress.test.cjs b/tabby-serial/tests/serialIntegratedStress.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7025a7e77276bc58faf74006b5fdad27a82981d
+--- /dev/null
++++ b/tabby-serial/tests/serialIntegratedStress.test.cjs
+@@ -0,0 +1,80 @@
++// Test actual production TS with upstream locked SerialPortStream + MockBinding;
++// Angular and BaseSession are lightweight test-only stubs. No hardware access.
++const {test}=require('node:test'), assert=require('node:assert/strict')
++const {readFileSync}=require('node:fs'), {resolve}=require('node:path'), {createRequire}=require('node:module')
++const ts=require('typescript'), {SerialPortStream}=require('@serialport/stream'), {MockBinding}=require('@serialport/binding-mock')
++const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}}
++const tick=()=>new Promise(r=>setImmediate(r)),sleep=ms=>new Promise(r=>setTimeout(r,ms))
++class Subject{constructor(){this.data=[];this.listeners=new Set;this.completed=false}next(v){if(!this.completed){this.data.push(v);for(const fn of [...this.listeners])fn(v)}}subscribe(fn){this.listeners.add(fn);return{unsubscribe:()=>this.listeners.delete(fn)}}complete(){this.completed=true;this.listeners.clear()}}
++class BaseSession{constructor(logger){this.logger=logger;this.middleware=[];this.loginCalls=0;this.loginScriptProcessor={executeUnconditionalScripts:()=>this.loginCalls++};this.received=[];this.closed=new Subject;this.destroyed=new Subject;this.destroyed$=this.destroyed}setLoginScriptsOptions(){}feedFromTerminal(data){this.write(data)}releaseInitialDataBuffer(){}emitOutput(data){this.received.push(data)}async destroy(){if(this.open){this.open=false;this.closed.next();this.destroyed.next();await this.gracefullyKillProcess()}this.middlewareClosed=true}}
++class Processor{start(){this.started=true}resize(){}}
++class Dummy{} class SerialService{} class NotificationsService{} class LogService{} class NgZone{} class ProfilesService{}
++const stubs={'strip-ansi':x=>x,'@angular/core':{Injector:Dummy,NgZone},rxjs:{Subject},'@serialport/stream':{SerialPortStream},'tabby-core':{NotificationsService,LogService},'tabby-terminal':{BaseSession,TerminalStreamProcessor:Processor,InputProcessor:Dummy,UTF8SplitterMiddleware:Dummy,SessionMiddleware:Dummy},'./services/serial.service':{SerialService}}
++function load(relative,custom={}){const file=resolve(__dirname,'../src',relative);const {outputText}=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}});const mod={exports:{}};const local=createRequire(file);new Function('require','module','exports',outputText)(n=>custom[n]??stubs[n]??local(n),mod,mod.exports);return mod.exports}
++const windows=load('services/windowsBinding.ts'), payload=load('serialPayload.ts'), recovery=load('services/ch340Recovery.ts',{'./windowsBinding':windows}),deadline=load('services/serialDeadline.ts')
++const {guardWindowsBinding,normalizeWindowsPort,pendingWindowsClose}=windows,{recoverCH340}=recovery
++const sender=load('xmodemSender.ts'), controller=load('xmodemSession.ts',{'./xmodemSender':sender})
++const {SerialSession}=load('api.ts',{'./services/windowsBinding':windows,'./serialPayload':payload,'./xmodemSession':controller})
++function fake({close=()=>Promise.resolve(),open=()=>Promise.resolve(),vendor='1a86',product='7523',path='COM1',listGate}={}){const log=[];const binding=guardWindowsBinding({async list(){if(listGate)await listGate.promise;return [{path,vendorId:vendor,productId:product}]},async open(opts){log.push(['open',opts]);await open();return {isOpen:true,id:opts.path,async close(){log.push(['close']);this.isOpen=false;await close()},getId(){return this.id}}}});return {binding,log}}
++function fixture(name,{openGate,closeGate,closeError,noPort,updateGate,updateError,drainGate,drainHook}={}){MockBinding.createPort(name,{echo:false,record:true,vendorId:'1a86',productId:'7523'});const events=[],messages=[];const raw={list:()=>MockBinding.list(),async open(options){events.push('native open start');if(openGate)await openGate.promise;const port=await MockBinding.open(options);events.push('native open done');const drain=port.drain.bind(port);port.drain=async()=>{if(drainGate)await drainGate.promise;if(drainHook)await drainHook();return drain()};const update=port.update.bind(port);port.update=async opts=>{if(updateGate)await updateGate.promise;if(updateError)throw updateError;return update(opts)};const original=port.close.bind(port);port.close=async()=>{events.push('native close start');if(closeGate)await closeGate.promise;if(closeError)throw closeError;await original();events.push('native close done')};return port}};const binding=guardWindowsBinding(raw),services=new Map([[LogService,{create:()=>({info(){}})}],[NgZone,{run:cb=>cb()}],[NotificationsService,{error:msg=>messages.push(msg)}],[SerialService,{detectBinding:()=>binding,listPorts:async()=>[]}]]);const profile={options:{port:noPort?'':name,baudrate:115200,databits:8,stopbits:1,parity:'none',rtscts:false,xon:false,xoff:false,xany:false,input:{}}};const injector={get:x=>services.get(x)};return {session:()=>new SerialSession(injector,{options:{...profile.options}}),events,messages,injector,profile}}
++class ConnectableComponent{static styles=[];constructor(injector){this.injector=injector;this.hostApp={platform:'Windows'};this.frontend={resetTerminalModes(){},clear(){}};this.translate={instant:x=>x};this.size={columns:80,rows:24};this.writes=[];this.notifications={error:m=>this.writes.push(m),notice:m=>this.writes.push(m)};this.zone={run:cb=>cb()};this.platform={showMessageBox:async()=>({response:0})}}getClosePreparationChildren(){return null}async canClose(){return true}get topmostParent(){return this.parent??null}async initializeSession(){this.isDisconnectedByHand=false;this.reconnectOffered=false}setSession(s){this.sub?.unsubscribe();this.session=s;this.sub=s?.destroyed$.subscribe(()=>this.onSessionDestroyed())}onSessionDestroyed(){this.setSession(null)}startSpinner(){this.spinning=true}stopSpinner(){this.spinning=false}offerReconnection(){this.reconnectOffered=true}write(m){this.writes.push(m)}async destroy(){this.frontend=undefined;await this.session?.destroy()}}
++const logCore=load('dailySessionLog.ts'), recordingCore=load('serialRecording.ts',{'./dailySessionLog':logCore})
++const identity=x=>x
++const {SerialTabComponent}=load('components/serialTab.component.ts',{'@biesbjerg/ngx-translate-extract-marker':{marker:identity},'ansi-colors':{black:{bgRed:identity,bgWhite:identity},red:identity},'@angular/core':{Injector:Dummy,Component:()=>identity},'tabby-core':{Platform:{Windows:'Windows'},ProfilesService,SelectorService:Dummy},'tabby-terminal':{ConnectableTerminalTabComponent:ConnectableComponent,BaseTerminalTabComponent:ConnectableComponent},'../api':{SerialSession,BAUD_RATES:[9600,115200]},'../serialPayload':payload,'../serialRecording':recordingCore,'../services/serial.service':{SerialService},'../services/ch340Recovery':recovery,'../services/serialDeadline':deadline,'./serialTab.component.pug':''})
++function tabFixture(name,config){const f=fixture(name,config);const injector={get:s=>s===ProfilesService?{refreshConfigProxyForProfile:x=>x}:f.injector.get(s)};const tab=new SerialTabComponent(injector,{show:async()=>9600});tab.profile=f.profile;return {...f,tab}}
++async function until(predicate){for(let n=0;n<100;n++){if(predicate())return;await sleep(2)}throw Error('condition not met')}
++const {SOH,EOT,ACK,NAK,CAN,CRC_REQUEST}=sender
++
++test('100 consecutive same COM generations retain exact binary TX/RX and release port',async()=>{
++ const f=fixture('COM901');let total=0
++ for(let i=0;i<100;i++){
++  const s=f.session();await s.start();const bytes=Buffer.from(Array.from({length:256},(_,n)=>(n+i)&255))
++  s.setReceiveHexDump(true);assert.equal(s.queuePayload(bytes).accepted,true)
++  await until(()=>s.serial.port.recording.length===bytes.length)
++  s.serial.port.emitData(bytes);await until(()=>Buffer.concat(s.received).length===bytes.length)
++  assert.deepEqual(s.serial.port.recording,bytes);assert.deepEqual(Buffer.concat(s.received),bytes);assert.deepEqual(Buffer.concat(s.receiveBytes.data),bytes)
++  total+=bytes.length;await s.destroy();assert.equal(s.serial.isOpen,false)
++ }
++ assert.equal(total,25600);assert.equal(f.events.filter(x=>x==='native open done').length,100);assert.equal(f.events.filter(x=>x==='native close done').length,100)
++})
++test('30 pairs of concurrent reconnect gestures preserve one native handle and clean final generation',async()=>{
++ const f=tabFixture('COM902'),t=f.tab;await t.initializeSession()
++ for(let i=0;i<30;i++){
++  const old=t.session;await Promise.all([t.reconnect(),t.reconnect()]);assert.notEqual(t.session,old);assert.equal(t.session.open,true);assert.equal(old.serial.isOpen,false)
++  const data=Buffer.from([i,255,0]);assert.equal(t.session.queuePayload(data).accepted,true);await until(()=>t.session.serial.port.recording.length===3);assert.deepEqual(t.session.serial.port.recording,data)
++ }
++ await t.destroy();await t.finalDestroy;assert.equal(f.events.filter(x=>x==='native open done').length,31);assert.equal(f.events.filter(x=>x==='native close done').length,31)
++})
++test('native hot unplug during active frame wait aborts transfer, old session cannot send, new clean session can',async()=>{
++ const f=fixture('COM903'),s=f.session();await s.start();const p=s.sendXmodem(Buffer.from([1,2,3]),()=>{})
++ s.serial.port.emitData(Buffer.from([CRC_REQUEST]));await until(()=>s.serial.port.recording.length===133)
++ s.serial._disconnected(Error('mock surprise removal'));const r=await p;assert.equal(r.status,'failed');await s.destroy();assert.equal(s.queuePayload(Buffer.from('old')).accepted,false)
++ const next=f.session();await next.start();next.write(Buffer.from([0,255,1]));await until(()=>next.serial.port.recording.length===3);assert.deepEqual(next.serial.port.recording,Buffer.from([0,255,1]));await next.destroy()
++})
++test('hot unplug during pending native baud update must keep COM reserved until update callback',async()=>{
++ const d=deferred(),f=fixture('COM904',{updateGate:d}),old=f.session();await old.start();const update=old.updateBaudRate(9600)
++ let competing
++ try{
++  await tick();old.serial._disconnected(Error('mock surprise removal'));await until(()=>old.serial.closing || f.events.includes('native close done'));await sleep(10)
++  assert.equal(f.events.includes('native close start'),false)
++  competing=f.session();await assert.rejects(competing.start(),/already open or closing/)
++ } finally {d.resolve();await update.catch(()=>{});await old.destroy().catch(()=>{});await competing?.destroy()}
++ const fresh=f.session();await fresh.start();await fresh.destroy()
++})
++test('close failure remains quarantined across repeated competing session attempts',async()=>{
++ const f=fixture('COM905',{closeError:Error('CloseHandle failure')}),s=f.session();await s.start();await assert.rejects(s.destroy())
++ for(let i=0;i<20;i++){const competing=f.session();await assert.rejects(competing.start(),/Restart the application/);await competing.destroy()}
++ assert.equal(f.events.filter(x=>x==='native open start').length,1);assert.equal(f.events.filter(x=>x==='native close start').length,1)
++})
++
++test('hot unplug while baud never returns: tab removal bounded, COM lease retained until late settlement', {timeout:3000},async()=>{
++ const d=deferred(),f=tabFixture('COM906',{updateGate:d}),t=f.tab;t.operationTimeoutMs=20;await t.initializeSession();const old=t.session,update=old.updateBaudRate(9600)
++ try {
++  await tick();old.serial._disconnected(Error('mock surprise removal'))
++  const start=Date.now();await t.destroy();assert.equal(t.frontend,undefined);assert.ok(Date.now()-start<500)
++  await sleep(30);assert.ok(t.writes.some(x=>x.includes('Serial close did not complete')))
++  for(let i=0;i<10;i++){const other=f.session();await assert.rejects(other.start(),/already open or closing/);await other.destroy()}
++  assert.equal(f.events.filter(x=>x==='native open start').length,1);assert.equal(f.events.includes('native close start'),false)
++ } finally {d.resolve();await update.catch(()=>{});await old.destroy().catch(()=>{})}
++ const fresh=f.session();await fresh.start();await fresh.destroy()
++})
