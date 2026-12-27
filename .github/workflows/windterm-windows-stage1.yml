@@ -58,12 +58,30 @@ jobs:
           # Lock resolved independently for future reproducibility. This is the
           # stock-package ABI fixture, not the patched production source lock.
           Native npm.cmd @('ls','--depth=0')
+          # Electron 43 downloads the executable on demand instead of using an
+          # automatic npm postinstall. Use the official pinned package launcher.
+          $installer=Join-Path $scratch 'node_modules\.bin\install-electron.cmd'
+          if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'Electron package installer missing' }
+          Native $installer @()
+          @'
+          const fs=require('node:fs');
+          const executable=require('electron');
+          if(typeof executable!=='string'||!fs.existsSync(executable))throw Error('Installed Electron binary missing');
+          fs.writeFileSync('electron-path.txt',executable);
+          console.log('Electron installed binary:',executable);
+          '@ | Set-Content -LiteralPath resolve-electron.cjs -Encoding ASCII
+          Native node.exe @('resolve-electron.cjs')
+          $electron=(Get-Content -LiteralPath electron-path.txt -Raw).Trim()
+          if (!(Test-Path -LiteralPath $electron -PathType Leaf)) { throw 'Electron executable not found after official installation' }
           @'
           import assert from 'node:assert/strict'
           import { rebuild } from '@electron/rebuild'
-          await rebuild({buildPath:process.cwd(),electronVersion:'43.7.0',
+          const task=rebuild({buildPath:process.cwd(),electronVersion:'43.7.0',
             arch:'x64',force:true,onlyModules:['@serialport/bindings-cpp']})
-          console.log('Electron serial binding rebuild PASS')
+          task.lifecycle.on('module-found', name=>console.log('rebuild module found:',name))
+          task.lifecycle.on('module-done', name=>console.log('rebuild module done:',name))
+          await task
+          console.log('Electron serial binding rebuild step completed')
           '@ | Set-Content -LiteralPath rebuild.mjs -Encoding ASCII
           Native node.exe @('rebuild.mjs')
           @'
@@ -91,7 +109,7 @@ jobs:
           })().catch(e=>{console.error(e);process.exitCode=1});
           '@ | Set-Content -LiteralPath abi.cjs -Encoding ASCII
           $env:ELECTRON_RUN_AS_NODE = '1'
-          Native (Join-Path $scratch 'node_modules\electron\dist\electron.exe') @('abi.cjs')
+          Native $electron @('abi.cjs')
           'Stage 1 PASS: stock native packages rebuilt/loaded in Electron x64. No Tabby source patches, actual COM open, SSH network or installer tested.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
       - name: Preserve independent dependency resolution
         if: always()
