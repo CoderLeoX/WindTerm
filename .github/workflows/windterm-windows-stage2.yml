@@ -1,4 +1,5 @@
 name: WindTerm Windows — stage 2 baseline source build
+# Revision 2: exact installed serial source blob gate (locked Unicode source).
 on:
   push:
     branches: [tabby-windows-v0.1-build]

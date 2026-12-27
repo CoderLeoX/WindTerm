@@ -84,7 +84,35 @@ try {
     Tool electron-install $electronInstaller @()
     # Verify the upstream C++ patch is present in the installed source and
     # explicitly rebuild it from source (stock N-API prebuild is insufficient).
-    Tool serial-patch-check git.exe @('apply','--reverse','--check','--directory=app','app/patches/@serialport+bindings-cpp+11.0.3.patch')
+    # The locked 11.0.3 npm tar already ships the Unicode change. Its
+    # serialport_win.h differs from the patch's exact target by one known
+    # trailing space only, causing git apply --reverse --check to reject.
+    # Check entire canonical Git blobs, not a fuzzy hunk or a few symbols.
+    $verifyPatch=Join-Path $work '.mark42-serial-source-check.cjs'
+    @'
+const fs=require('node:fs'), crypto=require('node:crypto'), path=require('node:path');
+const target=path.resolve('app/node_modules/@serialport/bindings-cpp/src');
+const blob=b=>crypto.createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex');
+const expected={
+  'serialport_win.cpp':'910023ea3c8692fb9cefda92aad5ca9d163b02b2',
+  'serialport_win.h':'739b5ddeba2dd02d456a9739748be8d41fe5a813'
+};
+for(const [file,want] of Object.entries(expected)){
+  let b=Buffer.from(fs.readFileSync(path.join(target,file),'utf8').replace(/\r\n/g,'\n'),'utf8');
+  const actual=blob(b);
+  if(file==='serialport_win.h'&&actual==='b5357373830f3705a892907c0e18e7e87bbb266a'){
+    const source=b.toString('utf8'), from='ListBaton"), \n';
+    if(source.split(from).length!==2)throw Error('Unexpected locked header whitespace');
+    b=Buffer.from(source.replace(from,'ListBaton"),\n'),'utf8');
+  }
+  const canonical=blob(b);
+  if(canonical!==want)throw Error(file+' actual='+actual+' canonical='+canonical+' expected='+want);
+  console.log(file+' exact canonical Git blob '+canonical+' (installed '+actual+')');
+}
+console.log('Locked upstream serial Unicode patch source PASS');
+'@ | Set-Content -LiteralPath $verifyPatch -Encoding ASCII
+    try { Tool serial-patch-check node.exe @($verifyPatch) }
+    finally { Remove-Item -LiteralPath $verifyPatch -Force }
     $rebuildProbe=Join-Path $work '.mark42-rebuild.mjs'
     $abiProbe=Join-Path $work '.mark42-electron-check.cjs'
     $launchProbe=Join-Path $work '.mark42-electron-launch.cjs'
