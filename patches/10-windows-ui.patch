@@ -1,0 +1,415 @@
+diff --git a/locale/zh-CN.po b/locale/zh-CN.po
+index 4d9007f..2617571 100644
+--- a/locale/zh-CN.po
++++ b/locale/zh-CN.po
+@@ -2579,3 +2579,11 @@ msgstr "缩小"
+ msgctxt "[Dynamic] port forwarding"
+ msgid "id.port-forwarding.dynamic"
+ msgstr "动态端口转发"
++
++#: tabby-core/src/components/appRoot.component.pug
++msgid "Hide profile sidebar"
++msgstr "隐藏会话侧栏"
++
++#: tabby-core/src/components/appRoot.component.pug
++msgid "Show profile sidebar"
++msgstr "显示会话侧栏"
+diff --git a/tabby-core/src/components/appRoot.component.pug b/tabby-core/src/components/appRoot.component.pug
+index 5c63c26..4702a51 100644
+--- a/tabby-core/src/components/appRoot.component.pug
++++ b/tabby-core/src/components/appRoot.component.pug
+@@ -7,7 +7,7 @@ title-bar(
+ 
+ .window.d-flex
+     profile-tree(
+-        *ngIf='ready && config.store.showProfileTree',
++        *ngIf='ready && showProfileSidebar',
+         [class.mac-inset]='hostApp.platform == Platform.macOS \
+         && !hostWindow.isFullscreen \
+         && config.store.appearance.frame == "thin"'
+@@ -49,6 +49,15 @@ title-bar(
+                 )
+ 
+             .btn-group.background
++                button.btn.btn-secondary.btn-tab-bar(
++                    *ngIf='showWindowsProfileControls',
++                    type='button',
++                    [ngbTooltip]='(config.store.showProfileTree ? "Hide profile sidebar" : "Show profile sidebar")|translate',
++                    [attr.aria-label]='(config.store.showProfileTree ? "Hide profile sidebar" : "Show profile sidebar")|translate',
++                    [attr.aria-pressed]='config.store.showProfileTree',
++                    (click)='toggleProfileTree()'
++                )
++                    i.fas.fa-table-columns
+                 .d-flex(
+                     *ngFor='let button of leftToolbarButtons'
+                 )
+diff --git a/tabby-core/src/components/appRoot.component.ts b/tabby-core/src/components/appRoot.component.ts
+index 3de392b..8d6ab5a 100644
+--- a/tabby-core/src/components/appRoot.component.ts
++++ b/tabby-core/src/components/appRoot.component.ts
+@@ -16,6 +16,7 @@ import { BaseTabComponent } from './baseTab.component'
+ import { SafeModeModalComponent } from './safeModeModal.component'
+ import { TabBodyComponent } from './tabBody.component'
+ import { SplitTabComponent } from './splitTab.component'
++import { canShowWindowsProfileTree } from './profileTreeLayout'
+ import { AppService, Command, CommandLocation, FileTransfer, HostWindowService, PlatformService } from '../api'
+ 
+ function makeTabAnimation (dimension: string, size: number) {
+@@ -75,6 +76,7 @@ export class AppRootComponent {
+     unsortedTabs: BaseTabComponent[] = []
+     updatesAvailable = false
+     activeTransfers: FileTransfer[] = []
++    private viewportWidth = window.innerWidth
+     private logger: Logger
+ 
+     constructor (
+@@ -229,6 +231,29 @@ export class AppRootComponent {
+             .filter(x => x.locations.includes(aboveZero ? CommandLocation.RightToolbar : CommandLocation.LeftToolbar))
+     }
+ 
++    @HostListener('window:resize')
++    onWorkspaceResize (): void {
++        this.viewportWidth = window.innerWidth
++    }
++
++    get showWindowsProfileControls (): boolean {
++        return this.hostApp.platform === Platform.Windows
++            && canShowWindowsProfileTree(this.viewportWidth, this.hostWindow.isFullscreen)
++    }
++
++    get showProfileSidebar (): boolean {
++        return this.config.store.showProfileTree
++            && (this.hostApp.platform !== Platform.Windows || this.showWindowsProfileControls)
++    }
++
++    async toggleProfileTree (): Promise<void> {
++        if (!this.showWindowsProfileControls) {
++            return
++        }
++        this.config.store.showProfileTree = !this.config.store.showProfileTree
++        await this.config.save()
++    }
++
+     toggleMaximize (): void {
+         this.hostWindow.toggleMaximize()
+     }
+diff --git a/tabby-core/src/components/profileTree.component.pug b/tabby-core/src/components/profileTree.component.pug
+index c49f122..4ec4fa2 100644
+--- a/tabby-core/src/components/profileTree.component.pug
++++ b/tabby-core/src/components/profileTree.component.pug
+@@ -1,4 +1,21 @@
+ .p-2.h-100.d-flex.flex-column
++    .d-flex.align-items-center.mb-2.profile-heading(*ngIf='isWindowsProfileTree')
++        span.fw-semibold(translate) Profiles & connections
++    .profile-actions.mb-2(*ngIf='canQuickConnect || canManageProfiles')
++        button.btn.btn-secondary.btn-sm(
++            type='button',
++            *ngIf='canQuickConnect',
++            (click)='openConnectionSelector()'
++        )
++            i.fas.fa-plus.me-1
++            span(translate) Quick connect
++        button.btn.btn-secondary.btn-sm(
++            type='button',
++            *ngIf='canManageProfiles',
++            (click)='openProfileManager()'
++        )
++            i.fas.fa-gear.me-1
++            span(translate) Manage profiles
+     input.form-control.form-control-sm.mb-1(
+         type='text',
+         [(ngModel)]='filter',
+@@ -6,7 +23,7 @@
+         (ngModelChange)='onFilterChange()'
+     )
+ 
+-    .profile-tree.h-100
++    .profile-tree.flex-grow-1
+         .d-flex.flex-column.p-2.profile-tree-container
+ 
+             ng-container(*ngFor='let group of rootGroups')
+diff --git a/tabby-core/src/components/profileTree.component.scss b/tabby-core/src/components/profileTree.component.scss
+index c383ca1..0dbf473 100644
+--- a/tabby-core/src/components/profileTree.component.scss
++++ b/tabby-core/src/components/profileTree.component.scss
+@@ -8,7 +8,22 @@ input {
+     border: 1px solid var(--theme-secondary);
+ }
+ 
++.profile-heading {
++    min-width: 0;
++}
++
++.profile-actions {
++    display: flex;
++    gap: .25rem;
++    flex-wrap: wrap;
++
++    button {
++        flex: 1 1 auto;
++    }
++}
++
+ .profile-tree {
++    min-height: 0;
+     max-height: 100%;
+     overflow-y: scroll;
+     scrollbar-width: none;
+diff --git a/tabby-core/src/components/profileTree.component.ts b/tabby-core/src/components/profileTree.component.ts
+index d8fc616..b40fcbb 100644
+--- a/tabby-core/src/components/profileTree.component.ts
++++ b/tabby-core/src/components/profileTree.component.ts
+@@ -7,7 +7,10 @@ import FuzzySearch from 'fuzzy-search'
+ import { ConfigService } from '../services/config.service'
+ import { ProfilesService } from '../services/profiles.service'
+ import { AppService } from '../services/app.service'
++import { CommandService } from '../services/commands.service'
+ import { PlatformService } from '../api/platform'
++import { HostAppService, Platform } from '../api/hostApp'
++import { profileTreeMinWidth, profileTreeMaxWidth, windowsProfileTreeWidth } from './profileTreeLayout'
+ import { ProfileProvider } from '../api/index'
+ import { PartialProfileGroup, ProfileGroup, PartialProfile, Profile } from '../index'
+ import { BaseComponent } from './base.component'
+@@ -31,15 +34,20 @@ export class ProfileTreeComponent extends BaseComponent {
+     @Input() filter = ''
+ 
+ 
+-    panelMinWidth = 200
+-    panelMaxWidth = 600
++    panelMinWidth = profileTreeMinWidth
++    panelMaxWidth = profileTreeMaxWidth
+     panelInternalWidth: number = parseInt(window.localStorage.profileTreeWidth ?? '300')
+     panelStartWidth = this.panelInternalWidth
+     panelIsResizing = false
+     panelStartX = 0
++    private treeGeneration = 0
++    private filterGeneration = 0
++    private profileTreeDestroyed = false
+ 
+     constructor (
+         private app: AppService,
++        private commands: CommandService,
++        private hostApp: HostAppService,
+         private platform: PlatformService,
+         private config: ConfigService,
+         private profilesService: ProfilesService,
+@@ -50,34 +58,83 @@ export class ProfileTreeComponent extends BaseComponent {
+     }
+ 
+     async ngOnInit (): Promise<void> {
+-        await this.loadTreeItems()
+         this.subscribeUntilDestroyed(this.config.changed$, () => this.loadTreeItems())
+-        this.app.tabsChanged$.subscribe(() => this.tabStateChanged())
+-        this.app.activeTabChange$.subscribe(() => this.tabStateChanged())
++        this.subscribeUntilDestroyed(this.app.tabsChanged$, () => this.tabStateChanged())
++        this.subscribeUntilDestroyed(this.app.activeTabChange$, () => this.tabStateChanged())
++        await this.loadTreeItems()
+     }
+ 
+ 
+-    private async loadTreeItems (): Promise<void> {
+-        const profileGroupCollapsed = JSON.parse(window.localStorage.profileGroupCollapsed ?? '{}')
+-        let groups = await this.profilesService.getProfileGroups({ includeNonUserGroup: true, includeProfiles: true })
++    ngOnDestroy (): void {
++        this.profileTreeDestroyed = true
++        super.ngOnDestroy()
++    }
+ 
+-        for (const group of groups) {
+-            if (group.profiles?.length) {
+-                // remove template profiles
+-                group.profiles = group.profiles.filter(x => !x.isTemplate)
++    get isWindowsProfileTree (): boolean {
++        return this.hostApp.platform === Platform.Windows
++    }
+ 
+-                // remove blocklisted profiles
+-                group.profiles = group.profiles.filter(x => x.id && !this.config.store.profileBlacklist.includes(x.id))
+-            }
++    get canQuickConnect (): boolean {
++        return this.isWindowsProfileTree && !this.config.store.commandBlacklist.includes('core:profile-selector')
++    }
++
++    get canManageProfiles (): boolean {
++        // The desktop settings plugin handles creating and editing profiles.
++        return this.isWindowsProfileTree && typeof window['nodeRequire'] === 'function'
++    }
++
++    async openConnectionSelector (): Promise<void> {
++        if (this.canQuickConnect) {
++            await this.commands.run('core:profile-selector', {})
++        }
++    }
++
++    async openProfileManager (): Promise<void> {
++        if (!this.canManageProfiles) {
++            return
++        }
++        try {
++            const { SettingsTabComponent } = window['nodeRequire']('tabby-settings')
++            this.app.openNewTabRaw({
++                type: SettingsTabComponent,
++                inputs: { activeTab: 'profiles' },
++            })
++        } catch {
++            // The selector remains usable when the settings plugin is unavailable.
++            await this.openConnectionSelector()
+         }
++    }
+ 
+-        if (!this.config.store.terminal.showBuiltinProfiles) { groups = groups.filter(g => g.id !== 'built-in') }
++    private async loadTreeItems (): Promise<void> {
++        if (this.profileTreeDestroyed) { return }
++        const generation = ++this.treeGeneration
++        try {
++            let groups = await this.profilesService.getProfileGroups({ includeNonUserGroup: true, includeProfiles: true })
++            if (this.profileTreeDestroyed || generation !== this.treeGeneration) { return }
++            const profileGroupCollapsed = JSON.parse(window.localStorage.profileGroupCollapsed ?? '{}')
++
++            for (const group of groups) {
++                if (group.profiles?.length) {
++                    // remove template profiles
++                    group.profiles = group.profiles.filter(x => !x.isTemplate)
++
++                    // remove blocklisted profiles
++                    group.profiles = group.profiles.filter(x => x.id && !this.config.store.profileBlacklist.includes(x.id))
++                }
++            }
++
++            if (!this.config.store.terminal.showBuiltinProfiles) { groups = groups.filter(g => g.id !== 'built-in') }
+ 
+-        groups.sort((a, b) => a.name.localeCompare(b.name))
+-        groups.sort((a, b) => (a.id === 'built-in' || !a.editable ? 1 : 0) - (b.id === 'built-in' || !b.editable ? 1 : 0))
+-        groups.sort((a, b) => (a.id === 'ungrouped' ? 0 : 1) - (b.id === 'ungrouped' ? 0 : 1))
+-        this.profileGroups = groups.map(g => ProfileTreeComponent.intoPartialCollapsableProfileGroup(g, profileGroupCollapsed[g.id] ?? false))
+-        this.rootGroups = this.profilesService.buildGroupTree(this.profileGroups)
++            groups.sort((a, b) => a.name.localeCompare(b.name))
++            groups.sort((a, b) => (a.id === 'built-in' || !a.editable ? 1 : 0) - (b.id === 'built-in' || !b.editable ? 1 : 0))
++            groups.sort((a, b) => (a.id === 'ungrouped' ? 0 : 1) - (b.id === 'ungrouped' ? 0 : 1))
++            this.profileGroups = groups.map(g => ProfileTreeComponent.intoPartialCollapsableProfileGroup(g, profileGroupCollapsed[g.id] ?? false))
++            await this.onFilterChange()
++        } catch (error) {
++            if (!this.profileTreeDestroyed && generation === this.treeGeneration) {
++                console.error('Error occurred while loading profiles:', error)
++            }
++        }
+     }
+ 
+     private async editProfile (profile: PartialProfile<Profile>): Promise<void> {
+@@ -213,6 +270,8 @@ export class ProfileTreeComponent extends BaseComponent {
+     }
+ 
+     async onFilterChange (): Promise<void> {
++        if (this.profileTreeDestroyed) { return }
++        const generation = ++this.filterGeneration
+         try {
+             const q = this.filter.trim().toLowerCase()
+ 
+@@ -226,6 +285,7 @@ export class ProfileTreeComponent extends BaseComponent {
+                 clone: true,
+             })
+ 
++            if (this.profileTreeDestroyed || generation !== this.filterGeneration) { return }
+             const matches = new FuzzySearch(
+                 profiles.filter(p => !p.isTemplate && p.id && !this.config.store.profileBlacklist.includes(p.id)),
+                 ['name', 'description'],
+@@ -242,7 +302,9 @@ export class ProfileTreeComponent extends BaseComponent {
+                 },
+             ]
+         } catch (error) {
+-            console.error('Error occurred during search:', error)
++            if (!this.profileTreeDestroyed && generation === this.filterGeneration) {
++                console.error('Error occurred during search:', error)
++            }
+         }
+     }
+ 
+@@ -258,7 +320,10 @@ export class ProfileTreeComponent extends BaseComponent {
+     onMouseMove (event: MouseEvent): void {
+         if (!this.panelIsResizing) { return }
+         const delta = event.clientX - this.panelStartX
+-        const width = Math.min(Math.max(this.panelMinWidth, this.panelStartWidth + delta), this.panelMaxWidth)
++        const preferred = this.panelStartWidth + delta
++        const width = this.isWindowsProfileTree
++            ? windowsProfileTreeWidth(preferred, window.innerWidth)
++            : Math.min(Math.max(this.panelMinWidth, preferred), this.panelMaxWidth)
+         this.panelWidth = width
+         window.localStorage.profileTreeWidth = width
+     }
+@@ -271,7 +336,10 @@ export class ProfileTreeComponent extends BaseComponent {
+ 
+     @HostBinding('style.width.px')
+     get panelWidth (): number {
+-        return this.panelInternalWidth
++        // A temporary small viewport must not overwrite the persisted width.
++        return this.isWindowsProfileTree
++            ? windowsProfileTreeWidth(this.panelInternalWidth, window.innerWidth)
++            : this.panelInternalWidth
+     }
+ 
+     set panelWidth (value: number) {
+diff --git a/tabby-core/src/components/profileTreeLayout.ts b/tabby-core/src/components/profileTreeLayout.ts
+new file mode 100644
+index 0000000..6bb2334
+--- /dev/null
++++ b/tabby-core/src/components/profileTreeLayout.ts
+@@ -0,0 +1,13 @@
++// Leave room for tabs, toolbar actions and the native caption buttons.
++export const windowsProfileTreeContentWidth = 640
++export const profileTreeMinWidth = 200
++export const profileTreeMaxWidth = 600
++
++export function canShowWindowsProfileTree (viewportWidth: number, fullscreen: boolean): boolean {
++    return !fullscreen && viewportWidth >= windowsProfileTreeContentWidth + profileTreeMinWidth
++}
++
++export function windowsProfileTreeWidth (preferred: number, viewportWidth: number): number {
++    const max = Math.max(profileTreeMinWidth, Math.min(profileTreeMaxWidth, viewportWidth - windowsProfileTreeContentWidth))
++    return Math.min(Math.max(Number.isFinite(preferred) ? preferred : 300, profileTreeMinWidth), max)
++}
+diff --git a/tabby-core/src/configDefaults.web.yaml b/tabby-core/src/configDefaults.web.yaml
+index e3efd96..fc93ce7 100644
+--- a/tabby-core/src/configDefaults.web.yaml
++++ b/tabby-core/src/configDefaults.web.yaml
+@@ -1,4 +1,5 @@
+ pluginBlacklist: ['local']
++showProfileTree: false
+ terminal:
+   recoverTabs: false
+ enableAnalytics: false
+diff --git a/tabby-core/src/configDefaults.windows.yaml b/tabby-core/src/configDefaults.windows.yaml
+index f34ccd8..aaab56e 100644
+--- a/tabby-core/src/configDefaults.windows.yaml
++++ b/tabby-core/src/configDefaults.windows.yaml
+@@ -1,3 +1,4 @@
++showProfileTree: true
+ hotkeys:
+   toggle-fullscreen:
+     - 'F11'
+diff --git a/tabby-terminal/src/config.ts b/tabby-terminal/src/config.ts
+index d74f016..da46f34 100644
+--- a/tabby-terminal/src/config.ts
++++ b/tabby-terminal/src/config.ts
+@@ -127,6 +127,8 @@ export class TerminalConfigProvider extends ConfigProvider {
+         [Platform.Windows]: {
+             terminal: {
+                 font: 'Consolas',
++                fontSize: 18,
++                showTabProfileIcon: true,
+                 rightClick: 'clipboard',
+                 pasteOnMiddleClick: false,
+                 copyOnSelect: true,
+@@ -178,6 +180,13 @@ export class TerminalConfigProvider extends ConfigProvider {
+                 'scroll-to-bottom': ['Ctrl-PageDown'],
+             },
+         },
++        [Platform.Web]: {
++            terminal: {
++                // Web can inherit Windows platform defaults from its user agent.
++                fontSize: 14,
++                showTabProfileIcon: false,
++            },
++        },
+         [Platform.Linux]: {
+             terminal: {
+                 font: 'Liberation Mono',

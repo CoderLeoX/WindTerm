@@ -1,0 +1,90 @@
+diff --git a/tabby-core/test/profileTreeWorkbench.test.mjs b/tabby-core/test/profileTreeWorkbench.test.mjs
+new file mode 100644
+index 0000000..9bf17b8
+--- /dev/null
++++ b/tabby-core/test/profileTreeWorkbench.test.mjs
+@@ -0,0 +1,84 @@
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { test } from 'node:test'
++import {
++    canShowWindowsProfileTree,
++    profileTreeMaxWidth,
++    profileTreeMinWidth,
++    windowsProfileTreeContentWidth,
++    windowsProfileTreeWidth,
++} from '../src/components/profileTreeLayout.ts'
++
++const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
++
++test('desktop sidebar needs sufficient CSS viewport width and is hidden in fullscreen', () => {
++    const minimum = windowsProfileTreeContentWidth + profileTreeMinWidth
++    for (const width of [400, 800, minimum - 1]) {
++        assert.equal(canShowWindowsProfileTree(width, false), false, 'viewport ' + width)
++    }
++    assert.equal(canShowWindowsProfileTree(minimum, false), true)
++    assert.equal(canShowWindowsProfileTree(1280, false), true)
++    assert.equal(canShowWindowsProfileTree(1920, true), false)
++})
++
++test('sidebar width always leaves room for main area and is restored on wider viewport', () => {
++    const preferred = profileTreeMaxWidth
++    assert.equal(windowsProfileTreeWidth(preferred, 840), profileTreeMinWidth)
++    assert.equal(windowsProfileTreeWidth(preferred, 1280), preferred)
++    // Viewport is in CSS pixels: a 1280-wide physical screen at 125% uses 1024px here.
++    for (const viewport of [840, 900, 1280 / 1.25, 1280, 1536]) {
++        assert.ok(canShowWindowsProfileTree(viewport, false))
++        for (const stored of [NaN, 100, 300, 600, 1000]) {
++            const actual = windowsProfileTreeWidth(stored, viewport)
++            assert.ok(actual >= profileTreeMinWidth)
++            assert.ok(actual <= profileTreeMaxWidth)
++            assert.ok(viewport - actual >= windowsProfileTreeContentWidth)
++        }
++    }
++    assert.equal(windowsProfileTreeWidth(NaN, 1280), 300)
++})
++
++test('source config defaults enable profiles only on desktop Windows, not Windows-UA Web', () => {
++    const sidebarConfig = platform => read('../src/configDefaults' + platform + '.yaml')
++    assert.match(sidebarConfig('.windows'), /^showProfileTree: true$/m)
++    assert.match(sidebarConfig('.web'), /^showProfileTree: false$/m)
++    assert.match(sidebarConfig(''), /^showProfileTree: false$/m)
++    for (const platform of ['.linux', '.macos']) {
++        assert.doesNotMatch(sidebarConfig(platform), /^showProfileTree:/m)
++    }
++
++    // Static config shape checks are intentionally dependency-free so they can
++    // also run before the complete Angular/Electron dependency tree is installed.
++    const source = read('../../tabby-terminal/src/config.ts')
++    const platformConfig = platform => {
++        const marker = '[Platform.' + platform + ']:'
++        const start = source.indexOf(marker)
++        assert.ok(start >= 0, 'missing ' + marker)
++        const next = source.indexOf('[Platform.', start + marker.length)
++        return source.slice(start, next < 0 ? undefined : next)
++    }
++    assert.match(platformConfig('Windows'), /fontSize:\s*18\b/)
++    assert.match(platformConfig('Windows'), /showTabProfileIcon:\s*true\b/)
++    // Web is merged after the config platform selected from user agent.
++    assert.match(platformConfig('Web'), /fontSize:\s*14\b/)
++    assert.match(platformConfig('Web'), /showTabProfileIcon:\s*false\b/)
++    for (const platform of ['Linux', 'macOS']) {
++        assert.doesNotMatch(platformConfig(platform), /fontSize:|showTabProfileIcon:/)
++    }
++})
++
++test('Windows-specific controls are gated at their actual template entry points', () => {
++    const template = read('../src/components/appRoot.component.pug')
++    const root = read('../src/components/appRoot.component.ts')
++    const profile = read('../src/components/profileTree.component.pug')
++    const controller = read('../src/components/profileTree.component.ts')
++    assert.match(template, /\*ngIf='ready && showProfileSidebar'/)
++    assert.match(template, /\*ngIf='showWindowsProfileControls'/)
++    assert.match(root, /this.hostApp.platform === Platform.Windows\s*&& canShowWindowsProfileTree\(/)
++    assert.match(root, /this.hostApp.platform !== Platform.Windows \|\| this.showWindowsProfileControls/)
++    assert.match(profile, /\*ngIf='isWindowsProfileTree'/)
++    assert.match(profile, /\*ngIf='canQuickConnect'/)
++    assert.match(profile, /\*ngIf='canManageProfiles'/)
++    assert.match(controller, /return this.hostApp.platform === Platform.Windows/)
++    assert.match(controller, /!this.config.store.commandBlacklist.includes\('core:profile-selector'\)/)
++})

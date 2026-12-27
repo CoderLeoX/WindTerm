@@ -1,0 +1,741 @@
+diff --git a/tabby-serial/src/api.ts b/tabby-serial/src/api.ts
+index ba81aad..8690e5a 100644
+--- a/tabby-serial/src/api.ts
++++ b/tabby-serial/src/api.ts
+@@ -5,6 +5,7 @@ import { Subject, Observable } from 'rxjs'
+ import { Injector, NgZone } from '@angular/core'
+ import { BaseSession, ConnectableTerminalProfile, InputProcessingOptions, InputProcessor, LoginScriptsOptions, SessionMiddleware, StreamProcessingOptions, TerminalStreamProcessor, UTF8SplitterMiddleware } from 'tabby-terminal'
+ import { SerialService } from './services/serial.service'
++import { pendingWindowsClose } from './services/windowsBinding'
+ import { dispatchSerialReceiveChunk, SerialPayloadQueueGate, SerialQueueResult } from './serialPayload'
+ 
+ export interface SerialProfile extends ConnectableTerminalProfile {
+@@ -43,7 +44,12 @@ class SlowFeedMiddleware extends SessionMiddleware {
+ }
+ 
+ export class SerialSession extends BaseSession {
+-    serial: SerialPortStream|null
++    serial: SerialPortStream|null = null
++    open = false
++    private opening?: Promise<void>
++    private destruction?: Promise<void>
++    private baudOperation?: Promise<void>
++    private closingRequested = false
+ 
+     get serviceMessage$ (): Observable<string> { return this.serviceMessage }
+     get receiveBytes$ (): Observable<Buffer> { return this.receiveBytes }
+@@ -76,9 +82,23 @@ export class SerialSession extends BaseSession {
+         this.setLoginScriptsOptions(profile.options)
+     }
+ 
+-    async start (): Promise<void> {
++    start (): Promise<void> {
++        if (this.closingRequested) {
++            return Promise.reject(new Error('Serial connection cancelled'))
++        }
++        return this.opening ??= this.openSerial()
++    }
++
++    private async openSerial (): Promise<void> {
+         if (!this.profile.options.port) {
+-            this.profile.options.port = (await this.serialService.listPorts())[0].name
++            const ports = await this.serialService.listPorts()
++            if (this.closingRequested) {
++                return
++            }
++            if (!ports.length) {
++                throw new Error('No serial ports available')
++            }
++            this.profile.options.port = ports[0].name
+         }
+ 
+         const serial = this.serial = new SerialPortStream({
+@@ -94,43 +114,37 @@ export class SerialSession extends BaseSession {
+             xoff: this.profile.options.xoff,
+             xany: this.profile.options.xany,
+         })
+-        let connected = false
+-        await new Promise(async (resolve, reject) => {
+-            serial.on('open', () => {
+-                connected = true
+-                this.zone.run(resolve)
+-            })
+-            serial.on('error', error => {
+-                this.zone.run(() => {
+-                    if (connected) {
+-                        this.notifications.error(error.message)
+-                    } else {
+-                        reject(error)
+-                    }
+-                    this.destroy()
+-                })
+-            })
+-            serial.on('close', () => {
+-                this.payloadQueueGate.onClose()
++        serial.on('error', error => this.zone.run(() => {
++            if (!this.closingRequested) {
++                this.notifications.error(error.message)
++                void this.destroy().catch(() => undefined)
++            }
++        }))
++        serial.on('drain', () => this.payloadQueueGate.onDrain())
++        serial.on('close', () => {
++            this.payloadQueueGate.onClose()
++            if (!this.closingRequested) {
+                 this.emitServiceMessage('Port closed')
+-                this.destroy()
+-            })
+-            serial.on('drain', () => this.payloadQueueGate.onDrain())
+-
+-            try {
+-                serial.open()
+-            } catch (e) {
+-                this.notifications.error(e.message)
+-                reject(e)
++                void this.destroy().catch(() => undefined)
+             }
+         })
+-
++        await new Promise<void>((resolve, reject) => {
++            serial.open(error => this.zone.run(() => error ? reject(error) : resolve()))
++        })
++        if (this.closingRequested) {
++            // destroy() waits for this promise before closing the late native handle.
++            return
++        }
+         this.open = true
+-        setTimeout(() => this.streamProcessor.start())
++        setTimeout(() => {
++            if (this.open && !this.closingRequested) {
++                this.streamProcessor.start()
++            }
++        })
+ 
+         serial.on('readable', () => {
+             const data = serial.read() as Buffer|null
+-            if (!data) {
++            if (this.closingRequested || !data) {
+                 return
+             }
+             // The optional hex panel observes a copy. Preserve the original RX path exactly.
+@@ -145,7 +159,7 @@ export class SerialSession extends BaseSession {
+         serial.on('end', () => {
+             this.logger.info('Shell session ended')
+             if (this.open) {
+-                this.destroy()
++                void this.destroy().catch(() => undefined)
+             }
+         })
+ 
+@@ -153,24 +167,88 @@ export class SerialSession extends BaseSession {
+     }
+ 
+     write (data: Buffer): void {
+-        this.serial?.write(data)
++        if (this.open && !this.closingRequested && this.serial?.isOpen) {
++            this.serial.write(data)
++        }
+     }
+ 
+     /** Queue bytes in the active serial stream. A successful return means accepted by the local stream only. */
+     queuePayload (payload: Buffer): SerialQueueResult {
+         const serial = this.serial
+-        return this.payloadQueueGate.queue(this.open && !!serial, payload, data => serial!.write(data))
++        return this.payloadQueueGate.queue(this.open && !this.closingRequested && !!serial?.isOpen, payload, data => serial!.write(data))
+     }
+ 
+     setReceiveHexDump (enabled: boolean): void {
+         this.rxHexDumpEnabled = enabled
+     }
+ 
+-    async destroy (): Promise<void> {
++    get baudRateChanging (): boolean { return !!this.baudOperation }
++
++    /** Track native baud changes so close/reopen cannot overtake SetCommState. */
++    updateBaudRate (rate: number): Promise<void> {
++        const serial = this.serial
++        if (!this.open || this.closingRequested || !serial?.isOpen || this.baudOperation) {
++            return Promise.reject(new Error('Serial port is closed or changing baud rate.'))
++        }
++        const operation = new Promise<void>((resolve, reject) => {
++            serial.update({ baudRate: rate }, error => error ? reject(error) : resolve())
++        })
++        this.baudOperation = operation
++        const clear = () => {
++            if (this.baudOperation === operation) {
++                this.baudOperation = undefined
++            }
++        }
++        void operation.then(clear, clear)
++        return operation
++    }
++
++    destroy (): Promise<void> {
++        this.closingRequested = true
+         this.payloadQueueGate.onClose()
++        return this.destruction ??= this.finishDestroy()
++    }
++
++    private async finishDestroy (): Promise<void> {
++        // Neither an opening handle nor one already closing is safe to abandon.
++        await this.opening?.catch(() => undefined)
++        await this.baudOperation?.catch(() => undefined)
++        let closeError: Error | undefined
++        try {
++            const serial = this.serial
++            if (serial) {
++                const pending = pendingWindowsClose(serial.port)
++                if (pending) {
++                    await pending
++                } else if (serial.closing) {
++                    await new Promise<void>((resolve, reject) => {
++                        const onClose = () => {
++                            serial.off('error', onError)
++                            resolve()
++                        }
++                        const onError = (error: Error) => {
++                            serial.off('close', onClose)
++                            reject(error)
++                        }
++                        serial.once('close', onClose)
++                        serial.once('error', onError)
++                    })
++                } else if (serial.isOpen) {
++                    await new Promise<void>((resolve, reject) => {
++                        serial.close(error => error ? reject(error) : resolve())
++                    })
++                }
++            }
++        } catch (error) {
++            closeError = error
++            this.notifications.error(`Serial close failed: ${error.message}`)
++        }
+         this.serviceMessage.complete()
+         this.receiveBytes.complete()
+         await super.destroy()
++        if (closeError) {
++            throw closeError
++        }
+     }
+ 
+     // eslint-disable-next-line @typescript-eslint/no-empty-function, @typescript-eslint/explicit-module-boundary-types, @typescript-eslint/no-empty-function
+@@ -179,7 +257,7 @@ export class SerialSession extends BaseSession {
+     }
+ 
+     kill (_?: string): void {
+-        this.serial?.close()
++        void this.destroy().catch(() => undefined)
+     }
+ 
+     emitServiceMessage (msg: string): void {
+@@ -192,7 +270,10 @@ export class SerialSession extends BaseSession {
+     }
+ 
+     async gracefullyKillProcess (): Promise<void> {
+-        this.kill('TERM')
++        // BaseSession calls this after publishing closed; our native close is already settled.
++        if (!this.closingRequested) {
++            await this.destroy()
++        }
+     }
+ 
+     supportsWorkingDirectory (): boolean {
+diff --git a/tabby-serial/src/components/serialTab.component.ts b/tabby-serial/src/components/serialTab.component.ts
+index ae3453a..60139ab 100644
+--- a/tabby-serial/src/components/serialTab.component.ts
++++ b/tabby-serial/src/components/serialTab.component.ts
+@@ -2,9 +2,11 @@
+ import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
+ import colors from 'ansi-colors'
+ import { Component, Injector } from '@angular/core'
+-import { Platform, SelectorService } from 'tabby-core'
++import { Platform, ProfilesService, SelectorService } from 'tabby-core'
+ import { BaseTerminalTabComponent, ConnectableTerminalTabComponent } from 'tabby-terminal'
+-import { autoDetect } from '@serialport/bindings-cpp'
++import { SerialService } from '../services/serial.service'
++import { recoverCH340 as recoverCH340Port } from '../services/ch340Recovery'
++import { waitForSerialOperation } from '../services/serialDeadline'
+ import { SerialSession, BAUD_RATES, SerialProfile } from '../api'
+ import { encodeTextPayload, parseHexPayload, SerialLineEnding, SerialRxHexCapture } from '../serialPayload'
+ 
+@@ -20,6 +22,12 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     Platform = Platform
+     retryBaud: number|null = null
+     private recovering = false
++    private recoveryOperation?: Promise<boolean>
++    private sessionGeneration = 0
++    private pendingClose?: Promise<void>
++    private tabClosing = false
++    private operationTimeoutMs = 10000
++    private changingBaud = false
+     payloadPanelOpen = false
+     payloadMode: 'text'|'hex' = 'text'
+     textPayload = ''
+@@ -61,64 +69,182 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+         })
+     }
+ 
++    private awaitOperation<T> (operation: Promise<T>, name: string): Promise<T> {
++        return waitForSerialOperation(operation, this.operationTimeoutMs,
++            `${name} did not complete. The port remains reserved until native I/O finishes; do not force another connection.`)
++    }
++
++    private closeCurrentSession (): Promise<void> {
++        const session = this.session
++        if (session) {
++            // Detach old callbacks before close: they must not clear a new session.
++            this.setSession(null)
++            const closing = session.destroy()
++            this.pendingClose = closing
++            const clear = () => {
++                if (this.pendingClose === closing) {
++                    this.pendingClose = undefined
++                }
++            }
++            void closing.then(clear, clear)
++        }
++        return this.pendingClose ?? Promise.resolve()
++    }
++
+     async initializeSession () {
++        const generation = ++this.sessionGeneration
+         this.retryBaud = null
+-        super.initializeSession()
+-
++        if (this.tabClosing) {
++            return
++        }
++        try {
++            await this.awaitOperation(this.closeCurrentSession(), 'Serial close')
++            if (this.recoveryOperation) {
++                await this.awaitOperation(this.recoveryOperation, 'CH340 recovery')
++            }
++        } catch (error) {
++            if (generation === this.sessionGeneration && !this.tabClosing) {
++                this.stopSpinner()
++                this.write(colors.red(error.message) + '\r\n')
++                this.offerReconnection()
++            }
++            return
++        }
++        if (generation !== this.sessionGeneration || this.tabClosing) {
++            return
++        }
++        await super.initializeSession()
++        if (generation !== this.sessionGeneration || this.tabClosing) {
++            return
++        }
+         this.payloadStatus = null
+         this.payloadError = null
+-        // A replacement/reconnect starts a fresh optional RX capture window.
+         this.rxHexCapture.reset()
+         const session = new SerialSession(this.injector, this.profile)
+         this.setSession(session)
+         session.setReceiveHexDump(this.receiveHexDump)
+-
+         this.startSpinner(this.translate.instant(_('Connecting')))
+-
+         try {
+-            await this.session!.start()
++            await this.awaitOperation(session.start(), 'Serial open')
++            if (generation !== this.sessionGeneration || this.session !== session || !session.open) {
++                return
++            }
+             this.stopSpinner()
+             session.emitServiceMessage(this.translate.instant(_('Port opened')))
+-        } catch (e) {
++            session.resize(this.size.columns, this.size.rows)
++        } catch (error) {
++            if (generation !== this.sessionGeneration || this.session !== session) {
++                return
++            }
+             this.stopSpinner()
+-            if (typeof process !== 'undefined' && process.platform === 'win32' && /SetCommState.*code 31\b/.test(e.message)) {
++            if (typeof process !== 'undefined' && process.platform === 'win32' && /SetCommState.*code 31\b/.test(error.message)) {
+                 const rate = Number(this.profile.options.baudrate)
+                 this.retryBaud = rate === 9600 ? 115200 : 9600
+             }
+-            this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
++            this.write(colors.black.bgRed(' X ') + ' ' + colors.red(error.message) + '\r\n')
++            // Even if native open never returns, cancel it and retain the cleanup promise.
++            // The UI can offer reconnect, but a new connection cannot pass this lease.
++            void this.closeCurrentSession().catch(() => undefined)
++            if (generation === this.sessionGeneration && !this.tabClosing) {
++                this.offerReconnection()
++            }
++        }
++    }
++
++    async reconnect (): Promise<void> {
++        if (this.tabClosing) {
++            return
++        }
++        this.frontend?.resetTerminalModes()
++        this.profile = this.injector.get(ProfilesService).refreshConfigProxyForProfile(this.profile)
++        const opening = this.initializeSession()
++        const generation = this.sessionGeneration
++        await opening
++        if (generation !== this.sessionGeneration || this.tabClosing) {
++            return
++        }
++        if (this.profile.clearServiceMessagesOnConnect && this.session?.open) {
++            this.frontend?.clear()
++        }
++        this.session?.releaseInitialDataBuffer()
++    }
++
++    async disconnect (): Promise<void> {
++        const generation = ++this.sessionGeneration
++        this.retryBaud = null
++        this.isDisconnectedByHand = true
++        this.stopSpinner()
++        try {
++            await this.awaitOperation(this.closeCurrentSession(), 'Serial close')
++            if (this.recoveryOperation) {
++                await this.awaitOperation(this.recoveryOperation, 'CH340 recovery')
++            }
++        } catch (error) {
++            if (generation === this.sessionGeneration && this.frontend && !this.tabClosing) {
++                this.write(colors.red(error.message) + '\r\n')
++            }
++        }
++        if (generation === this.sessionGeneration && !this.tabClosing && this.frontend) {
++            this.frontend.resetTerminalModes()
++            this.offerReconnection()
++        }
++    }
++
++    async destroy (): Promise<void> {
++        if (this.tabClosing) {
+             return
+         }
+-        this.session!.resize(this.size.columns, this.size.rows)
++        this.tabClosing = true
++        ++this.sessionGeneration
++        this.isDisconnectedByHand = true
++        // UI teardown must not hang on a stuck driver. The asynchronously retained
++        // close still owns the port until the real native callback settles.
++        const closing = this.closeCurrentSession()
++        void this.awaitOperation(closing, 'Serial close').catch(error => this.notifications.error(error.message))
++        await super.destroy()
+     }
+ 
+     // Explicit recovery only. Do not transmit or run login scripts at the temporary rate.
+     async recoverCH340 (): Promise<void> {
+         const baudRate = this.retryBaud
+-        if (!baudRate || this.recovering || this.session?.open) {
++        if (this.hostApp.platform !== Platform.Windows || !baudRate || this.recovering || this.recoveryOperation || this.session?.open || this.tabClosing) {
+             return
+         }
+         this.recovering = true
+         this.retryBaud = null
++        const generation = ++this.sessionGeneration
+         const path = this.profile.options.port
++        const targetRate = Number(this.profile.options.baudrate)
++        const isCurrent = () => generation === this.sessionGeneration && this.profile.options.port === path &&
++            Number(this.profile.options.baudrate) === targetRate && !!this.frontend && !this.tabClosing
++        let recovered = false
+         try {
+-            const binding = autoDetect()
+-            const device = (await binding.list()).find(p => p.path === path)
+-            if (device?.vendorId?.toLowerCase() !== '1a86' || device.productId !== '7523') {
+-                throw new Error('CH340 recovery requires USB 1A86:7523.')
+-            }
+-            if (!this.frontend || this.profile.options.port !== path || this.session?.open) {
++            await this.awaitOperation(this.closeCurrentSession(), 'Serial close')
++            if (!isCurrent()) {
+                 return
+             }
+-            const handle = await binding.open({ path, baudRate })
+-            await handle.close()
+-            if (this.frontend && this.profile.options.port === path && !this.session?.open) {
+-                await this.reconnect()
++            const binding = this.injector.get(SerialService).detectBinding()
++            const operation = recoverCH340Port(binding, { path, baudRate: targetRate }, isCurrent)
++            this.recoveryOperation = operation
++            const clear = () => {
++                if (this.recoveryOperation === operation) {
++                    this.recoveryOperation = undefined
++                }
++            }
++            void operation.then(clear, clear)
++            recovered = await this.awaitOperation(operation, 'CH340 recovery')
++        } catch (error) {
++            if (isCurrent()) {
++                ++this.sessionGeneration // Cancel late recovery without releasing its native handle.
++                this.write(colors.red(error.message) + '\r\n')
++                this.retryBaud = baudRate
+             }
+-        } catch (e) {
+-            this.write(colors.red(e.message) + '\r\n')
+         } finally {
+             this.recovering = false
+         }
++        if (recovered && isCurrent()) {
++            await this.reconnect()
++        }
+     }
+ 
+     protected attachSessionHandlers () {
+@@ -141,14 +267,42 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     }
+ 
+     async changeBaudRate () {
+-        const rate = await this.selector.show(
+-            this.translate.instant(_('Baud rate')),
+-            BAUD_RATES.map(x => ({
+-                name: x.toString(), result: x, weight: x,
+-            })),
+-        )
+-        this.session?.serial?.update({ baudRate: rate })
+-        this.profile.options.baudrate = rate
++        if (this.changingBaud) {
++            return
++        }
++        this.changingBaud = true
++        const generation = this.sessionGeneration
++        const session = this.session
++        try {
++            const rate = await this.selector.show(
++                this.translate.instant(_('Baud rate')),
++                BAUD_RATES.map(x => ({
++                    name: x.toString(), result: x, weight: x,
++                })),
++            )
++            if (!this.tabClosing && generation === this.sessionGeneration && this.session === session && session?.open && session.serial?.isOpen) {
++                const update = session.updateBaudRate(rate)
++                try {
++                    await this.awaitOperation(update, 'Serial baud rate change')
++                    if (generation === this.sessionGeneration && this.session === session && !this.tabClosing && session.open) {
++                        this.profile.options.baudrate = rate
++                    }
++                } catch (error) {
++                    if (generation === this.sessionGeneration && this.session === session && !this.tabClosing) {
++                        this.write(colors.red(error.message) + '\r\n')
++                        // If this was a deadline, the late SetCommState might still change
++                        // the live rate. Disconnect safely, retaining the native operation.
++                        if (error.message.startsWith('Serial baud rate change did not complete')) {
++                            ++this.sessionGeneration
++                            void this.closeCurrentSession().catch(() => undefined)
++                            this.offerReconnection()
++                        }
++                    }
++                }
++            }
++        } finally {
++            this.changingBaud = false
++        }
+     }
+ 
+     sendSerialPayload (): void {
+diff --git a/tabby-serial/src/services/ch340Recovery.ts b/tabby-serial/src/services/ch340Recovery.ts
+new file mode 100644
+index 0000000..d47596a
+--- /dev/null
++++ b/tabby-serial/src/services/ch340Recovery.ts
+@@ -0,0 +1,33 @@
++import { normalizeWindowsPort } from './windowsBinding'
++
++/** Hardware recovery is an explicit compatibility workaround, not a driver fix.
++ * Caller supplies the Windows SerialService binding (which enforces port leases).
++ * No login scripts, data writes or persistent changes to the profile are performed. */
++export async function recoverCH340 (
++    binding: {
++        list (): Promise<{ path: string, vendorId?: string, productId?: string }[]>
++        open (options: any): Promise<{ close (): Promise<void> }>
++    },
++    options: { path: string, baudRate: number },
++    isCurrent: () => boolean,
++): Promise<boolean> {
++    if (!isCurrent()) {
++        return false
++    }
++    const devices = await binding.list()
++    if (!isCurrent()) {
++        return false
++    }
++    const device = devices.find(x => normalizeWindowsPort(x.path) === normalizeWindowsPort(options.path))
++    if (!device || device.vendorId?.toLowerCase() !== '1a86' || device.productId?.toLowerCase() !== '7523') {
++        throw new Error('The selected port is not a verified CH340 (1a86:7523).')
++    }
++    const port = await binding.open({
++        ...options,
++        baudRate: options.baudRate === 9600 ? 115200 : 9600,
++    })
++    // Always close even when cancellation occurs while native open is pending.
++    // A failed native close must propagate; the binding guard quarantines the port.
++    await port.close()
++    return isCurrent()
++}
+diff --git a/tabby-serial/src/services/serial.service.ts b/tabby-serial/src/services/serial.service.ts
+index 38ffaa4..cb061d6 100644
+--- a/tabby-serial/src/services/serial.service.ts
++++ b/tabby-serial/src/services/serial.service.ts
+@@ -4,6 +4,7 @@ import AbstractBinding from '@serialport/binding-abstract'
+ import { autoDetect } from '@serialport/bindings-cpp'
+ import { HostAppService, Platform } from 'tabby-core'
+ import { SerialPortInfo } from '../api'
++import { guardWindowsBinding } from './windowsBinding'
+ 
+ @Injectable({ providedIn: 'root' })
+ export class SerialService {
+@@ -12,7 +13,11 @@ export class SerialService {
+     ) { }
+ 
+     detectBinding (): typeof AbstractBinding {
+-        return this.hostApp.platform === Platform.Web ? WSABinding : autoDetect()
++        if (this.hostApp.platform === Platform.Web) {
++            return WSABinding
++        }
++        const binding = autoDetect()
++        return this.hostApp.platform === Platform.Windows ? guardWindowsBinding(binding) : binding
+     }
+ 
+     async listPorts (): Promise<SerialPortInfo[]> {
+diff --git a/tabby-serial/src/services/serialDeadline.ts b/tabby-serial/src/services/serialDeadline.ts
+new file mode 100644
+index 0000000..fc71b59
+--- /dev/null
++++ b/tabby-serial/src/services/serialDeadline.ts
+@@ -0,0 +1,15 @@
++/** A UI deadline is not native cancellation. The owning operation stays tracked and
++ * its late completion still closes the handle; callers must not release leases. */
++export async function waitForSerialOperation<T> (operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
++    let timer: ReturnType<typeof setTimeout> | undefined
++    try {
++        return await Promise.race([
++            operation,
++            new Promise<never>((_, reject) => {
++                timer = setTimeout(() => reject(new Error(message)), timeoutMs)
++            }),
++        ])
++    } finally {
++        clearTimeout(timer)
++    }
++}
+diff --git a/tabby-serial/src/services/windowsBinding.ts b/tabby-serial/src/services/windowsBinding.ts
+new file mode 100644
+index 0000000..2fc0453
+--- /dev/null
++++ b/tabby-serial/src/services/windowsBinding.ts
+@@ -0,0 +1,68 @@
++/** A renderer-local lease around the native Windows binding. The native lock remains
++ * the authority across processes. In serialport 11, isOpen becomes false before
++ * native close completes, so never release a lease based on that flag. */
++const ports = new Map<string, 'open' | 'closing' | 'uncertain'>()
++const closing = new WeakMap<object, Promise<void>>()
++
++export function normalizeWindowsPort (path: string): string {
++    return path.replace(/^\\\\\.\\/, '').toUpperCase()
++}
++
++export function pendingWindowsClose (port: object | undefined): Promise<void> | undefined {
++    return port && closing.get(port)
++}
++
++export function guardWindowsBinding<T extends { open (options: any): Promise<any> }> (binding: T): T {
++    return new Proxy(binding, {
++        get (target, property) {
++            if (property !== 'open') {
++                const value = Reflect.get(target, property, target)
++                return typeof value === 'function' ? value.bind(target) : value
++            }
++            return async options => {
++                const key = normalizeWindowsPort(options.path)
++                const state = ports.get(key)
++                if (state === 'uncertain') {
++                    throw new Error(`${key}: Native serial close failed. Restart the application before reconnecting.`)
++                }
++                if (state) {
++                    throw new Error(`${key}: Serial port is already open or closing.`)
++                }
++                ports.set(key, 'open')
++                let port
++                try {
++                    port = await target.open(options)
++                } catch (error) {
++                    ports.delete(key)
++                    throw error
++                }
++                const proxy = new Proxy(port, {
++                    get (nativePort, member) {
++                        if (member !== 'close') {
++                            const value = Reflect.get(nativePort, member, nativePort)
++                            return typeof value === 'function' ? value.bind(nativePort) : value
++                        }
++                        return () => {
++                            const previous = closing.get(proxy)
++                            if (previous) {
++                                return previous
++                            }
++                            ports.set(key, 'closing')
++                            // Retain a rejected close promise: bindings-cpp clears fd before
++                            // asyncClose, so repeating close on this instance is not safe.
++                            const promise = Promise.resolve().then(() => nativePort.close()).then(() => {
++                                ports.delete(key)
++                            }, error => {
++                                ports.set(key, 'uncertain')
++                                throw error
++                            })
++                            closing.set(proxy, promise)
++                            return promise
++                        }
++                    },
++                })
++                return proxy
++            }
++        },
++    })
++}
+diff --git a/tabby-serial/tests/serialLifecycle.test.cjs b/tabby-serial/tests/serialLifecycle.test.cjs
+new file mode 100644
+index 0000000..aeb9573
+--- /dev/null
++++ b/tabby-serial/tests/serialLifecycle.test.cjs
+@@ -0,0 +1,46 @@
++// Test actual production TS with upstream locked SerialPortStream + MockBinding;
++// Angular and BaseSession are lightweight test-only stubs. No hardware access.
++const {test}=require('node:test'), assert=require('node:assert/strict')
++const {readFileSync}=require('node:fs'), {resolve}=require('node:path'), {createRequire}=require('node:module')
++const ts=require('typescript'), {SerialPortStream}=require('@serialport/stream'), {MockBinding}=require('@serialport/binding-mock')
++const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}}
++const tick=()=>new Promise(r=>setImmediate(r)),sleep=ms=>new Promise(r=>setTimeout(r,ms))
++class Subject{constructor(){this.data=[];this.listeners=new Set;this.completed=false}next(v){if(!this.completed){this.data.push(v);for(const fn of [...this.listeners])fn(v)}}subscribe(fn){this.listeners.add(fn);return{unsubscribe:()=>this.listeners.delete(fn)}}complete(){this.completed=true;this.listeners.clear()}}
++class BaseSession{constructor(logger){this.logger=logger;this.middleware=[];this.loginCalls=0;this.loginScriptProcessor={executeUnconditionalScripts:()=>this.loginCalls++};this.received=[];this.closed=new Subject;this.destroyed=new Subject;this.destroyed$=this.destroyed}setLoginScriptsOptions(){}releaseInitialDataBuffer(){}emitOutput(data){this.received.push(data)}async destroy(){if(this.open){this.open=false;this.closed.next();this.destroyed.next();await this.gracefullyKillProcess()}this.middlewareClosed=true}}
++class Processor{start(){this.started=true}resize(){}}
++class Dummy{} class SerialService{} class NotificationsService{} class LogService{} class NgZone{} class ProfilesService{}
++const stubs={'strip-ansi':x=>x,'@angular/core':{Injector:Dummy,NgZone},rxjs:{Subject},'@serialport/stream':{SerialPortStream},'tabby-core':{NotificationsService,LogService},'tabby-terminal':{BaseSession,TerminalStreamProcessor:Processor,InputProcessor:Dummy,UTF8SplitterMiddleware:Dummy,SessionMiddleware:Dummy},'./services/serial.service':{SerialService}}
++function load(relative,custom={}){const file=resolve(__dirname,'../src',relative);const {outputText}=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}});const mod={exports:{}};const local=createRequire(file);new Function('require','module','exports',outputText)(n=>custom[n]??stubs[n]??local(n),mod,mod.exports);return mod.exports}
++const windows=load('services/windowsBinding.ts'), payload=load('serialPayload.ts'), recovery=load('services/ch340Recovery.ts',{'./windowsBinding':windows}),deadline=load('services/serialDeadline.ts')
++const {guardWindowsBinding,normalizeWindowsPort,pendingWindowsClose}=windows,{recoverCH340}=recovery
++const {SerialSession}=load('api.ts',{'./services/windowsBinding':windows,'./serialPayload':payload})
++function fake({close=()=>Promise.resolve(),open=()=>Promise.resolve(),vendor='1a86',product='7523',path='COM1',listGate}={}){const log=[];const binding=guardWindowsBinding({async list(){if(listGate)await listGate.promise;return [{path,vendorId:vendor,productId:product}]},async open(opts){log.push(['open',opts]);await open();return {isOpen:true,id:opts.path,async close(){log.push(['close']);this.isOpen=false;await close()},getId(){return this.id}}}});return {binding,log}}
++test('normalizes Windows port aliases',()=>{assert.equal(normalizeWindowsPort('com1'),'COM1');assert.equal(normalizeWindowsPort('\\\\.\\com1'),'COM1')})
++test('late native open blocks competing alias; rejected open releases',async()=>{const d=deferred(),a=fake({open:()=>d.promise}),b=fake();const p=a.binding.open({path:'COM2'});await assert.rejects(b.binding.open({path:'com2'}),/already open or closing/);d.reject(Error('SetCommState code 31'));await assert.rejects(p,/code 31/);const h=await b.binding.open({path:'COM2'});await h.close()})
++test('isOpen false while native close pending; duplicate close shares promise',async()=>{const d=deferred(),a=fake({close:()=>d.promise});const h=await a.binding.open({path:'COM3'});assert.equal(h.getId(),'COM3');const p=h.close();await Promise.resolve();assert.equal(h.isOpen,false);assert.equal(p,pendingWindowsClose(h));assert.equal(h.close(),p);await assert.rejects(a.binding.open({path:'\\\\.\\com3'}),/already open or closing/);assert.equal(a.log.length,2);d.resolve();await p;const next=await a.binding.open({path:'COM3'});await next.close()})
++test('native close failure sticky quarantine, other port unaffected',async()=>{const a=fake({close:()=>Promise.reject(Error('CloseHandle failed'))});const h=await a.binding.open({path:'COM4'});await assert.rejects(h.close(),/CloseHandle failed/);await assert.rejects(h.close(),/CloseHandle failed/);await assert.rejects(a.binding.open({path:'com4'}),/Restart the application/);assert.equal(a.log.length,2);const b=fake(),next=await b.binding.open({path:'COM5'});await next.close()})
++test('explicit CH340 recovery uses only temporary alternate rate, closes before normal rate',async()=>{const a=fake({path:'COM201'}),opts={path:'COM201',baudRate:115200};assert.equal(await recoverCH340(a.binding,opts,()=>true),true);assert.deepEqual(a.log,[['open',{...opts,baudRate:9600}],['close']]);assert.equal(opts.baudRate,115200);const h=await a.binding.open(opts);await h.close()})
++test('CH340 recovery strict vendor and product',async()=>{const a=fake({path:'COM202',vendor:'0403'});await assert.rejects(recoverCH340(a.binding,{path:'COM202',baudRate:115200},()=>true),/not a verified CH340/);assert.deepEqual(a.log,[])})
++test('cancel recovery during enumeration prevents temporary open',async()=>{const d=deferred(),a=fake({path:'COM203',listGate:d});let valid=true;const p=recoverCH340(a.binding,{path:'COM203',baudRate:115200},()=>valid);valid=false;d.resolve();assert.equal(await p,false);assert.deepEqual(a.log,[])})
++test('cancel recovery during native open still closes temporary handle',async()=>{const d=deferred(),a=fake({path:'COM204',open:()=>d.promise});let valid=true;const p=recoverCH340(a.binding,{path:'COM204',baudRate:115200},()=>valid);await tick();valid=false;d.resolve();assert.equal(await p,false);assert.deepEqual(a.log.map(x=>x[0]),['open','close'])})
++test('temporary close failure prevents normal reconnect',async()=>{const a=fake({path:'COM205',close:()=>Promise.reject(Error('close failed'))}),opts={path:'COM205',baudRate:115200};await assert.rejects(recoverCH340(a.binding,opts,()=>true),/close failed/);await assert.rejects(a.binding.open(opts),/Restart the application/)})
++function fixture(name,{openGate,closeGate,closeError,noPort,updateGate,updateError}={}){MockBinding.createPort(name,{echo:true,record:true,vendorId:'1a86',productId:'7523'});const events=[],messages=[];const raw={list:()=>MockBinding.list(),async open(options){events.push('native open start');if(openGate)await openGate.promise;const port=await MockBinding.open(options);events.push('native open done');const update=port.update.bind(port);port.update=async opts=>{if(updateGate)await updateGate.promise;if(updateError)throw updateError;return update(opts)};const original=port.close.bind(port);port.close=async()=>{events.push('native close start');if(closeGate)await closeGate.promise;if(closeError)throw closeError;await original();events.push('native close done')};return port}};const binding=guardWindowsBinding(raw),services=new Map([[LogService,{create:()=>({info(){}})}],[NgZone,{run:cb=>cb()}],[NotificationsService,{error:msg=>messages.push(msg)}],[SerialService,{detectBinding:()=>binding,listPorts:async()=>[]}]]);const profile={options:{port:noPort?'':name,baudrate:115200,databits:8,stopbits:1,parity:'none',rtscts:false,xon:false,xoff:false,xany:false,input:{}}};const injector={get:x=>services.get(x)};return {session:()=>new SerialSession(injector,{options:{...profile.options}}),events,messages,injector,profile}}
++test('cancel delayed native open closes actual handle, no login',async()=>{const d=deferred(),f=fixture('COM101',{openGate:d}),s=f.session(),opening=s.start(),destroy=s.destroy();assert.equal(destroy,s.destroy());assert.equal(s.open,false);d.resolve();await opening;await destroy;assert.equal(s.open,false);assert.equal(s.serial.isOpen,false);assert.equal(s.loginCalls,0);assert.equal(s.middlewareClosed,true);assert.deepEqual(f.events,['native open start','native open done','native close start','native close done'])})
++test('native closing callback delays destruction and successful next open',async()=>{const d=deferred(),f=fixture('COM102',{closeGate:d}),s=f.session();await s.start();const closing=s.destroy();await tick();assert.equal(s.serial.isOpen,false);assert.equal(s.middlewareClosed,undefined);const next=f.session();await assert.rejects(next.start(),/already open or closing/);await next.destroy();d.resolve();await closing;const fresh=f.session();await fresh.start();assert.deepEqual(f.events.slice(0,6),['native open start','native open done','native close start','native close done','native open start','native open done']);await fresh.destroy()})
++test('no port clearly reported without native I/O',async()=>{const f=fixture('COM103',{noPort:true}),s=f.session();await assert.rejects(s.start(),/No serial ports available/);await s.destroy();assert.deepEqual(f.events,[])})
++test('native close failure propagates and quarantines binding',async()=>{const f=fixture('COM104',{closeError:Error('CloseHandle failure')}),s=f.session();await s.start();await assert.rejects(s.destroy(),/CloseHandle failure/);assert.ok(s.middlewareClosed);assert.ok(f.messages[0].includes('Serial close failed'));const next=f.session();await assert.rejects(next.start(),/Restart the application/);await next.destroy();assert.deepEqual(f.events,['native open start','native open done','native close start'])})
++test('real stream binary echo, no writes after close',async()=>{const f=fixture('COM105'),s=f.session();await s.start();const bytes=Buffer.from([0,13,255]);s.write(bytes);for(let n=0;n<20&&!s.received.length;n++)await tick();assert.deepEqual(Buffer.concat(s.received),bytes);await s.destroy();s.write(Buffer.from('forbidden'));assert.deepEqual(s.serial.port.recording,bytes);assert.equal(s.serial.isOpen,false)})
++class ConnectableComponent{static styles=[];constructor(injector){this.injector=injector;this.hostApp={platform:'Windows'};this.frontend={resetTerminalModes(){},clear(){}};this.translate={instant:x=>x};this.size={columns:80,rows:24};this.writes=[];this.notifications={error:m=>this.writes.push(m)}}async initializeSession(){this.isDisconnectedByHand=false;this.reconnectOffered=false}setSession(s){this.sub?.unsubscribe();this.session=s;this.sub=s?.destroyed$.subscribe(()=>this.onSessionDestroyed())}onSessionDestroyed(){this.setSession(null)}startSpinner(){this.spinning=true}stopSpinner(){this.spinning=false}offerReconnection(){this.reconnectOffered=true}write(m){this.writes.push(m)}async destroy(){this.frontend=undefined;await this.session?.destroy()}}
++const identity=x=>x
++const {SerialTabComponent}=load('components/serialTab.component.ts',{'@biesbjerg/ngx-translate-extract-marker':{marker:identity},'ansi-colors':{black:{bgRed:identity,bgWhite:identity},red:identity},'@angular/core':{Injector:Dummy,Component:()=>identity},'tabby-core':{Platform:{Windows:'Windows'},ProfilesService,SelectorService:Dummy},'tabby-terminal':{ConnectableTerminalTabComponent:ConnectableComponent,BaseTerminalTabComponent:ConnectableComponent},'../api':{SerialSession,BAUD_RATES:[9600,115200]},'../serialPayload':payload,'../services/serial.service':{SerialService},'../services/ch340Recovery':recovery,'../services/serialDeadline':deadline,'./serialTab.component.pug':''})
++function tabFixture(name,config){const f=fixture(name,config);const injector={get:s=>s===ProfilesService?{refreshConfigProxyForProfile:x=>x}:f.injector.get(s)};const tab=new SerialTabComponent(injector,{show:async()=>9600});tab.profile=f.profile;return {...f,tab}}
++test('overlapping reconnect waits close; stale destroyed event cannot remove replacement',async()=>{const d=deferred(),f=tabFixture('COM106',{closeGate:d}),t=f.tab;await t.initializeSession();const old=t.session,a=t.reconnect(),b=t.reconnect();await tick();assert.equal(f.events.filter(x=>x==='native open start').length,1);assert.equal(t.session,null);d.resolve();await Promise.all([a,b]);assert.equal(t.session.open,true);assert.notEqual(t.session,old);assert.equal(t.spinning,false);const fresh=t.session;old.destroyed.next();assert.equal(t.session,fresh);assert.deepEqual(f.events.slice(0,6),['native open start','native open done','native close start','native close done','native open start','native open done']);await t.destroy()})
++test('disconnect during open cancels stale spinner/login',async()=>{const d=deferred(),f=tabFixture('COM107',{openGate:d}),t=f.tab,a=t.initializeSession();for(let n=0;n<20&&!t.session;n++)await tick();const s=t.session;assert.ok(s);const b=t.disconnect();d.resolve();await Promise.all([a,b]);assert.equal(t.session,null);assert.equal(t.spinning,false);assert.equal(s.loginCalls,0);assert.equal(t.reconnectOffered,true);assert.deepEqual(f.events,['native open start','native open done','native close start','native close done']);await t.destroy()})
++test('UI teardown does not await hung native close, warns and retains lease',async()=>{const d=deferred(),f=tabFixture('COM108',{closeGate:d}),t=f.tab;t.operationTimeoutMs=20;await t.initializeSession();const old=t.session;await t.destroy();assert.equal(t.frontend,undefined);assert.equal(t.session,null);await sleep(30);assert.ok(t.writes.some(x=>x.includes('Serial close did not complete')));const next=f.session();await assert.rejects(next.start(),/already open or closing/);await next.destroy();d.resolve();await old.destroy();const fresh=f.session();await fresh.start();await fresh.destroy()})
++test('open UI deadline cancels stale attempt, blocks second native open until late cleanup',async()=>{const d=deferred(),f=tabFixture('COM109',{openGate:d}),t=f.tab;t.operationTimeoutMs=20;const init=t.initializeSession();for(let n=0;n<20&&!t.session;n++)await tick();const old=t.session;await init;assert.equal(t.session,null);assert.equal(t.spinning,false);assert.ok(t.writes.some(x=>x.includes('Serial open did not complete')));await t.reconnect();assert.equal(f.events.filter(x=>x==='native open start').length,1);d.resolve();await old.destroy();assert.equal(old.loginCalls,0);assert.equal(old.serial.isOpen,false);await t.reconnect();assert.equal(t.session.open,true);await t.destroy()})
++test('baud reject leaves native and profile values unchanged',async()=>{const f=tabFixture('COM110',{updateError:Error('SetCommState fail')}),t=f.tab;await t.initializeSession();await t.changeBaudRate();assert.equal(t.profile.options.baudrate,115200);assert.equal(t.session.serial.baudRate,115200);assert.ok(t.writes.some(x=>x.includes('SetCommState fail')));await t.destroy()})
++test('baud success persists only after callback within current session',async()=>{const d=deferred(),f=tabFixture('COM111',{updateGate:d}),t=f.tab;await t.initializeSession();const p=t.changeBaudRate();await tick();assert.equal(t.profile.options.baudrate,115200);d.resolve();await p;assert.equal(t.profile.options.baudrate,9600);assert.equal(t.session.serial.baudRate,9600);await t.destroy()})
++test('baud deadline retains native update before close/reconnect, profile remains original',async()=>{const d=deferred(),f=tabFixture('COM112',{updateGate:d}),t=f.tab;t.operationTimeoutMs=20;await t.initializeSession();const old=t.session;await t.changeBaudRate();assert.equal(t.session,null);assert.equal(t.profile.options.baudrate,115200);assert.ok(t.writes.some(x=>x.includes('baud rate change did not complete')));await t.reconnect();assert.equal(f.events.filter(x=>x==='native open start').length,1);assert.equal(f.events.includes('native close start'),false);d.resolve();await old.destroy();await t.reconnect();assert.equal(t.profile.options.baudrate,115200);assert.equal(t.session.serial.baudRate,115200);await t.destroy()})
++test('manual recovery duplicate clicks ignored; temporary close precedes reconnect',async()=>{const f=tabFixture('COM113'),t=f.tab;t.retryBaud=9600;await Promise.all([t.recoverCH340(),t.recoverCH340()]);assert.deepEqual(f.events,['native open start','native open done','native close start','native close done','native open start','native open done']);assert.equal(t.profile.options.baudrate,115200);assert.equal(t.session.serial.baudRate,115200);await t.destroy()})
++test('cancel recovery while temporary open pending: no reconnect and no leak',async()=>{const d=deferred(),f=tabFixture('COM114',{openGate:d}),t=f.tab;t.retryBaud=9600;const r=t.recoverCH340();for(let n=0;n<20&&!f.events.includes('native open start');n++)await tick();assert.ok(f.events.includes('native open start'));const p=t.disconnect();d.resolve();await Promise.all([r,p]);assert.equal(t.session,null);assert.deepEqual(f.events,['native open start','native open done','native close start','native close done']);await t.destroy()})
++test('existing HEX capture and payload path preserved',async()=>{const f=tabFixture('COM115'),t=f.tab;t.setReceiveHexDump(true);await t.initializeSession();const s=t.session,bytes=Buffer.from([0,255,13]);assert.equal(s.queuePayload(bytes).accepted,true);for(let n=0;n<20&&!s.received.length;n++)await tick();assert.deepEqual(Buffer.concat(s.received),bytes);assert.deepEqual(Buffer.concat(s.receiveBytes.data),bytes);assert.notEqual(s.receiveBytes.data[0],s.received[0]);await t.destroy();assert.equal(s.queuePayload(bytes).accepted,false)})

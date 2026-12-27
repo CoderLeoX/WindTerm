@@ -1,0 +1,777 @@
+diff --git a/app/lib/window.ts b/app/lib/window.ts
+index 4a5885bd4ce050135f328eaa3f8c6ecd253d28d9..356026d9b08c072b3dc4f984a7e5c5aab3d12e72 100644
+--- a/app/lib/window.ts
++++ b/app/lib/window.ts
+@@ -560,7 +560,10 @@ export class Window {
+         })
+ 
+         this.on('updater:check-for-updates', () => {
+-            autoUpdater.checkForUpdates()
++            // The error event above already informs the renderer. Handle the rejected promise too.
++            void autoUpdater.checkForUpdates().catch(error => {
++                console.warn('Update check failed', error)
++            })
+         })
+ 
+         this.on('updater:quit-and-install', () => {
+diff --git a/package.json b/package.json
+index 0ff07658b7fcb5462936a2e44caf4b9c678eeb68..50b7cbf439d7f3ffd417769f10f67254397dfd76 100644
+--- a/package.json
++++ b/package.json
+@@ -98,6 +98,7 @@
+     "prod": "cross-env TABBY_DEV=1 electron app",
+     "docs": "node scripts/build-docs.mjs",
+     "test:ssh-term": "node --experimental-strip-types --test tabby-ssh/test/*.test.ts",
++    "test:serial": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types tabby-serial/test/serialPayload.test.ts",
+     "test:unit": "node --import ./scripts/test-register.mjs --test \"tabby-{terminal,electron,core,plugin-manager}/test/*.test.ts\" \"tabby-core/test/*.test.mjs\" \"tabby-auto-sudo-password/test/*.test.{ts,mjs}\"",
+     "lint": "eslint --ext ts */src */lib",
+     "postinstall": "patch-package && node ./scripts/install-deps.mjs && node ./scripts/build-native.mjs",
+diff --git a/tabby-core/src/configDefaults.yaml b/tabby-core/src/configDefaults.yaml
+index 883c5811e0841971e19aeeb91225a6986afe3248..c6a763cafcf58538fa5adfcbb41ebb40a2bc76dc 100644
+--- a/tabby-core/src/configDefaults.yaml
++++ b/tabby-core/src/configDefaults.yaml
+@@ -43,7 +43,7 @@ recoverTabs: true
+ enableAnalytics: true
+ enableWelcomeTab: true
+ electronFlags: []
+-enableAutomaticUpdates: true
++enableAutomaticUpdates: false
+ hideTray: false
+ version: 1
+ vault: null
+diff --git a/tabby-serial/src/api.ts b/tabby-serial/src/api.ts
+index d8e27a1eeded829fbf361bd10a8db4467e2a14e9..ba81aadf3b7568e356905489f8af709349261474 100644
+--- a/tabby-serial/src/api.ts
++++ b/tabby-serial/src/api.ts
+@@ -5,6 +5,7 @@ import { Subject, Observable } from 'rxjs'
+ import { Injector, NgZone } from '@angular/core'
+ import { BaseSession, ConnectableTerminalProfile, InputProcessingOptions, InputProcessor, LoginScriptsOptions, SessionMiddleware, StreamProcessingOptions, TerminalStreamProcessor, UTF8SplitterMiddleware } from 'tabby-terminal'
+ import { SerialService } from './services/serial.service'
++import { dispatchSerialReceiveChunk, SerialPayloadQueueGate, SerialQueueResult } from './serialPayload'
+ 
+ export interface SerialProfile extends ConnectableTerminalProfile {
+     options: SerialProfileOptions
+@@ -45,11 +46,15 @@ export class SerialSession extends BaseSession {
+     serial: SerialPortStream|null
+ 
+     get serviceMessage$ (): Observable<string> { return this.serviceMessage }
++    get receiveBytes$ (): Observable<Buffer> { return this.receiveBytes }
+     private serviceMessage = new Subject<string>()
++    private receiveBytes = new Subject<Buffer>()
+     private streamProcessor: TerminalStreamProcessor
+     private zone: NgZone
+     private notifications: NotificationsService
+     private serialService: SerialService
++    private rxHexDumpEnabled = false
++    private payloadQueueGate = new SerialPayloadQueueGate()
+ 
+     constructor (injector: Injector, public profile: SerialProfile) {
+         super(injector.get(LogService).create(`serial-${profile.options.port}`))
+@@ -106,9 +111,11 @@ export class SerialSession extends BaseSession {
+                 })
+             })
+             serial.on('close', () => {
++                this.payloadQueueGate.onClose()
+                 this.emitServiceMessage('Port closed')
+                 this.destroy()
+             })
++            serial.on('drain', () => this.payloadQueueGate.onDrain())
+ 
+             try {
+                 serial.open()
+@@ -122,7 +129,17 @@ export class SerialSession extends BaseSession {
+         setTimeout(() => this.streamProcessor.start())
+ 
+         serial.on('readable', () => {
+-            this.emitOutput(serial.read())
++            const data = serial.read() as Buffer|null
++            if (!data) {
++                return
++            }
++            // The optional hex panel observes a copy. Preserve the original RX path exactly.
++            dispatchSerialReceiveChunk(
++                data,
++                this.rxHexDumpEnabled,
++                copy => this.zone.run(() => this.receiveBytes.next(copy)),
++                original => this.emitOutput(original),
++            )
+         })
+ 
+         serial.on('end', () => {
+@@ -139,8 +156,20 @@ export class SerialSession extends BaseSession {
+         this.serial?.write(data)
+     }
+ 
++    /** Queue bytes in the active serial stream. A successful return means accepted by the local stream only. */
++    queuePayload (payload: Buffer): SerialQueueResult {
++        const serial = this.serial
++        return this.payloadQueueGate.queue(this.open && !!serial, payload, data => serial!.write(data))
++    }
++
++    setReceiveHexDump (enabled: boolean): void {
++        this.rxHexDumpEnabled = enabled
++    }
++
+     async destroy (): Promise<void> {
++        this.payloadQueueGate.onClose()
+         this.serviceMessage.complete()
++        this.receiveBytes.complete()
+         await super.destroy()
+     }
+ 
+diff --git a/tabby-serial/src/components/serialTab.component.pug b/tabby-serial/src/components/serialTab.component.pug
+index 4ffa84a69e1ebb599ae9a801edfefa543008bba5..296ee489a3d08bb8b8c04443557cf5e40442085a 100644
+--- a/tabby-serial/src/components/serialTab.component.pug
++++ b/tabby-serial/src/components/serialTab.component.pug
+@@ -19,3 +19,46 @@ terminal-toolbar([tab]='this')
+     button.btn.btn-sm.btn-link((click)='reconnect()', *ngIf='!session || !session.open')
+         i.fas.fa-plug
+         span(translate) Connect
++
++    button.btn.btn-sm.btn-link.me-2((click)='payloadPanelOpen = !payloadPanelOpen')
++        i.fas.fa-paper-plane.me-1
++        span(translate) Send bytes
++
++    button.btn.btn-sm.btn-link((click)='setReceiveHexDump(!receiveHexDump)', [class.active]='receiveHexDump')
++        span(translate) RX hex
++
++button.btn.btn-sm.btn-warning(*ngIf='retryBaud && !session?.open', (click)='recoverCH340()')
++    | CH340: temporarily switch to {{retryBaud}} baud, then reconnect at {{profile.options.baudrate}}
++
++.serial-workbench-panel(*ngIf='payloadPanelOpen || receiveHexDump')
++    .serial-payload-panel(*ngIf='payloadPanelOpen')
++        .serial-payload-controls
++            select.form-select.form-select-sm([(ngModel)]='payloadMode', aria-label='Payload format')
++                option(value='text', translate) UTF-8 text
++                option(value='hex', translate) Hexadecimal bytes
++            textarea.form-control.form-control-sm(
++                *ngIf='payloadMode === "text"',
++                [(ngModel)]='textPayload',
++                maxlength='4096',
++                rows='2',
++                placeholder='Text payload'
++            )
++            textarea.form-control.form-control-sm(
++                *ngIf='payloadMode === "hex"',
++                [(ngModel)]='hexPayload',
++                maxlength='12288',
++                rows='2',
++                placeholder='00 FF 41'
++            )
++            select.form-select.form-select-sm(*ngIf='payloadMode === "text"', [(ngModel)]='lineEnding', aria-label='Line ending')
++                option(value='none', translate) No line ending
++                option(value='cr') CR
++                option(value='lf') LF
++                option(value='crlf') CRLF
++            button.btn.btn-sm.btn-primary((click)='sendSerialPayload()', [disabled]='!session || !session.open', translate) Send
++        .serial-payload-feedback(role='status')
++            .text-danger(*ngIf='payloadError') {{payloadError}}
++            .text-muted(*ngIf='payloadStatus') {{payloadStatus}}
++    .serial-rx-hex-panel(*ngIf='receiveHexDump')
++        strong(translate) Received bytes (hex view)
++        pre {{rxHexCapture.text || 'Waiting for serial data…'}}
+diff --git a/tabby-serial/src/components/serialTab.component.scss b/tabby-serial/src/components/serialTab.component.scss
+index a40e2dc911a8f567176222ab44988481383860ca..67f22f9c88d44fbc3417b7e48f0f24217d16aaac 100644
+--- a/tabby-serial/src/components/serialTab.component.scss
++++ b/tabby-serial/src/components/serialTab.component.scss
+@@ -4,4 +4,40 @@
+     select {
+         width: auto;
+     }
++
++    .serial-workbench-panel {
++        padding: 0.5rem 1rem;
++        border-bottom: 1px solid var(--bs-border-color);
++    }
++
++    .serial-payload-panel {
++        margin-bottom: 0.5rem;
++    }
++
++    .serial-payload-controls {
++        display: flex;
++        align-items: flex-start;
++        gap: 0.5rem;
++
++        textarea {
++            flex: 1 1 auto;
++            min-width: 0;
++            resize: vertical;
++        }
++    }
++
++    .serial-payload-controls > :not(textarea) {
++        flex-shrink: 0;
++    }
++
++    .serial-payload-feedback {
++        min-height: 1.5em;
++    }
++
++    .serial-rx-hex-panel pre {
++        height: min(12rem, 25vh);
++        overflow: auto;
++        white-space: pre;
++        margin: 0.25rem 0 0;
++    }
+ }
+diff --git a/tabby-serial/src/components/serialTab.component.ts b/tabby-serial/src/components/serialTab.component.ts
+index 5ddff5c115b6ce8726e002c2a9c476b8715d53c5..ae3453ad375c1e41a6229c9cf9fc67c9d7a5a43b 100644
+--- a/tabby-serial/src/components/serialTab.component.ts
++++ b/tabby-serial/src/components/serialTab.component.ts
+@@ -4,7 +4,9 @@ import colors from 'ansi-colors'
+ import { Component, Injector } from '@angular/core'
+ import { Platform, SelectorService } from 'tabby-core'
+ import { BaseTerminalTabComponent, ConnectableTerminalTabComponent } from 'tabby-terminal'
++import { autoDetect } from '@serialport/bindings-cpp'
+ import { SerialSession, BAUD_RATES, SerialProfile } from '../api'
++import { encodeTextPayload, parseHexPayload, SerialLineEnding, SerialRxHexCapture } from '../serialPayload'
+ 
+ /** @hidden */
+ @Component({
+@@ -16,6 +18,17 @@ import { SerialSession, BAUD_RATES, SerialProfile } from '../api'
+ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialProfile> {
+     session: SerialSession|null = null
+     Platform = Platform
++    retryBaud: number|null = null
++    private recovering = false
++    payloadPanelOpen = false
++    payloadMode: 'text'|'hex' = 'text'
++    textPayload = ''
++    hexPayload = ''
++    lineEnding: SerialLineEnding = 'none'
++    receiveHexDump = false
++    rxHexCapture = new SerialRxHexCapture()
++    payloadError: string|null = null
++    payloadStatus: string|null = null
+ 
+     // eslint-disable-next-line @typescript-eslint/no-useless-constructor
+     constructor (
+@@ -49,10 +62,16 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     }
+ 
+     async initializeSession () {
++        this.retryBaud = null
+         super.initializeSession()
+ 
++        this.payloadStatus = null
++        this.payloadError = null
++        // A replacement/reconnect starts a fresh optional RX capture window.
++        this.rxHexCapture.reset()
+         const session = new SerialSession(this.injector, this.profile)
+         this.setSession(session)
++        session.setReceiveHexDump(this.receiveHexDump)
+ 
+         this.startSpinner(this.translate.instant(_('Connecting')))
+ 
+@@ -62,13 +81,48 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+             session.emitServiceMessage(this.translate.instant(_('Port opened')))
+         } catch (e) {
+             this.stopSpinner()
++            if (typeof process !== 'undefined' && process.platform === 'win32' && /SetCommState.*code 31\b/.test(e.message)) {
++                const rate = Number(this.profile.options.baudrate)
++                this.retryBaud = rate === 9600 ? 115200 : 9600
++            }
+             this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
+             return
+         }
+         this.session!.resize(this.size.columns, this.size.rows)
+     }
+ 
++    // Explicit recovery only. Do not transmit or run login scripts at the temporary rate.
++    async recoverCH340 (): Promise<void> {
++        const baudRate = this.retryBaud
++        if (!baudRate || this.recovering || this.session?.open) {
++            return
++        }
++        this.recovering = true
++        this.retryBaud = null
++        const path = this.profile.options.port
++        try {
++            const binding = autoDetect()
++            const device = (await binding.list()).find(p => p.path === path)
++            if (device?.vendorId?.toLowerCase() !== '1a86' || device.productId !== '7523') {
++                throw new Error('CH340 recovery requires USB 1A86:7523.')
++            }
++            if (!this.frontend || this.profile.options.port !== path || this.session?.open) {
++                return
++            }
++            const handle = await binding.open({ path, baudRate })
++            await handle.close()
++            if (this.frontend && this.profile.options.port === path && !this.session?.open) {
++                await this.reconnect()
++            }
++        } catch (e) {
++            this.write(colors.red(e.message) + '\r\n')
++        } finally {
++            this.recovering = false
++        }
++    }
++
+     protected attachSessionHandlers () {
++        this.attachSessionHandler(this.session!.receiveBytes$, bytes => this.rxHexCapture.append(bytes))
+         this.attachSessionHandler(this.session!.serviceMessage$, msg => {
+             this.write(`\r\n${colors.black.bgWhite(' Serial ')} ${msg}\r\n`)
+             this.session?.resize(this.size.columns, this.size.rows)
+@@ -77,6 +131,7 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+     }
+ 
+     protected onSessionDestroyed (): void {
++        this.payloadStatus = null
+         if (this.frontend) {
+             // Session was closed abruptly
+             this.write('\r\n' + colors.black.bgWhite(' SERIAL ') + ` session closed\r\n`)
+@@ -96,6 +151,47 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
+         this.profile.options.baudrate = rate
+     }
+ 
++    sendSerialPayload (): void {
++        this.payloadError = null
++        this.payloadStatus = null
++        if (!this.session?.open) {
++            this.payloadError = 'Connect the selected serial port before sending.'
++            return
++        }
++        const result = this.payloadMode === 'hex'
++            ? parseHexPayload(this.hexPayload)
++            : encodeTextPayload(this.textPayload, this.lineEnding)
++        if (!result.ok) {
++            this.payloadError = result.error
++            return
++        }
++        const queued = this.session.queuePayload(result.payload)
++        if (!queued.accepted) {
++            if (queued.reason === 'backpressure') {
++                this.payloadError = 'The serial write buffer is draining. Wait before sending another payload.'
++            } else if (queued.reason === 'rejected') {
++                this.payloadError = queued.error instanceof Error
++                    ? queued.error.message
++                    : String(queued.error ?? 'Serial write failed.')
++            } else {
++                this.payloadError = 'Connect the selected serial port before sending.'
++            }
++            return
++        }
++        this.payloadStatus = queued.backpressured
++            ? `Queued ${result.payload.length} bytes. Further workbench sends pause until the serial stream drains.`
++            : `Queued ${result.payload.length} bytes.`
++    }
++
++    setReceiveHexDump (enabled: boolean): void {
++        if (this.receiveHexDump === enabled) {
++            return
++        }
++        this.receiveHexDump = enabled
++        this.rxHexCapture.reset()
++        this.session?.setReceiveHexDump(enabled)
++    }
++
+     protected isSessionExplicitlyTerminated (): boolean {
+         return super.isSessionExplicitlyTerminated() ||
+         this.recentInputs.endsWith('close\r') ||
+diff --git a/tabby-serial/src/index.ts b/tabby-serial/src/index.ts
+index 4722886bab1098109665182a8f0cdb39faa1fabe..81390ed22d4e7d8e9eaa6e1d74b1ce729c318955 100644
+--- a/tabby-serial/src/index.ts
++++ b/tabby-serial/src/index.ts
+@@ -41,3 +41,4 @@ export default class SerialModule { } // eslint-disable-line @typescript-eslint/
+ 
+ export { SerialTabComponent }
+ export { SerialSession } from './api'
++export { dispatchSerialReceiveChunk, encodeTextPayload, parseHexPayload, queueSerialPayload, SerialPayloadQueueGate, SerialRxHexCapture, SerialRxHexDump } from './serialPayload'
+diff --git a/tabby-serial/src/serialPayload.ts b/tabby-serial/src/serialPayload.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff4cbc919e7b72a96504dd7bd7f1fc4999157f4b
+--- /dev/null
++++ b/tabby-serial/src/serialPayload.ts
+@@ -0,0 +1,203 @@
++/** Maximum encoded size of one serial workbench send. */
++export const MAX_SERIAL_PAYLOAD_BYTES = 4096
++
++export type SerialLineEnding = 'none' | 'cr' | 'lf' | 'crlf'
++
++export type PayloadResult =
++    | { ok: true, payload: Buffer }
++    | { ok: false, error: string }
++
++export type SerialQueueResult =
++    | { accepted: true, backpressured: boolean }
++    | { accepted: false, reason: 'closed'|'backpressure'|'rejected', error?: unknown }
++
++/** Node Writable.write(false) still accepts the bytes; it only signals backpressure. */
++export function queueSerialPayload (
++    isOpen: boolean,
++    payload: Buffer,
++    write: (payload: Buffer) => boolean,
++): SerialQueueResult {
++    if (!isOpen) {
++        return { accepted: false, reason: 'closed' }
++    }
++    try {
++        return { accepted: true, backpressured: !write(payload) }
++    } catch (error) {
++        return { accepted: false, reason: 'rejected', error }
++    }
++}
++
++/** Stops workbench sends after Writable backpressure until drain or close. */
++export class SerialPayloadQueueGate {
++    private blocked = false
++
++    queue (isOpen: boolean, payload: Buffer, write: (payload: Buffer) => boolean): SerialQueueResult {
++        if (!isOpen) {
++            return { accepted: false, reason: 'closed' }
++        }
++        if (this.blocked) {
++            return { accepted: false, reason: 'backpressure' }
++        }
++        const result = queueSerialPayload(true, payload, write)
++        if (result.accepted && result.backpressured) {
++            this.blocked = true
++        }
++        return result
++    }
++
++    onDrain (): void {
++        this.blocked = false
++    }
++
++    onClose (): void {
++        this.blocked = false
++    }
++}
++
++/** Fan out an RX chunk without letting the optional capture transform terminal output. */
++export function dispatchSerialReceiveChunk (
++    data: Buffer,
++    captureEnabled: boolean,
++    capture: (copy: Buffer) => void,
++    emitToTerminal: (original: Buffer) => void,
++): void {
++    if (captureEnabled) {
++        capture(Buffer.from(data))
++    }
++    emitToTerminal(data)
++}
++
++/** Parse an ASCII-hex payload. Only space, tab, CR and LF are separators. */
++export function parseHexPayload (text: string): PayloadResult {
++    const bytes: number[] = []
++    let highNibble = -1
++
++    for (const character of text) {
++        if (character === ' ' || character === '\t' || character === '\r' || character === '\n') {
++            continue
++        }
++
++        const code = character.charCodeAt(0)
++        let digit: number
++        if (code >= 0x30 && code <= 0x39) {
++            digit = code - 0x30
++        } else if (code >= 0x41 && code <= 0x46) {
++            digit = code - 0x41 + 10
++        } else if (code >= 0x61 && code <= 0x66) {
++            digit = code - 0x61 + 10
++        } else {
++            return { ok: false, error: 'Use hexadecimal digits 0–9 and A–F, separated by spaces.' }
++        }
++
++        if (highNibble < 0) {
++            highNibble = digit
++        } else {
++            bytes.push((highNibble << 4) | digit)
++            highNibble = -1
++            if (bytes.length > MAX_SERIAL_PAYLOAD_BYTES) {
++                return { ok: false, error: `A single send is limited to ${MAX_SERIAL_PAYLOAD_BYTES} bytes.` }
++            }
++        }
++    }
++
++    if (highNibble >= 0) {
++        return { ok: false, error: 'The hexadecimal input must contain complete byte pairs.' }
++    }
++    if (!bytes.length) {
++        return { ok: false, error: 'Enter at least one byte to send.' }
++    }
++    return { ok: true, payload: Buffer.from(bytes) }
++}
++
++/** Encode text as UTF-8 and append the selected line ending, counting all bytes. */
++export function encodeTextPayload (text: string, ending: SerialLineEnding): PayloadResult {
++    if (!text.length) {
++        return { ok: false, error: 'Enter text to send.' }
++    }
++
++    const suffixes: Partial<Record<SerialLineEnding, string>> = {
++        none: '',
++        cr: '\r',
++        lf: '\n',
++        crlf: '\r\n',
++    }
++    const suffix = suffixes[ending]
++    if (suffix === undefined) {
++        return { ok: false, error: 'Choose a supported line ending.' }
++    }
++    const payload = Buffer.from(text + suffix, 'utf8')
++    if (payload.length > MAX_SERIAL_PAYLOAD_BYTES) {
++        return {
++            ok: false,
++            error: `A single send is limited to ${MAX_SERIAL_PAYLOAD_BYTES} UTF-8 bytes including its line ending.`,
++        }
++    }
++    return { ok: true, payload }
++}
++
++/** Stateful formatter for binary receive chunks; offsets continue across callbacks. */
++export class SerialRxHexDump {
++    static readonly BYTES_PER_ROW = 16
++    private offset = 0
++
++    get nextOffset (): number {
++        return this.offset
++    }
++
++    reset (): void {
++        this.offset = 0
++    }
++
++    append (bytes: Buffer): string {
++        const rows: string[] = []
++        for (let start = 0; start < bytes.length; start += SerialRxHexDump.BYTES_PER_ROW) {
++            const row = bytes.subarray(start, start + SerialRxHexDump.BYTES_PER_ROW)
++            rows.push(SerialRxHexDump.formatRow(row, this.offset))
++            this.offset += row.length
++        }
++        return rows.join('\n')
++    }
++
++    static formatRow (row: Buffer, offset: number): string {
++        let output = offset.toString(16).toUpperCase().padStart(8, '0') + '  '
++        for (let index = 0; index < SerialRxHexDump.BYTES_PER_ROW; index++) {
++            output += index < row.length ? `${row[index].toString(16).toUpperCase().padStart(2, '0')} ` : '   '
++        }
++        output += ' | '
++        for (const byte of row) {
++            output += byte >= 0x20 && byte <= 0x7E ? String.fromCharCode(byte) : '.'
++        }
++        return output + ' |'
++    }
++}
++
++/** Bounded view buffer for the optional RX panel; the terminal still receives raw bytes. */
++export class SerialRxHexCapture {
++    static readonly MAX_ROWS = 256
++    private offset = 0
++    private rows: string[] = []
++
++    get nextOffset (): number {
++        return this.offset
++    }
++
++    get text (): string {
++        return this.rows.join('\n')
++    }
++
++    append (bytes: Buffer): void {
++        for (let start = 0; start < bytes.length; start += SerialRxHexDump.BYTES_PER_ROW) {
++            const row = bytes.subarray(start, start + SerialRxHexDump.BYTES_PER_ROW)
++            this.rows.push(SerialRxHexDump.formatRow(row, this.offset))
++            this.offset += row.length
++        }
++        if (this.rows.length > SerialRxHexCapture.MAX_ROWS) {
++            this.rows.splice(0, this.rows.length - SerialRxHexCapture.MAX_ROWS)
++        }
++    }
++
++    reset (): void {
++        this.offset = 0
++        this.rows = []
++    }
++}
+diff --git a/tabby-serial/test/package.json b/tabby-serial/test/package.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3dbc1ca591c0557e35b6004aeba250e6a70b56e3
+--- /dev/null
++++ b/tabby-serial/test/package.json
+@@ -0,0 +1,3 @@
++{
++  "type": "module"
++}
+diff --git a/tabby-serial/test/serialPayload.test.ts b/tabby-serial/test/serialPayload.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c886e60a80cceaf59242ef341713ca9e56ffc6cb
+--- /dev/null
++++ b/tabby-serial/test/serialPayload.test.ts
+@@ -0,0 +1,161 @@
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { dispatchSerialReceiveChunk, encodeTextPayload, MAX_SERIAL_PAYLOAD_BYTES, parseHexPayload, queueSerialPayload, SerialPayloadQueueGate, SerialRxHexCapture, SerialRxHexDump } from '../src/serialPayload.ts'
++
++test('hex payload accepts ASCII whitespace and preserves binary bytes', () => {
++    const result = parseHexPayload('00 ff 80 41\tA0b1\r\nC2')
++    assert.equal(result.ok, true)
++    if (result.ok) {
++        assert.deepEqual([...result.payload], [0x00, 0xFF, 0x80, 0x41, 0xA0, 0xB1, 0xC2])
++    }
++})
++
++test('hex payload rejects empty, odd nibbles, prefixes and non-ASCII whitespace', () => {
++    assert.match(parseHexPayload(' \t\r\n').ok ? '' : parseHexPayload(' \t\r\n').error, /at least one byte/)
++    assert.match(parseHexPayload('0A 1').ok ? '' : parseHexPayload('0A 1').error, /complete byte pairs/)
++    assert.match(parseHexPayload('0x41').ok ? '' : parseHexPayload('0x41').error, /hexadecimal digits/)
++    assert.equal(parseHexPayload('41\u00a042').ok, false)
++})
++
++test('hex payload enforces the 4096-byte limit including the exact boundary', () => {
++    const exact = parseHexPayload('00 '.repeat(MAX_SERIAL_PAYLOAD_BYTES))
++    assert.equal(exact.ok, true)
++    if (exact.ok) assert.equal(exact.payload.length, MAX_SERIAL_PAYLOAD_BYTES)
++    const tooLarge = parseHexPayload('00 '.repeat(MAX_SERIAL_PAYLOAD_BYTES + 1))
++    assert.equal(tooLarge.ok, false)
++    if (!tooLarge.ok) assert.match(tooLarge.error, /limited to 4096 bytes/)
++})
++
++test('text encoding uses UTF-8 and exact None, CR, LF and CRLF suffixes', () => {
++    const expected: Record<string, number[]> = {
++        none: [0x41, 0x54],
++        cr: [0x41, 0x54, 0x0D],
++        lf: [0x41, 0x54, 0x0A],
++        crlf: [0x41, 0x54, 0x0D, 0x0A],
++    }
++    for (const ending of ['none', 'cr', 'lf', 'crlf'] as const) {
++        const result = encodeTextPayload('AT', ending)
++        assert.equal(result.ok, true)
++        if (result.ok) assert.deepEqual([...result.payload], expected[ending])
++    }
++    const unicode = encodeTextPayload('温度?', 'none')
++    assert.equal(unicode.ok, true)
++    if (unicode.ok) assert.deepEqual(unicode.payload, Buffer.from('温度?', 'utf8'))
++})
++
++test('text payload rejects empty and counts UTF-8 bytes plus line ending', () => {
++    assert.equal(encodeTextPayload('', 'cr').ok, false)
++    assert.equal(encodeTextPayload('x'.repeat(MAX_SERIAL_PAYLOAD_BYTES - 2), 'crlf').ok, true)
++    assert.equal(encodeTextPayload('温'.repeat(1365) + '?', 'none').ok, true)
++    const over = encodeTextPayload('x'.repeat(MAX_SERIAL_PAYLOAD_BYTES), 'crlf')
++    assert.equal(over.ok, false)
++    if (!over.ok) assert.match(over.error, /4096 UTF-8 bytes/)
++    const multibyte = encodeTextPayload('温'.repeat(1366), 'none')
++    assert.equal(multibyte.ok, false)
++})
++
++test('RX hex dump is stable, printable-safe and keeps offsets across chunks', () => {
++    const dump = new SerialRxHexDump()
++    const first = dump.append(Buffer.from([0x00, 0x41, 0x7F, 0xFF]))
++    assert.ok(first.startsWith('00000000  00 41 7F FF'))
++    assert.equal(first.indexOf('|'), 59)
++    assert.ok(first.endsWith('| .A.. |'))
++    assert.equal(dump.nextOffset, 4)
++    const second = dump.append(Buffer.from([0x42, 0x43]))
++    assert.ok(second.startsWith('00000004  42 43'))
++    assert.equal(second.indexOf('|'), 59)
++    assert.ok(second.endsWith('| BC |'))
++    assert.equal(dump.nextOffset, 6)
++})
++
++test('RX hex dump wraps at 16 bytes and reset restarts the offset', () => {
++    const dump = new SerialRxHexDump()
++    const data = Buffer.from(Array.from({ length: 17 }, (_, index) => index))
++    const lines = dump.append(data).split('\n')
++    assert.equal(lines.length, 2)
++    assert.match(lines[0], /^00000000  00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F/)
++    assert.match(lines[1], /^00000010  10/)
++    assert.equal(dump.nextOffset, 17)
++    dump.reset()
++    assert.match(dump.append(Buffer.from([0x41])), /^00000000/)
++})
++
++test('RX hex capture is bounded, preserves cumulative offsets and resets for a new session', () => {
++    const capture = new SerialRxHexCapture()
++    const bytes = Buffer.alloc((SerialRxHexCapture.MAX_ROWS + 3) * SerialRxHexDump.BYTES_PER_ROW, 0x41)
++    capture.append(bytes)
++    const lines = capture.text.split('\n')
++    assert.equal(lines.length, SerialRxHexCapture.MAX_ROWS)
++    assert.match(lines[0], /^00000030/)
++    assert.equal(capture.nextOffset, bytes.length)
++    capture.reset()
++    assert.equal(capture.text, '')
++    assert.equal(capture.nextOffset, 0)
++    capture.append(Buffer.from([0x42]))
++    assert.match(capture.text, /^00000000/)
++})
++
++test('optional RX capture receives a copy while terminal output keeps the original chunk', () => {
++    const original = Buffer.from([0x00, 0xFF, 0x41])
++    let captured: Buffer|undefined
++    let terminal: Buffer|undefined
++    dispatchSerialReceiveChunk(original, true, copy => { captured = copy }, data => { terminal = data })
++    assert.notEqual(captured, original)
++    assert.deepEqual(captured, original)
++    assert.equal(terminal, original)
++    assert.ok(captured)
++    captured[0] = 0x7F
++    assert.deepEqual(terminal, Buffer.from([0x00, 0xFF, 0x41]))
++
++    captured = undefined
++    dispatchSerialReceiveChunk(original, false, copy => { captured = copy }, data => { terminal = data })
++    assert.equal(captured, undefined)
++    assert.equal(terminal, original)
++})
++
++test('serial queue distinguishes closed from accepted-with-backpressure and thrown rejection', () => {
++    const payload = Buffer.from([0x00, 0xFF])
++    let writes = 0
++    const closed = queueSerialPayload(false, payload, () => { writes++; return true })
++    assert.deepEqual(closed, { accepted: false, reason: 'closed' })
++    assert.equal(writes, 0)
++
++    const backpressured = queueSerialPayload(true, payload, data => {
++        writes++
++        assert.equal(data, payload)
++        return false
++    })
++    assert.deepEqual(backpressured, { accepted: true, backpressured: true })
++    const rejected = queueSerialPayload(true, payload, () => { throw new Error('stream closed') })
++    assert.equal(rejected.accepted, false)
++    if (!rejected.accepted) {
++        assert.equal(rejected.reason, 'rejected')
++        assert.match(String(rejected.error), /stream closed/)
++    }
++    assert.equal(writes, 1)
++})
++
++test('workbench queue accepts once under backpressure, blocks repeats, then reopens on drain or close', () => {
++    const payload = Buffer.from([0x41])
++    const gate = new SerialPayloadQueueGate()
++    let writes = 0
++    const first = gate.queue(true, payload, () => { writes++; return false })
++    assert.deepEqual(first, { accepted: true, backpressured: true })
++
++    const repeated = gate.queue(true, payload, () => { writes++; return true })
++    assert.deepEqual(repeated, { accepted: false, reason: 'backpressure' })
++    assert.equal(writes, 1, 'a blocked retry does not enqueue the payload again')
++
++    gate.onDrain()
++    const afterDrain = gate.queue(true, payload, () => { writes++; return true })
++    assert.deepEqual(afterDrain, { accepted: true, backpressured: false })
++    assert.equal(writes, 2)
++
++    gate.queue(true, payload, () => { writes++; return false })
++    gate.onClose()
++    assert.deepEqual(gate.queue(false, payload, () => { writes++; return true }),
++        { accepted: false, reason: 'closed' })
++    const afterReconnect = gate.queue(true, payload, () => { writes++; return true })
++    assert.deepEqual(afterReconnect, { accepted: true, backpressured: false })
++    assert.equal(writes, 4)
++})
+diff --git a/tabby-serial/tsconfig.json b/tabby-serial/tsconfig.json
+index a863b98a8716e7c2d38cab8e1b4a7358cbb361ea..a683cd52882d004526329871c72b40d062d83955 100644
+--- a/tabby-serial/tsconfig.json
++++ b/tabby-serial/tsconfig.json
+@@ -1,6 +1,6 @@
+ {
+   "extends": "../tsconfig.json",
+-  "exclude": ["node_modules", "dist", "typings"],
++  "exclude": ["node_modules", "dist", "typings", "test"],
+   "compilerOptions": {
+     "baseUrl": "src"
+   }
