@@ -1,0 +1,639 @@
+diff --git a/tabby-core/src/api/platform.ts b/tabby-core/src/api/platform.ts
+index 926a0c47ee718f464851b91e159274c76368fcba..42696d8fb1e63b8f77709aafe6c8034be5be4725 100644
+--- a/tabby-core/src/api/platform.ts
++++ b/tabby-core/src/api/platform.ts
+@@ -258,7 +258,9 @@ export abstract class PlatformService {
+         throw new Error('Not implemented')
+     }
+ 
+-    openPath (path: string): void {
++    /** Native implementations may return an empty string on success or an
++     * OS error string. Existing platform implementations returning void remain valid. */
++    openPath (path: string): void|Promise<string> {
+         throw new Error('Not implemented')
+     }
+ 
+diff --git a/tabby-electron/src/services/platform.service.ts b/tabby-electron/src/services/platform.service.ts
+index 395664188098895c53010ff52aa9d9a620968e75..47fa92216548edf103f9cb7c8e1a5d578e51e2a5 100644
+--- a/tabby-electron/src/services/platform.service.ts
++++ b/tabby-electron/src/services/platform.service.ts
+@@ -194,8 +194,8 @@ export class ElectronPlatformService extends PlatformService {
+         }
+     }
+ 
+-    openPath (p: string): void {
+-        this.electron.shell.openPath(p)
++    openPath (p: string): Promise<string> {
++        return this.electron.shell.openPath(p)
+     }
+ 
+     getOSRelease (): string {
+diff --git a/tabby-serial/src/components/serialRecordingPanel.component.pug b/tabby-serial/src/components/serialRecordingPanel.component.pug
+index 602d664fd53b7e3f41da1543feb53103d0a91e8e..b69b04cbd764b6813e5f92af6d3fc76665fc841f 100644
+--- a/tabby-serial/src/components/serialRecordingPanel.component.pug
++++ b/tabby-serial/src/components/serialRecordingPanel.component.pug
+@@ -2,6 +2,8 @@ serial-log-settings([settings]='settings', (settingsChange)='settingsChange.emit
+ .d-flex.flex-wrap.gap-2
+     button.btn.btn-sm.btn-primary(type='button', *ngIf='!recording.needsClose', (click)='start()', [disabled]='!connected || !recording.canStart || closingTab') Start recording
+     button.btn.btn-sm.btn-secondary(type='button', *ngIf='recording.needsClose', (click)='stop()', [disabled]='recording.status.state === "closing" || closingTab') Stop recording and flush
++    button.btn.btn-sm.btn-link(type='button', (click)='openCurrentLog()', [disabled]='!recording.currentLogPath || openingCurrentLog')
++        | {{openingCurrentLog ? "Opening log..." : currentLogLabel}}
+     button.btn.btn-sm.btn-link(type='button', (click)='openDirectory()', [disabled]='!recording.actualDirectory') Open log directory
+     span(role='status', [class.text-danger]='recording.status.state === "failed"') {{recording.status.state}}
+ .log-path.small(*ngIf='recording.status.rawPath') Raw: {{recording.status.rawPath}}
+@@ -9,3 +11,4 @@ serial-log-settings([settings]='settings', (settingsChange)='settingsChange.emit
+ .small.text-muted Raw written {{recording.status.writtenRawBytes}} bytes; pending raw {{recording.status.rawPendingBytes}} bytes; memory budget {{recording.status.pendingBytes}} bytes.
+ .small.text-warning(*ngIf='recording.protocolExcludedBytes') Protocol RX excluded: {{recording.protocolExcludedBytes}} bytes.
+ .small.text-danger(role='alert', *ngIf='recording.status.error') {{recording.status.error}} (Rejected {{recording.status.rejectedBytes}}, uncertain {{recording.status.uncertainRawBytes}} bytes.)
++.small.text-warning(role='alert', *ngIf='openLogError') {{openLogError}}
+diff --git a/tabby-serial/src/components/serialRecordingPanel.component.ts b/tabby-serial/src/components/serialRecordingPanel.component.ts
+index a3e748f719572945c2fc5527dfac19cd626323bf..6e4636635cf2f9e1971adb33e8074ed647ba66de 100644
+--- a/tabby-serial/src/components/serialRecordingPanel.component.ts
++++ b/tabby-serial/src/components/serialRecordingPanel.component.ts
+@@ -1,6 +1,7 @@
+ import { Component, EventEmitter, Input, Output } from '@angular/core'
+ import { PlatformService } from 'tabby-core'
+ import { SerialRecordingController, type SerialRecordingSettings } from '../serialRecording'
++import { CurrentLogOpener } from '../currentLogOpener'
+ 
+ @Component({
+     selector:'serial-recording-panel',
+@@ -15,9 +16,24 @@ export class SerialRecordingPanelComponent {
+     @Input() connected = false
+     @Input() closingTab = false
+     @Output() settingsChange = new EventEmitter<SerialRecordingSettings>()
+-    constructor (private platform: PlatformService) {}
++    private readonly opener: CurrentLogOpener
++
++    get openingCurrentLog (): boolean { return this.opener.opening }
++    get openLogError (): string|null { return this.opener.error }
++    get currentLogLabel (): string { return this.opener.label }
++
++    constructor (private platform: PlatformService) {
++        this.opener = new CurrentLogOpener(platform, () => this.recording)
++    }
++
++    ngOnDestroy (): void { this.opener.destroy() }
++    async openCurrentLog (): Promise<void> { await this.opener.open() }
++
+     start (): void {
+-        if(this.connected&&!this.closingTab&&this.recording.canStart)this.recording.start(this.settings,this.profileName,this.port)
++        if (this.connected && !this.closingTab && this.recording.canStart) {
++            this.opener.clearError()
++            this.recording.start(this.settings,this.profileName,this.port)
++        }
+     }
+     async stop (): Promise<void> { await this.recording.stop() }
+     openDirectory (): void {
+diff --git a/tabby-serial/src/currentLogOpener.ts b/tabby-serial/src/currentLogOpener.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..acda015c6f4efbdcf58c011119bbf039a614da07
+--- /dev/null
++++ b/tabby-serial/src/currentLogOpener.ts
+@@ -0,0 +1,122 @@
++import type { SerialRecordingController } from './serialRecording'
++import { waitForSerialOperation } from './services/serialDeadline'
++
++interface LogPathActions {
++    openPath(path: string): void|Promise<string>
++    showItemInFolder(path: string): void
++}
++
++interface OpenContext {
++    recording: SerialRecordingController
++    generation: object
++}
++
++/** Explicit user action only. Never opens configured paths or protocol data
++ * directly; only the latest file selected by the existing recording writer. */
++export class CurrentLogOpener {
++    private active?: OpenContext
++    private errorContext?: OpenContext
++    private errorMessage: string|null = null
++    private destroyed = false
++
++    constructor (
++        private readonly platform: LogPathActions,
++        private readonly getRecording: () => SerialRecordingController|undefined,
++        private readonly timeoutMs = 5000,
++    ) { }
++
++    get label (): string {
++        const recording = this.getRecording()
++        const type = recording?.currentLogPath?.endsWith('.log') ? 'text' : 'raw'
++        const scope = recording?.status.state === 'recording' ? 'current' : 'last available'
++        return 'Open ' + scope + ' ' + type + ' log'
++    }
++
++    private isCurrent (context: OpenContext): boolean {
++        return !this.destroyed &&
++            this.getRecording() === context.recording &&
++            context.recording.recordingGeneration === context.generation
++    }
++
++    get opening (): boolean { return !!this.active && this.isCurrent(this.active) }
++    get error (): string|null {
++        return this.errorContext && this.isCurrent(this.errorContext) ? this.errorMessage : null
++    }
++    clearError (): void {
++        this.errorContext = undefined
++        this.errorMessage = null
++    }
++    destroy (): void { this.destroyed = true }
++
++    async open (): Promise<void> {
++        const recording = this.getRecording()
++        if (this.destroyed || this.opening || !recording?.currentLogPath) {
++            return
++        }
++        const initiallyFailed = recording.status.state === 'failed'
++        const context: OpenContext = { recording, generation: recording.recordingGeneration }
++        this.active = context
++        this.clearError()
++        const isCurrent = () => this.active === context && this.isCurrent(context)
++        const setError = (message: string) => {
++            if (isCurrent()) {
++                this.errorContext = context
++                this.errorMessage = message
++            }
++        }
++
++        try {
++            // A midnight segment may already be queued but not opened. Wait
++            // for admitted bytes before choosing the actual file to open.
++            const flushed = await waitForSerialOperation(recording.flush(), this.timeoutMs,
++                'The log writer is still draining. Try opening the log again shortly.')
++            if (!isCurrent()) {
++                return
++            }
++            if (flushed.state === 'failed' || recording.status.state === 'failed') {
++                // Do not silently open yesterday's path when a current-file
++                // click races with a failed rollover.
++                if (!initiallyFailed) {
++                    setError('Recording failed before the current file could be verified. Open the last available log to inspect it.')
++                    return
++                }
++                setError('The last available log may be incomplete.')
++            }
++            const path = recording.currentLogPath
++            if (!path) {
++                setError('No log file is available yet.')
++                return
++            }
++            try {
++                const error = await this.platform.openPath(path)
++                if (typeof error === 'string' && error) {
++                    throw new Error('OS could not open the file')
++                }
++            } catch {
++                // The OS open may already have been launched, but a later
++                // failure must not reveal an old generation or rolled file.
++                if (!isCurrent() || recording.currentLogPath !== path) {
++                    return
++                }
++                // Unknown raw-file associations are common. Ask the OS to
++                // reveal the exact file rather than invoking a command.
++                setError('Could not open the log directly. Use a file viewer or Open log directory.')
++                try {
++                    this.platform.showItemInFolder(path)
++                    setError('Could not open the log directly. Asked the system to reveal it in its folder.')
++                } catch {
++                    // The existing directory action remains available.
++                }
++            }
++        } catch {
++            if (isCurrent()) {
++                setError('The log writer is still draining. Try opening the log again shortly.')
++            }
++        } finally {
++            // A previous click must never clear the new generation's busy state.
++            if (this.active === context) {
++                this.active = undefined
++            }
++        }
++    }
++}
+diff --git a/tabby-serial/src/serialRecording.ts b/tabby-serial/src/serialRecording.ts
+index 9be003e7f7ef0b58854d1281e9731d516d553632..282915d7240e2ec0479bdde1a50f534aa3265fee 100644
+--- a/tabby-serial/src/serialRecording.ts
++++ b/tabby-serial/src/serialRecording.ts
+@@ -25,6 +25,7 @@ export function normalizeSerialRecordingSettings(value?:unknown):SerialRecording
+ type Factory=(options:DailyLogOptions,notify:(status:DailyLogStatus)=>void)=>DailySessionLog
+ export class SerialRecordingController {
+     private writer?:DailySessionLog
++    private writerGeneration: object = {}
+     private closing?:Promise<DailyLogStatus>
+     private currentStatus=idleLogStatus()
+     private started=false
+@@ -37,7 +38,18 @@ export class SerialRecordingController {
+     get status():DailyLogStatus {return this.writer?.snapshot()??{...this.currentStatus}}
+     get canStart():boolean{return !this.disposed&&!this.frozen&&!this.writer&&!this.closing}
+     get needsClose():boolean{return !!this.writer||!!this.closing}
++    /** A stopped log remains the same generation; a new admitted recording attempt gets a new token. */
++    get recordingGeneration (): object { return this.writerGeneration }
+     get actualDirectory():string|null {const path=this.status.rawPath;return path?dirname(path):null}
++    /** Only expose a writer-created file, not the configured directory or an
++     * arbitrary profile path. Prefer the matching readable sidecar. */
++    get currentLogPath (): string|null {
++        const { rawPath, textPath } = this.status
++        if (!rawPath || !isAbsolute(rawPath) || !rawPath.endsWith('.raw')) {
++            return null
++        }
++        return textPath === rawPath.slice(0, -4) + '.log' ? textPath : rawPath
++    }
+     freezeStart():void {this.frozen=true}
+     resumeStart():void {if(!this.disposed)this.frozen=false}
+     async prepareConnection(settings:Partial<SerialRecordingSettings>|null|undefined,profile:string,port:string):Promise<void>{
+@@ -50,6 +62,7 @@ export class SerialRecordingController {
+     }
+     start(settings:Partial<SerialRecordingSettings>|null|undefined,profile:string,port:string):boolean{
+         if(!this.canStart)return false
++        this.writerGeneration = {}
+         this.started=true
+         this.currentStatus=idleLogStatus()
+         this.protocolExcludedBytes=0
+diff --git a/tabby-serial/test/currentLogOpener.template.test.mjs b/tabby-serial/test/currentLogOpener.template.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..87e5176a36c99c9414756cf26a983259632b90df
+--- /dev/null
++++ b/tabby-serial/test/currentLogOpener.template.test.mjs
+@@ -0,0 +1,63 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { mkdtemp, readFile, rm } from 'node:fs/promises'
++import { join } from 'node:path'
++import { tmpdir } from 'node:os'
++import pug from 'pug'
++import { parseTemplate } from '@angular/compiler'
++import ts from 'typescript'
++import { CurrentLogOpener } from '../src/currentLogOpener.ts'
++import { SerialRecordingController } from '../src/serialRecording.ts'
++
++test('real Pug and Angular parse the current-log button and the actual Angular adapter delegates it', async () => {
++    const source=readFileSync(new URL('../src/components/serialRecordingPanel.component.pug',import.meta.url),'utf8')
++    const html=pug.render(source,{pretty:true})
++    const parsed=parseTemplate(html,'serialRecordingPanel.component.html')
++    assert.deepEqual(parsed.errors??[],[],parsed.errors?.map(e=>e.msg).join('\n'))
++    const elements=[]
++    const visit=nodes=>{for(const node of nodes){if(node.name==='button')elements.push(node);if(node.children)visit(node.children)}}
++    visit(parsed.nodes)
++    const button=elements.find(el=>el.outputs.some(event=>event.name==='click'&&event.handler.source==='openCurrentLog()'))
++    assert.ok(button,'Missing current-log click binding')
++    assert.ok(button.inputs.some(input=>input.name==='disabled'&&input.value.source==='!recording.currentLogPath || openingCurrentLog'))
++    assert.match(html,/currentLogLabel/)
++    assert.match(html,/openLogError/)
++
++    // Actual component source, with Angular decorators and OS service inert.
++    // The opener/controller objects are the production implementations.
++    const componentSource=readFileSync(new URL('../src/components/serialRecordingPanel.component.ts',import.meta.url),'utf8')
++    const { outputText }=ts.transpileModule(componentSource,{
++        compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS,experimentalDecorators:true},
++    })
++    const modules={
++        '@angular/core':{Component:()=>v=>v,Input:()=>()=>{},Output:()=>()=>{},EventEmitter:class{}},
++        'tabby-core':{PlatformService:class{}},
++        '../serialRecording':{SerialRecordingController},
++        '../currentLogOpener':{CurrentLogOpener},
++    }
++    const module={exports:{}}
++    new Function('require','module','exports',outputText)(name=>{
++        assert.ok(modules[name],'Unexpected module '+name);return modules[name]
++    },module,module.exports)
++    const dir=await mkdtemp(join(tmpdir(),'current-log-template-'))
++    const c=new SerialRecordingController(),opened=[]
++    const panel=new module.exports.SerialRecordingPanelComponent({openPath:async path=>{opened.push(path);return ''},showItemInFolder:()=>assert.fail()})
++    panel.recording=c
++    try {
++        await c.prepareConnection({directory:dir,autoStart:true,timestampText:true},'fixture','COM6')
++        c.append(Buffer.from('hello\n'))
++        await c.flush()
++        assert.equal(panel.currentLogLabel,'Open current text log')
++        await panel.openCurrentLog()
++        assert.deepEqual(opened,[c.currentLogPath])
++        assert.match(await readFile(opened[0],'utf8'),/hello\n$/)
++        assert.equal(panel.openLogError,null)
++        panel.ngOnDestroy()
++        await panel.openCurrentLog()
++        assert.equal(opened.length,1)
++    } finally {
++        await c.dispose()
++        await rm(dir,{recursive:true,force:true})
++    }
++})
+diff --git a/tabby-serial/test/currentLogOpener.test.ts b/tabby-serial/test/currentLogOpener.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d2ba758cbc597fec6019c5d4db3f72b9f093b16
+--- /dev/null
++++ b/tabby-serial/test/currentLogOpener.test.ts
+@@ -0,0 +1,310 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
++import { join } from 'node:path'
++import { tmpdir } from 'node:os'
++import { DailySessionLog, type DailyLogStatus, type LogStorage } from '../src/dailySessionLog'
++import { SerialRecordingController, type SerialRecordingSettings } from '../src/serialRecording'
++import { CurrentLogOpener } from '../src/currentLogOpener'
++
++const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return {resolve,promise}}
++const at=(day:number)=>new Date(2026,11,day,0,0,1)
++const temp=async(fn:(dir:string)=>Promise<void>)=>{const dir=await mkdtemp(join(tmpdir(),'open-current-log-'));try{await fn(dir)}finally{await rm(dir,{recursive:true,force:true})}}
++const start=(controller:SerialRecordingController,dir:string,extra:Partial<SerialRecordingSettings>={})=>controller.prepareConnection({directory:dir,autoStart:true,...extra},'fixture','COM6')
++function panel(controller:SerialRecordingController,override:{
++    openPath?:(path:string)=>string|void|Promise<string>,
++    showItemInFolder?:(path:string)=>void,
++}={},timeoutMs=5000){
++    let current=controller
++    const calls:{open:string[],reveal:string[]}={open:[],reveal:[]}
++    const platform={
++        openPath:async (path:string)=>{calls.open.push(path);return await override.openPath?.(path)??''},
++        showItemInFolder:(path:string)=>{calls.reveal.push(path);override.showItemInFolder?.(path)},
++    }
++    const p=new CurrentLogOpener(platform,()=>current,timeoutMs)
++    return {p,calls,switchTo:(value:SerialRecordingController)=>{current=value}}
++}
++
++test('no writer-created file: open action remains inert even with a configured directory',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),{p,calls}=panel(c)
++    await start(c,dir)
++    try{
++        assert.equal(c.currentLogPath,null)
++        await p.open()
++        assert.deepEqual(calls,{open:[],reveal:[]})
++        assert.deepEqual(await readdir(dir),[])
++    }finally{await c.dispose()}
++}))
++test('actual rollover flush chooses the new current text log, never the stale previous date',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),{p,calls}=panel(c)
++    await start(c,dir,{timestampText:true})
++    try{
++        c.append(Buffer.from('day-one\n'),false,at(27))
++        await c.flush()
++        const old=c.currentLogPath!
++        assert.match(old,/2026-12-27.*\.log$/)
++        c.append(Buffer.from('day-two\n'),false,at(28))
++        // No explicit wait after appending; opener must flush queued rollover.
++        await p.open()
++        assert.equal(p.label,'Open current text log')
++        assert.equal(p.error,null)
++        assert.equal(calls.open.length,1)
++        const actual=calls.open[0]
++        assert.notEqual(actual,old)
++        assert.match(actual,/2026-12-28.*\.log$/)
++        assert.equal(actual,c.currentLogPath)
++        assert.match(await readFile(actual,'utf8'),/day-two\n$/)
++        assert.doesNotMatch(await readFile(actual,'utf8'),/day-one/)
++        assert.deepEqual(calls.reveal,[])
++    }finally{await c.dispose()}
++}))
++test('raw-only current and last recorded files use exact writer-created path',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),{p,calls}=panel(c)
++    await start(c,dir)
++    try{
++        c.append(Buffer.from([0,255,129,6]),false,at(27))
++        await c.flush()
++        assert.equal(p.label,'Open current raw log')
++        await p.open()
++        assert.match(calls.open[0],/\.raw$/)
++        assert.equal(calls.open[0],c.currentLogPath)
++        assert.deepEqual(await readFile(calls.open[0]),Buffer.from([0,255,129,6]))
++        await c.stop()
++        assert.equal(p.label,'Open last available raw log')
++        await p.open()
++        assert.deepEqual(calls.open,[c.currentLogPath,c.currentLogPath])
++    }finally{await c.dispose()}
++}))
++test('failed midnight creation never silently opens previous day on current-log click',async()=>{
++    let opens=0
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>{
++        if(++opens===2)throw Error('ENOSPC synthetic rollover')
++        return {write:async(_d,_o,n)=>({bytesWritten:n}),sync:async()=>{},close:async()=>{}}
++    }}
++    const c=new SerialRecordingController(undefined,(opts,notify)=>new DailySessionLog(opts,notify,{storage}))
++    const {p,calls}=panel(c)
++    await start(c,tmpdir())
++    try{
++        c.append(Buffer.from('before'),false,at(27));await c.flush()
++        const previous=c.currentLogPath
++        c.append(Buffer.from('after'),false,at(28))
++        await p.open()
++        assert.deepEqual(calls.open,[])
++        assert.equal(p.label,'Open last available raw log')
++        assert.match(p.error!,/Recording failed before the current file could be verified/)
++        // Explicit second click for the clearly-labelled last available file.
++        await p.open()
++        assert.deepEqual(calls.open,[previous])
++        assert.match(p.error!,/may be incomplete/)
++    }finally{await c.dispose()}
++})
++test('OS open failure reveals exact file and never displays raw OS error containing private data',()=>temp(async dir=>{
++    const c=new SerialRecordingController()
++    const {p,calls}=panel(c,{openPath:()=> 'private path/secret-token'})
++    await start(c,dir)
++    try{
++        c.append(Buffer.from('test'),false,at(27));await c.flush()
++        const actual=c.currentLogPath
++        await p.open()
++        assert.deepEqual(calls.open,[actual])
++        assert.deepEqual(calls.reveal,[actual])
++        assert.match(p.error!,/Could not open the log directly/)
++        assert.doesNotMatch(p.error!,/secret-token/)
++    }finally{await c.dispose()}
++}))
++test('platform rejection and unavailable reveal preserve generic error and folder fallback',()=>temp(async dir=>{
++    const c=new SerialRecordingController()
++    const {p,calls}=panel(c,{openPath:()=>{throw Error('secret-token')},showItemInFolder:()=>{throw Error('secret-token')}})
++    await start(c,dir)
++    try{
++        c.append(Buffer.from('test'),false,at(27));await c.flush()
++        await p.open()
++        assert.equal(p.opening,false)
++        assert.equal(calls.open[0],c.currentLogPath)
++        assert.equal(calls.reveal[0],c.currentLogPath)
++        assert.match(p.error!,/Open log directory/)
++        assert.doesNotMatch(p.error!,/secret-token/)
++    }finally{await c.dispose()}
++}))
++function blockedWriter(){
++    const entered=deferred(),gate=deferred()
++    let block=false
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({
++        write:async(_d,_o,n)=>{if(block){entered.resolve();await gate.promise}return {bytesWritten:n}},
++        sync:async()=>{},close:async()=>{},
++    })}
++    const c=new SerialRecordingController(undefined,(opts,notify)=>new DailySessionLog(opts,notify,{storage}))
++    return {c,entered,gate,block:()=>{block=true}}
++}
++test('slow flush times out without opening stale path or stopping recording; later retry works',async()=>{
++    const {c,entered,gate,block}=blockedWriter(),{p,calls}=panel(c,{},10)
++    await start(c,tmpdir())
++    try{
++        c.append(Buffer.from('first'),false,at(27));await c.flush()
++        block();c.append(Buffer.from('tail'),false,at(28));await entered.promise
++        await p.open()
++        assert.equal(p.opening,false)
++        assert.deepEqual(calls.open,[])
++        assert.match(p.error!,/still draining/)
++        assert.equal(c.status.state,'recording')
++        gate.resolve();await c.flush()
++        await p.open()
++        assert.equal(calls.open[0],c.currentLogPath)
++        assert.match(calls.open[0],/2026-12-28.*\.raw$/)
++    }finally{gate.resolve();await c.dispose()}
++})
++test('destroyed panel and changed recorder never launch a late-open action',async()=>{
++    for(const destroy of [true,false]){
++        const {c,entered,gate,block}=blockedWriter(),{p,calls,switchTo}=panel(c)
++        const other=new SerialRecordingController()
++        await start(c,tmpdir())
++        try{
++            c.append(Buffer.from('first'),false,at(27));await c.flush()
++            block();c.append(Buffer.from('tail'),false,at(28));await entered.promise
++            const pending=p.open()
++            if(destroy)p.destroy();else switchTo(other)
++            gate.resolve();await pending
++            assert.deepEqual(calls,{open:[],reveal:[]})
++        }finally{gate.resolve();await c.dispose();await other.dispose()}
++    }
++})
++test('duplicate click while system open is pending produces only one platform call',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),gate=deferred(),entered=deferred()
++    const {p,calls}=panel(c,{openPath:async()=>{entered.resolve();await gate.promise;return ''}})
++    await start(c,dir)
++    try{
++        c.append(Buffer.from('content'),false,at(27));await c.flush()
++        const first=p.open();await entered.promise
++        assert.equal(p.opening,true)
++        await p.open()
++        assert.equal(calls.open.length,1)
++        gate.resolve();await first
++        assert.equal(p.opening,false)
++    }finally{gate.resolve();await c.dispose()}
++}))
++test('current path getter rejects external, relative and non-log paths; unrelated text is never selected',()=>{
++    const c=new SerialRecordingController()
++    // Simulate corrupted in-memory status, not an imported path or real file.
++    const state=c as unknown as {currentStatus:DailyLogStatus}
++    for(const rawPath of ['https://example.invalid/out.raw','../outside.raw','/tmp/file.exe',null]){
++        state.currentStatus={...c.status,rawPath,textPath:'/tmp/something.log'}
++        assert.equal(c.currentLogPath,null)
++    }
++    state.currentStatus={...c.status,rawPath:'/tmp/created.raw',textPath:'/tmp/unrelated.log'}
++    assert.equal(c.currentLogPath,'/tmp/created.raw')
++    state.currentStatus={...c.status,rawPath:'/tmp/created.raw',textPath:'/tmp/created.log'}
++    assert.equal(c.currentLogPath,'/tmp/created.log')
++})
++
++for(const recordProtocolRx of [true,false])test('midnight XMODEM bytes and ordinary prompt choose matching text and exact raw; protocol='+recordProtocolRx,()=>temp(async dir=>{
++    const c=new SerialRecordingController(),{p,calls}=panel(c)
++    try{
++        await c.prepareConnection({directory:dir,autoStart:true,timestampText:true,recordProtocolRx},'fixture','COM-FAKE')
++        c.append(Buffer.from('old\n'),false,at(27));await c.flush()
++        c.append(Buffer.from([0x43,0x06,0x04]),true,at(28))
++        c.append(Buffer.from('=> '),false,at(28));await p.open()
++        assert.equal(calls.open.length,1);assert.match(calls.open[0],/2026-12-28.*\.log$/)
++        assert.equal(calls.open[0],c.status.textPath)
++        assert.equal(c.status.rawPath,c.status.textPath!.replace(/\.log$/,'.raw'))
++        assert.match(await readFile(c.status.textPath!,'utf8'),/=> $/)
++        const raw=await readFile(c.status.rawPath!)
++        assert.deepEqual(raw,recordProtocolRx?Buffer.from([0x43,0x06,0x04,0x3d,0x3e,0x20]):Buffer.from('=> '))
++        assert.equal(c.protocolExcludedBytes,recordProtocolRx?0:3)
++    }finally{await c.dispose()}
++}))
++const deferredString=()=>{let resolve!:(value:string)=>void;const promise=new Promise<string>(r=>resolve=r);return {resolve,promise}}
++test('restart same controller while native file chooser is pending prevents stale fallback',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),gate=deferredString(),entered=deferred()
++    const {p,calls}=panel(c,{openPath:()=>{entered.resolve();return gate.promise}})
++    try{
++        await c.prepareConnection({directory:dir,autoStart:true},'first','COM-FAKE')
++        c.append(Buffer.from('old'),false,at(27));await c.flush()
++        const old=c.currentLogPath,action=p.open();await entered.promise
++        await c.stop()
++        c.start({directory:dir},'second','COM-FAKE')
++        c.append(Buffer.from('new'),false,at(28));await c.flush()
++        assert.notEqual(c.currentLogPath,old)
++        gate.resolve('synthetic OS failure');await action
++        assert.deepEqual(calls.open,[old]);assert.deepEqual(calls.reveal,[]);assert.equal(p.error,null)
++    }finally{gate.resolve('');await c.dispose()}
++}))
++test('writer generation protects even an identical synthetic path after restart',async()=>{
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>({
++        write:async(_d,_o,n)=>({bytesWritten:n}),sync:async()=>{},close:async()=>{},
++    })}
++    const c=new SerialRecordingController(undefined,(opts,notify)=>new DailySessionLog(opts,notify,{storage,sessionId:'fixed'}))
++    const gate=deferredString(),entered=deferred(),{p,calls}=panel(c,{openPath:()=>{entered.resolve();return gate.promise}})
++    try{
++        await start(c,tmpdir())
++        c.append(Buffer.from('old'),false,at(27));await c.flush()
++        const old=c.currentLogPath,oldGeneration=c.recordingGeneration
++        const action=p.open();await entered.promise
++        await c.stop()
++        assert.equal(c.recordingGeneration,oldGeneration,'Stopping preserves last-log identity')
++        assert.equal(c.start({directory:tmpdir()},'fixture','COM6'),true)
++        c.append(Buffer.from('new'),false,at(27));await c.flush()
++        assert.equal(c.currentLogPath,old)
++        assert.notEqual(c.recordingGeneration,oldGeneration)
++        gate.resolve('synthetic OS failure');await action
++        assert.deepEqual(calls.open,[old]);assert.deepEqual(calls.reveal,[]);assert.equal(p.error,null)
++    }finally{gate.resolve('');await c.dispose()}
++})
++test('late viewer failure within one writer never reveals file after a midnight rollover',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),gate=deferredString(),entered=deferred()
++    const {p,calls}=panel(c,{openPath:()=>{entered.resolve();return gate.promise}})
++    try{
++        await start(c,dir)
++        c.append(Buffer.from('old'),false,at(27));await c.flush()
++        const old=c.currentLogPath,generation=c.recordingGeneration
++        const action=p.open();await entered.promise
++        c.append(Buffer.from('new'),false,at(28));await c.flush()
++        assert.equal(c.recordingGeneration,generation)
++        assert.notEqual(c.currentLogPath,old)
++        gate.resolve('synthetic OS failure');await action
++        assert.deepEqual(calls.open,[old]);assert.deepEqual(calls.reveal,[]);assert.equal(p.error,null)
++    }finally{gate.resolve('');await c.dispose()}
++}))
++test('late completion of old generation does not clear the new click busy state',()=>temp(async dir=>{
++    const c=new SerialRecordingController(),gates=[deferredString(),deferredString()],entered=[deferred(),deferred()]
++    let count=0
++    const {p,calls}=panel(c,{openPath:()=>{const n=count++;entered[n].resolve();return gates[n].promise}})
++    try{
++        await start(c,dir)
++        c.append(Buffer.from('old'),false,at(27));await c.flush()
++        const old=c.currentLogPath,first=p.open();await entered[0].promise
++        assert.equal(p.opening,true)
++        await c.stop();assert.equal(c.start({directory:dir},'new','COM6'),true)
++        c.append(Buffer.from('new'),false,at(28));await c.flush()
++        const current=c.currentLogPath
++        assert.equal(p.opening,false,'An old generation must not block a new explicit click')
++        const second=p.open();await entered[1].promise
++        assert.equal(p.opening,true)
++        gates[0].resolve('old failure');await first
++        assert.equal(p.opening,true,'Old finally must not clear new busy state')
++        assert.deepEqual(calls.reveal,[]);assert.equal(p.error,null)
++        gates[1].resolve('');await second
++        assert.equal(p.opening,false)
++        assert.deepEqual(calls.open,[old,current]);assert.equal(p.error,null)
++    }finally{for(const gate of gates)gate.resolve('');await c.dispose()}
++}))
++test('last-incomplete warning from failed writer is not displayed on new recording',async()=>{
++    let opens=0
++    const storage:LogStorage={mkdir:async()=>{},openExclusive:async()=>{
++        if(++opens===2)throw Error('ENOSPC synthetic rollover')
++        return {write:async(_d,_o,n)=>({bytesWritten:n}),sync:async()=>{},close:async()=>{}}
++    }}
++    const c=new SerialRecordingController(undefined,(opts,notify)=>new DailySessionLog(opts,notify,{storage}))
++    const gate=deferredString(),entered=deferred(),{p,calls}=panel(c,{openPath:()=>{entered.resolve();return gate.promise}})
++    try{
++        await start(c,tmpdir())
++        c.append(Buffer.from('old'),false,at(27));await c.flush()
++        c.append(Buffer.from('failed'),false,at(28));assert.equal((await c.flush()).state,'failed')
++        const action=p.open();await entered.promise
++        assert.match(p.error!,/may be incomplete/)
++        await c.stop();assert.equal(c.start({directory:tmpdir()},'new','COM6'),true)
++        c.append(Buffer.from('new'),false,at(28));await c.flush()
++        assert.equal(p.error,null)
++        gate.resolve('old failure');await action
++        assert.deepEqual(calls.reveal,[]);assert.equal(p.error,null)
++    }finally{gate.resolve('');await c.dispose()}
++})

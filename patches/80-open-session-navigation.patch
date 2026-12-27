@@ -1,0 +1,373 @@
+diff --git a/tabby-core/src/components/profileTree.component.pug b/tabby-core/src/components/profileTree.component.pug
+index 4ec4fa2b85b8997e3268b034b5b345842b4de66f..381e9befa213be6ac9a73411c58191d1fcbd402a 100644
+--- a/tabby-core/src/components/profileTree.component.pug
++++ b/tabby-core/src/components/profileTree.component.pug
+@@ -26,6 +26,30 @@
+     .profile-tree.flex-grow-1
+         .d-flex.flex-column.p-2.profile-tree-container
+ 
++            ng-container(*ngIf='openSessions as sessions')
++                .open-session-list.mb-2(*ngIf='sessions.length')
++                    button.open-session-heading.btn.btn-sm.w-100(
++                        type='button',
++                        (click)='openSessionsCollapsed = !openSessionsCollapsed',
++                        [attr.aria-expanded]='!openSessionsCollapsed'
++                    )
++                        i.fas.fa-fw.text-muted([class.fa-chevron-right]='openSessionsCollapsed', [class.fa-chevron-down]='!openSessionsCollapsed')
++                        span.ms-1.me-auto(translate) Open sessions
++                        span.text-muted {{ sessions.length }}
++                    ng-container(*ngIf='!openSessionsCollapsed')
++                        button.open-session-row.btn.btn-sm.w-100(
++                            *ngFor='let entry of sessions; trackBy: trackOpenSession',
++                            type='button',
++                            (click)='activateOpenSession(entry)',
++                            [class.open-session-active]='entry.active',
++                            [attr.aria-current]='entry.active ? "true" : null',
++                            [attr.title]='entry.title'
++                        )
++                            profile-icon.me-2([icon]='entry.tab.icon ?? "fas fa-terminal"', [color]='entry.tab.color ?? undefined')
++                            span.open-session-title {{ entry.title }}
++                            span.open-session-order.ms-1.text-muted(*ngIf='entry.duplicateCount > 1') {{ entry.ordinal }}/{{ entry.duplicateCount }}
++                            i.fas.fa-circle-check.ms-1(*ngIf='entry.active', [attr.aria-label]='"Current session"|translate')
++
+             ng-container(*ngFor='let group of rootGroups')
+                 ng-container(*ngTemplateOutlet='recursiveGroup; context: {$implicit: group, depth: 0}')
+ 
+diff --git a/tabby-core/src/components/profileTree.component.scss b/tabby-core/src/components/profileTree.component.scss
+index 0dbf4737a857fdb80fa27eb5209efcfe44c0e6cb..f5ef5550593098b660d79897455f9bae2226beee 100644
+--- a/tabby-core/src/components/profileTree.component.scss
++++ b/tabby-core/src/components/profileTree.component.scss
+@@ -42,6 +42,40 @@ input {
+         height: 15px;
+     }
+ 
++    .open-session-list {
++        .open-session-heading,
++        .open-session-row {
++            display: flex;
++            align-items: center;
++            gap: .25rem;
++            color: inherit;
++            text-align: left;
++            min-width: 0;
++            &:hover {
++                background-color: var(--theme-secondary);
++            }
++        }
++
++        .open-session-title {
++            flex: 1 1 auto;
++            min-width: 0;
++            white-space: nowrap;
++            overflow: hidden;
++            text-overflow: ellipsis;
++        }
++
++        .open-session-active {
++            background-color: var(--theme-secondary);
++            font-weight: 600;
++        }
++
++        .open-session-order,
++        profile-icon,
++        .fa-circle-check {
++            flex: 0 0 auto;
++        }
++    }
++
+     .tree-item {
+         text-decoration: none;
+         color: inherit;
+diff --git a/tabby-core/src/components/profileTree.component.ts b/tabby-core/src/components/profileTree.component.ts
+index b40fcbbbe6655133034826162e27ae1f3a28d195..8c9ad6cbb6f0d8f9f77246ffbb96c1fc10027849 100644
+--- a/tabby-core/src/components/profileTree.component.ts
++++ b/tabby-core/src/components/profileTree.component.ts
+@@ -14,6 +14,9 @@ import { profileTreeMinWidth, profileTreeMaxWidth, windowsProfileTreeWidth } fro
+ import { ProfileProvider } from '../api/index'
+ import { PartialProfileGroup, ProfileGroup, PartialProfile, Profile } from '../index'
+ import { BaseComponent } from './base.component'
++import { BaseTabComponent } from './baseTab.component'
++import { SplitTabComponent } from './splitTab.component'
++import { getOpenSessions, OpenSessionAdapter, OpenSessionEntry, selectOpenSession } from './profileTreeOpenSessions'
+ 
+ interface CollapsableProfileGroup extends ProfileGroup {
+     collapsed: boolean
+@@ -32,6 +35,17 @@ export class ProfileTreeComponent extends BaseComponent {
+ 
+     filteredProfiles: PartialProfile<Profile>[] = []
+     @Input() filter = ''
++    openSessionsCollapsed = false
++
++    private readonly openSessionAdapter: OpenSessionAdapter<BaseTabComponent> = {
++        leaves: root => root instanceof SplitTabComponent ? root.getAllTabs() : [root],
++        focusedLeaf: root => root instanceof SplitTabComponent ? root.getFocusedTab() : root,
++        isSession: tab => {
++            const profile = (tab as BaseTabComponent & { profile?: PartialProfile<Profile> }).profile
++            return !!profile && typeof profile.type === 'string'
++        },
++        title: tab => tab.displayTitle || this.translate.instant('Session'),
++    }
+ 
+ 
+     panelMinWidth = profileTreeMinWidth
+@@ -59,8 +73,6 @@ export class ProfileTreeComponent extends BaseComponent {
+ 
+     async ngOnInit (): Promise<void> {
+         this.subscribeUntilDestroyed(this.config.changed$, () => this.loadTreeItems())
+-        this.subscribeUntilDestroyed(this.app.tabsChanged$, () => this.tabStateChanged())
+-        this.subscribeUntilDestroyed(this.app.activeTabChange$, () => this.tabStateChanged())
+         await this.loadTreeItems()
+     }
+ 
+@@ -261,8 +273,26 @@ export class ProfileTreeComponent extends BaseComponent {
+         ]
+     }
+ 
+-    private async tabStateChanged (): Promise<void> {
+-        // TODO: show active tab in the side panel with eye icon
++    get openSessions (): OpenSessionEntry<BaseTabComponent>[] {
++        // Read the existing app/split state on demand, including title and pane-focus changes.
++        return this.isWindowsProfileTree && !this.profileTreeDestroyed
++            ? getOpenSessions(this.app.tabs, this.app.activeTab, this.openSessionAdapter)
++            : []
++    }
++
++    trackOpenSession (_index: number, entry: OpenSessionEntry<BaseTabComponent>): BaseTabComponent {
++        return entry.tab
++    }
++
++    activateOpenSession (entry: OpenSessionEntry<BaseTabComponent>): void {
++        if (!this.isWindowsProfileTree || this.profileTreeDestroyed) {
++            return
++        }
++        selectOpenSession(() => this.app.tabs, entry.tab, this.openSessionAdapter,
++            root => this.app.selectTab(root),
++            (root, leaf) => {
++                if (root instanceof SplitTabComponent) { root.focus(leaf) }
++            })
+     }
+ 
+     async launchProfile<P extends Profile> (profile: PartialProfile<P>): Promise<any> {
+diff --git a/tabby-core/src/components/profileTreeOpenSessions.ts b/tabby-core/src/components/profileTreeOpenSessions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3890e2af620d34352174285ea59430097bb7fa7d
+--- /dev/null
++++ b/tabby-core/src/components/profileTreeOpenSessions.ts
+@@ -0,0 +1,59 @@
++// Keep the sidebar an identity-based view of already-open terminal tabs.
++// This helper has no knowledge of profiles service, connection or recovery.
++export interface OpenSessionEntry<T> {
++    tab: T
++    root: T
++    title: string
++    active: boolean
++    ordinal: number
++    duplicateCount: number
++}
++
++export interface OpenSessionAdapter<T> {
++    leaves: (root: T) => readonly T[]
++    focusedLeaf: (root: T) => T|null
++    isSession: (tab: T) => boolean
++    title: (tab: T) => string
++}
++
++export function getOpenSessions<T> (roots: readonly T[], activeRoot: T|null, adapter: OpenSessionAdapter<T>): OpenSessionEntry<T>[] {
++    const entries: OpenSessionEntry<T>[] = []
++    const seen = new Set<T>()
++    const counts = new Map<string, number>()
++    for (const root of roots) {
++        const activeLeaf = root === activeRoot ? adapter.focusedLeaf(root) : null
++        for (const tab of adapter.leaves(root)) {
++            if (seen.has(tab) || !adapter.isSession(tab)) {
++                continue
++            }
++            seen.add(tab)
++            const title = adapter.title(tab)
++            const ordinal = (counts.get(title) ?? 0) + 1
++            counts.set(title, ordinal)
++            entries.push({ tab, root, title, active: tab === activeLeaf, ordinal, duplicateCount: 0 })
++        }
++    }
++    for (const entry of entries) {
++        entry.duplicateCount = counts.get(entry.title)!
++    }
++    return entries
++}
++
++/** Re-resolve identity at click time; a closed or moved pane never starts a connection. */
++export function selectOpenSession<T> (
++    roots: () => readonly T[],
++    tab: T,
++    adapter: OpenSessionAdapter<T>,
++    selectRoot: (root: T) => void,
++    focusLeaf: (root: T, leaf: T) => void,
++): boolean {
++    const root = roots().find(candidate => adapter.leaves(candidate).includes(tab))
++    if (root === undefined || !adapter.isSession(tab)) {
++        return false
++    }
++    selectRoot(root)
++    if (root !== tab && roots().includes(root) && adapter.leaves(root).includes(tab)) {
++        focusLeaf(root, tab)
++    }
++    return true
++}
+diff --git a/tabby-core/test/profileTreeOpenSessions.template.test.mjs b/tabby-core/test/profileTreeOpenSessions.template.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ca40c6c7353d6471d9cfaa96338fe3e9f757894
+--- /dev/null
++++ b/tabby-core/test/profileTreeOpenSessions.template.test.mjs
+@@ -0,0 +1,29 @@
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { test } from 'node:test'
++import pug from 'pug'
++import { parseTemplate } from '@angular/compiler'
++
++test('real workbench Pug parses and has native accessible activation controls', () => {
++    const source = readFileSync(new URL('../src/components/profileTree.component.pug', import.meta.url), 'utf8')
++    const parsed = parseTemplate(pug.render(source, {pretty: true}), 'profileTree.component.html')
++    assert.deepEqual(parsed.errors ?? [], [], parsed.errors?.map(error => error.msg).join('\n'))
++    const buttons = []
++    const visit = nodes => {
++        for (const node of nodes) {
++            if (node.name === 'button') { buttons.push(node) }
++            if (node.children) { visit(node.children) }
++        }
++    }
++    visit(parsed.nodes)
++    const find = cls => buttons.find(x => x.attributes.some(a => a.name === 'class' && a.value.split(' ').includes(cls)))
++    const heading = find('open-session-heading')
++    const row = find('open-session-row')
++    assert.ok(heading)
++    assert.ok(row)
++    assert.ok(heading.inputs.some(x => x.name === 'aria-expanded'))
++    assert.ok(row.inputs.some(x => x.name === 'aria-current'))
++    assert.ok(row.inputs.some(x => x.name === 'open-session-active'))
++    assert.ok(row.outputs.some(x => x.name === 'click'))
++    assert.ok(row.attributes.some(x => x.name === 'type' && x.value === 'button'))
++})
+diff --git a/tabby-core/test/profileTreeOpenSessions.test.mjs b/tabby-core/test/profileTreeOpenSessions.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07c918895255121a8ef6f1cc802b9ceeb674612c
+--- /dev/null
++++ b/tabby-core/test/profileTreeOpenSessions.test.mjs
+@@ -0,0 +1,117 @@
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { test } from 'node:test'
++import { getOpenSessions, selectOpenSession } from '../src/components/profileTreeOpenSessions.ts'
++
++const leaf = (title, profile = 'test') => ({title, profile})
++const split = (...leaves) => ({leaves, focused: leaves[0] ?? null})
++const adapter = {
++    leaves: root => root.leaves ?? [root],
++    focusedLeaf: root => root.leaves ? root.focused : root,
++    isSession: tab => !!tab.profile,
++    title: tab => tab.title,
++}
++const snapshot = (roots, active = null) => getOpenSessions(roots, active, adapter)
++const click = (getRoots, tab, calls) => selectOpenSession(getRoots, tab, adapter,
++    root => calls.push(['select', root]), (root, child) => calls.push(['focus', root, child]))
++const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
++
++test('empty workbench and non-session tabs have no open session entries', () => {
++    assert.deepEqual(snapshot([]), [])
++    assert.deepEqual(snapshot([leaf('Settings', null), leaf('Welcome', null)]), [])
++})
++
++test('open and active are independent: only the exact active root is current', () => {
++    const a = leaf('serial'), b = leaf('SSH')
++    const rows = snapshot([a,b], b)
++    assert.deepEqual(rows.map(x => [x.tab,x.active]), [[a,false],[b,true]])
++    assert.equal(snapshot([a,b]).some(x => x.active),false)
++})
++
++test('same profile and duplicate title preserve separate object identity and ordinal', () => {
++    const a = leaf('build','same'), b = leaf('build','same'), c = leaf('build','other')
++    const rows = snapshot([a,b,c],b)
++    assert.deepEqual(rows.map(x => [x.tab,x.ordinal,x.duplicateCount,x.active]), [[a,1,3,false],[b,2,3,true],[c,3,3,false]])
++    const calls=[]
++    assert.equal(click(() => [a,b,c],c,calls),true)
++    assert.deepEqual(calls,[['select',c]])
++})
++
++test('active split pane determined by native focused leaf, not all open children', () => {
++    const a=leaf('serial'), b=leaf('build'), c=leaf('other')
++    const group=split(a,b)
++    group.focused=b
++    assert.deepEqual(snapshot([group,c],group).map(x=>[x.root,x.tab,x.active]),[[group,a,false],[group,b,true],[c,c,false]])
++    group.focused=a
++    assert.equal(snapshot([group,c],group).find(x=>x.active).tab,a)
++    group.focused=null
++    assert.equal(snapshot([group,c],group).some(x=>x.active),false)
++})
++
++test('selecting a split leaf switches parent then focuses exact child', () => {
++    const a=leaf('serial'), b=leaf('build'), group=split(a,b), calls=[]
++    assert.equal(click(()=>[group],b,calls),true)
++    assert.deepEqual(calls,[['select',group],['focus',group,b]])
++})
++
++test('detached stale row never reopens a connection or targets a replacement', () => {
++    const old=leaf('COM'), fresh=leaf('COM'), calls=[]
++    assert.equal(click(()=>[fresh],old,calls),false)
++    assert.deepEqual(calls,[])
++    assert.equal(snapshot([fresh]).length,1)
++})
++
++test('a dragged pane resolves its new root at the click boundary', () => {
++    const pane=leaf('COM'), old=split(pane), current=split(pane), calls=[]
++    assert.equal(snapshot([old],old)[0].root,old)
++    assert.equal(click(()=>[current],pane,calls),true)
++    assert.deepEqual(calls,[['select',current],['focus',current,pane]])
++})
++
++test('a row removed synchronously while selecting root does not focus a destroyed child', () => {
++    const pane=leaf('COM'), root=split(pane), calls=[]
++    let roots=[root]
++    assert.equal(selectOpenSession(()=>roots,pane,adapter,x=>{calls.push(x);roots=[]},()=>{assert.fail('stale focus')}),true)
++    assert.deepEqual(calls,[root])
++})
++
++test('duplicate transient leaf references do not yield duplicate buttons', () => {
++    const pane=leaf('COM'), a=split(pane), b=split(pane)
++    assert.equal(snapshot([a,b],a).length,1)
++})
++
++test('title changes and close events rebuild order from existing identities', () => {
++    const a=leaf('same'), b=leaf('same'), c=leaf('other')
++    const roots=[a,b,c]
++    assert.equal(snapshot(roots)[1].duplicateCount,2)
++    b.title='new title'
++    roots.shift()
++    assert.deepEqual(snapshot(roots,c).map(x=>[x.title,x.duplicateCount,x.active]),[['new title',1,false],['other',1,true]])
++})
++
++test('1,000 existing session identities remain individually navigable', () => {
++    const leaves=Array.from({length:1000},()=>leaf('COM'))
++    const rows=snapshot(leaves,leaves[999])
++    assert.equal(rows.length,1000)
++    assert.equal(rows[999].ordinal,1000)
++    assert.equal(rows[999].duplicateCount,1000)
++    assert.equal(rows[999].active,true)
++    assert.equal(new Set(rows.map(x=>x.tab)).size,1000)
++})
++
++test('component is Windows-gated, tracks identity and preserves the original launch gesture', () => {
++    const source=read('../src/components/profileTree.component.ts')
++    const template=read('../src/components/profileTree.component.pug')
++    const styles=read('../src/components/profileTree.component.scss')
++    assert.match(source,/this\.isWindowsProfileTree && !this\.profileTreeDestroyed/)
++    assert.match(source,/selectOpenSession\(\(\) => this\.app\.tabs, entry\.tab/)
++    assert.match(source,/root => this\.app\.selectTab\(root\)/)
++    assert.match(source,/root instanceof SplitTabComponent\) \{ root\.focus\(leaf\) \}/)
++    assert.match(source,/return entry\.tab/)
++    assert.match(template,/\(dblclick\)='launchProfile\(profile\)'/)
++    assert.match(template,/\(click\)='activateOpenSession\(entry\)'/)
++    assert.match(template,/\[attr\.aria-current\]='entry\.active \? "true" : null'/)
++    assert.match(template,/trackBy: trackOpenSession/)
++    assert.match(styles,/background-color: var\(--theme-secondary\)/)
++    assert.match(styles,/text-overflow: ellipsis/)
++})
