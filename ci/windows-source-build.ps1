@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([Parameter(Mandatory=$true)][ValidateSet('Baseline','Candidate')][string]$Mode)
+param([Parameter(Mandatory=$true)][ValidateSet('Baseline','Candidate','Package')][string]$Mode)
 $ErrorActionPreference = 'Stop'
 $initial = Get-Location
 $work = Join-Path $env:GITHUB_WORKSPACE 'source'
@@ -18,6 +18,13 @@ function Tool([string]$Name, [string]$Program, [string[]]$Arguments) {
     } finally { $ErrorActionPreference = $prev }
     if ($exit -ne 0) { throw "$Name exit $exit" }
     Write-Host "PASS $Name"
+}
+function Assert-Tap([string]$Name,[int]$Count) {
+    $tap=Get-Content -LiteralPath "$logs\$Name.log" -Raw
+    foreach($line in @("# tests $Count","# pass $Count",'# fail 0','# skipped 0')) {
+        if($tap -notmatch ('(?m)^'+[regex]::Escape($line)+'\r?$')) { throw "$Name missing required TAP summary: $line" }
+    }
+    Write-Host "PASS $Name exact TAP $Count/$Count, zero fail/skip"
 }
 function Pin([string]$File,[string]$Hash) {
     if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Hash) { throw "SHA256 mismatch: $File" }
@@ -161,16 +168,19 @@ if(p.status!==0||!(p.stdout||'').split(/\r?\n/).includes('Electron patched seria
     $lockChanges=@(git.exe diff --name-only | Where-Object {$_ -match '(?:^|/)yarn\.lock$'})
     if ($lockChanges.Count) { throw 'Dependency installation unexpectedly changed tracked lockfiles' }
     $env:NODE_PATH="$work\app\node_modules"
-    Tool payload-test node.exe @('--experimental-strip-types','tabby-serial/test/serialPayload.test.ts')
+    Tool payload-test node.exe @('--experimental-strip-types','--test','--test-reporter=tap','tabby-serial/test/serialPayload.test.ts')
+    Assert-Tap payload-test 11
     Tool ssh-unit $yarn @('run','test:ssh-term')
-    if($Mode -eq 'Candidate'){
-      Tool candidate-tests node.exe @('--experimental-strip-types','--import','./scripts/test-register.mjs','--test','tabby-core/test/closePreparation.test.ts','tabby-core/test/profileTreeWorkbench.test.mjs','tabby-serial/test/dailySessionLog.test.ts','tabby-serial/tests/serialLifecycle.test.cjs','tabby-serial/tests/xmodemRecovery.test.mjs','tabby-serial/tests/xmodemSerialIntegration.test.cjs')
+    Assert-Tap ssh-unit 31
+    if($Mode -ne 'Baseline'){
+      Tool candidate-tests node.exe @('--experimental-strip-types','--import','./scripts/test-register.mjs','--test','--test-reporter=tap','tabby-core/test/closePreparation.test.ts','tabby-core/test/profileTreeWorkbench.test.mjs','tabby-serial/test/dailySessionLog.test.ts','tabby-serial/tests/serialLifecycle.test.cjs','tabby-serial/tests/xmodemRecovery.test.mjs','tabby-serial/tests/xmodemSerialIntegration.test.cjs')
+      Assert-Tap candidate-tests 98
       # Independent Python xmodem interoperability was already cloud-tested;
       # the harness hardcodes python3, so do not report it as Windows pass.
     }
     Tool webpack $yarn @('run','build')
     'Native dependencies, tests and the Angular/Electron webpack source build passed. No installer, GUI or physical-device acceptance.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
-    if($Mode -eq 'Baseline'){return}
+    if($Mode -ne 'Package'){return}
     # Only later candidate packaging phase reaches this point.
     $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $vs=& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1

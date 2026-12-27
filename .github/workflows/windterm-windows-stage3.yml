@@ -1,0 +1,53 @@
+name: WindTerm Windows — stage 3 candidate source and regressions
+on:
+  push:
+    branches: [tabby-windows-v0.1-build]
+    paths:
+      - '.github/workflows/windterm-windows-stage3.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windterm-windows-stage3-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/tabby-windows-v0.1-build'
+    runs-on: windows-2022
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    timeout-minutes: 90
+    steps:
+      - name: Checkout reviewed checkpoint branch
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          path: checkpoint
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout pinned public Tabby upstream
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          repository: Eugeny/tabby
+          ref: 4f0654da4b95ed5b68a34abd09e15d268535c82d
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Node x64
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.24.0'
+          architecture: x64
+          package-manager-cache: false
+      - name: stage 3 candidate source and regressions
+        shell: powershell
+        run: .\checkpoint\ci\windows-source-build.ps1 -Mode Candidate
+      - name: Preserve build evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windterm-stage3-evidence
+          path: ${{ runner.temp }}/windterm-build-evidence
+          if-no-files-found: warn
+          retention-days: 7
