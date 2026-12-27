@@ -1,0 +1,198 @@
+name: WindTerm Windows — stage 6 pressure-tested candidate and production-mode smoke
+on:
+  push:
+    branches: [tabby-windows-v0.1-build]
+    paths:
+      - '.github/workflows/windterm-windows-stage6.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windterm-windows-stage6-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/tabby-windows-v0.1-build'
+    runs-on: windows-2022
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    timeout-minutes: 120
+    steps:
+      - name: Checkout reviewed checkpoint branch
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          path: checkpoint
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact reviewed revised checkpoint data
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          repository: CoderLeoX/WindTerm
+          ref: ff0d65f14c7c568663d5ff557406bbd21a0ee0d7
+          path: checkpoint-data
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Checkout pinned public Tabby upstream
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          repository: Eugeny/tabby
+          ref: 4f0654da4b95ed5b68a34abd09e15d268535c82d
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Node x64
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.24.0'
+          architecture: x64
+          package-manager-cache: false
+      - name: stage 6 pressure-tested candidate and production-mode smoke
+        shell: powershell
+        run: .\checkpoint\ci\windows-source-build-rc3.ps1 -Mode Package
+      - name: Preserve candidate binaries for diagnostics (NOT verified)
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windterm-windows-v0.1-rc3-candidate-unverified
+          path: ${{ runner.temp }}/windterm-unsigned-packages
+          if-no-files-found: error
+          retention-days: 3
+      - name: Validate and smoke-launch the isolated portable archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'windterm-unsigned-packages'
+          $evidence = Join-Path $env:RUNNER_TEMP 'windterm-build-evidence'
+          $setup = @(Get-ChildItem $out -File -Filter '*-setup-x64.exe')
+          $portable = @(Get-ChildItem $out -File -Filter '*-portable-x64-with-crt.zip')
+          if($setup.Count -ne 1 -or $portable.Count -ne 1){throw 'Missing unique setup or portable artifact'}
+          $sums = Get-Content -LiteralPath "$out\SHA256SUMS"
+          foreach($file in @($setup[0],$portable[0])){
+              $actual=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              if($sums -notcontains "$actual  $($file.Name)"){throw "Artifact digest mismatch: $($file.Name)"}
+              Write-Host "$actual  $($file.Name) bytes=$($file.Length)"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip=[IO.Compression.ZipFile]::OpenRead($portable[0].FullName)
+          try{
+              $paths=@($zip.Entries | ForEach-Object {$_.FullName.Replace('\','/')})
+              foreach($path in $paths){
+                  if($path -match '(^/|^[A-Za-z]:|(^|/)\.\.(/|$))'){throw 'Unsafe archive path'}
+              }
+              foreach($name in 'Tabby.exe','resources/app.asar','resources/extras/UAC.exe','vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll','resources/app.asar.unpacked/node_modules/node-pty/build/Release/conpty/conpty.dll','resources/app.asar.unpacked/node_modules/node-pty/build/Release/conpty/OpenConsole.exe'){
+                  if($paths -notcontains $name){throw "Missing portable archive entry $name"}
+              }
+              if(!($paths -match '^resources/app\.asar\.unpacked/node_modules/russh/russh\.win32-x64-msvc\.node$')){throw 'Missing packaged Windows SSH N-API binary'}
+              if(!($paths -match '^resources/app\.asar\.unpacked/node_modules/@serialport/bindings-cpp/build/Release/[^/]+\.node$')){throw 'Missing packaged source-built serial native module'}
+              if(!($paths -match '^resources/app\.asar\.unpacked/node_modules/node-pty/build/Release/[^/]+\.node$')){throw 'Missing packaged node-pty native module'}
+              foreach($plugin in 'tabby-core','tabby-terminal','tabby-electron','tabby-serial','tabby-ssh'){
+                  if($paths -notcontains "resources/builtin-plugins/$plugin/package.json"){throw "Missing packaged built-in plugin $plugin"}
+              }
+          }finally{$zip.Dispose()}
+          $smoke=Join-Path $env:RUNNER_TEMP ('windterm-portable-smoke-'+[guid]::NewGuid().ToString('N'))
+          [IO.Compression.ZipFile]::ExtractToDirectory($portable[0].FullName,$smoke)
+          function Assert-X64([string]$Path){
+              $stream=[IO.File]::OpenRead($Path)
+              $reader=[IO.BinaryReader]::new($stream)
+              try{
+                  if($reader.ReadUInt16() -ne 0x5A4D){throw "Not PE: $Path"}
+                  $stream.Position=0x3c; $offset=$reader.ReadUInt32(); $stream.Position=$offset
+                  if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664){throw "Not x64 PE: $Path"}
+              }finally{$reader.Dispose();$stream.Dispose()}
+          }
+          $exe=Join-Path $smoke 'Tabby.exe'
+          Assert-X64 $exe
+          Assert-X64 (Join-Path $smoke 'resources\extras\UAC.exe')
+          Assert-X64 (Join-Path $smoke 'resources\app.asar.unpacked\node_modules\node-pty\build\Release\conpty\conpty.dll')
+          Assert-X64 (Join-Path $smoke 'resources\app.asar.unpacked\node_modules\node-pty\build\Release\conpty\OpenConsole.exe')
+          foreach($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll'){Assert-X64 (Join-Path $smoke $dll)}
+          Get-ChildItem "$smoke\resources\app.asar.unpacked\node_modules\node-pty\build\Release" -File -Filter '*.node' | ForEach-Object {Assert-X64 $_.FullName}
+          Write-Host "Setup Authenticode status: $((Get-AuthenticodeSignature -LiteralPath $setup[0].FullName).Status) (no user code-signing configured)"
+          Assert-X64 (Join-Path $smoke 'resources\app.asar.unpacked\node_modules\russh\russh.win32-x64-msvc.node')
+          Get-ChildItem "$smoke\resources\app.asar.unpacked\node_modules\@serialport\bindings-cpp\build\Release" -File -Filter '*.node' | ForEach-Object {Assert-X64 $_.FullName}
+          $data=Join-Path $smoke 'data'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          @'
+          version: 1
+          profiles: []
+          groups: []
+          recoverTabs: false
+          enableAnalytics: false
+          enableAutomaticUpdates: false
+          enableWelcomeTab: true
+          '@ | Set-Content -LiteralPath "$data\config.yaml" -Encoding ASCII
+          $env:TABBY_CONFIG_DIRECTORY=$data
+          $env:TABBY_PLUGINS=''
+          # The packaged loader must use resources/builtin-plugins, NOT
+          # TABBY_DEV (which points it at a development source layout).
+          Remove-Item Env:TABBY_DEV,Env:RUST_TARGET_TRIPLE,Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          $env:ELECTRON_ENABLE_LOGGING='1'
+          $env:ELECTRON_LOG_FILE=Join-Path $evidence 'portable-chromium.log'
+          # Isolated GitHub-hosted runner only. Block outbound for this exact
+          # extracted executable (and its Electron subprocesses), not build
+          # tools or any other app; remove the unique rule in finally.
+          $process=$null
+          $rulesCreated=@()
+          try{
+              $profiles=@(Get-NetFirewallProfile)
+              if(!$profiles.Count -or @($profiles | Where-Object { [string]$_.Enabled -ne 'True' }).Count){throw 'Runner firewall profile disabled; cannot guarantee isolated smoke egress'}
+              $programs=@($exe)
+              $crashpad=Join-Path $smoke 'chrome_crashpad_handler.exe'
+              if(Test-Path -LiteralPath $crashpad -PathType Leaf){$programs+=$crashpad}
+              foreach($program in $programs){
+                  $ruleName='WindTermPortableSmoke-'+[guid]::NewGuid().ToString('N')
+                  $rule=New-NetFirewallRule -Name $ruleName -DisplayName $ruleName -Direction Outbound -Program $program -Action Block -Enabled True -Profile Any
+                  $rulesCreated+=$ruleName
+                  $filter=Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule
+                  if($filter.Program -ne $program -or [string]$rule.Action -ne 'Block' -or [string]$rule.Enabled -ne 'True'){throw 'Scoped smoke firewall rule did not verify'}
+                  Write-Host "Isolated outbound blocked for $program"
+              }
+              $process = Start-Process -FilePath $exe -WorkingDirectory $smoke -PassThru -RedirectStandardOutput "$evidence\portable-stdout.txt" -RedirectStandardError "$evidence\portable-stderr.txt"
+              $ready=$false
+              $deadline=(Get-Date).AddSeconds(90)
+              do{
+                  Start-Sleep -Seconds 2
+                  $process.Refresh()
+                  if($process.HasExited){throw "Portable exited before renderer smoke: $($process.ExitCode)"}
+                  if((Test-Path "$data\main-process-errors.log") -and (Get-Item "$data\main-process-errors.log").Length -gt 0){throw 'Portable main process exception during startup'}
+                  if((Test-Path "$data\log.txt") -and ((Get-Content "$data\log.txt" -Raw) -match '(?m)^info:\s*v(?:\s|$)')){$ready=$true;break}
+              }while((Get-Date) -lt $deadline)
+              if(!$ready){throw 'Portable renderer initialization log marker not observed'}
+              Start-Sleep -Seconds 3
+              $process.Refresh()
+              if($process.HasExited){throw 'Portable exited immediately after renderer initialization'}
+              if((Test-Path "$data\main-process-errors.log") -and (Get-Item "$data\main-process-errors.log").Length -gt 0){throw 'Portable main process exception after renderer initialization'}
+              Write-Host "Portable smoke PASS: renderer initialization, process alive, MainWindowHandle=$($process.MainWindowHandle)"
+              'Portable basic smoke PASS: clean isolated config, x64 PE, native entries, renderer initialization and process alive. No actual COM/SSH or installer/GUI interaction acceptance. Production mode, scoped outbound blocked.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          }finally{
+              try{
+                  if($process){
+                      $process.Refresh()
+                      Write-Host "Smoke process PID=$($process.Id) HasExited=$($process.HasExited) MainWindowHandle=$($process.MainWindowHandle)"
+                      if(!$process.HasExited){& taskkill.exe /PID $process.Id /T /F | Out-Null}
+                  }
+                  foreach($name in 'log.txt','main-process-errors.log'){
+                      if(Test-Path "$data\$name"){Copy-Item -LiteralPath "$data\$name" -Destination "$evidence\portable-$name"}
+                  }
+              }finally{
+                  foreach($ruleName in $rulesCreated){Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop}
+              }
+          }
+      - name: Preserve build evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windterm-stage6-evidence
+          path: ${{ runner.temp }}/windterm-build-evidence
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Preserve unsigned installation artifacts
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windterm-windows-v0.1-rc3-verified-unsigned-x64
+          path: ${{ runner.temp }}/windterm-unsigned-packages
+          if-no-files-found: error
+          retention-days: 7
